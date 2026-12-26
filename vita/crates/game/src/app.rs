@@ -23,6 +23,7 @@ pub const MIN_RADIUS: i32 = 2;
 pub const MAX_RADIUS: i32 = 8;
 /// Seconds between two savings of the player and the mobs.
 const SAVE_EVERY: f32 = 15.0;
+const SETTINGS: &str = "settings.txt";
 
 /// What the buttons act on.
 #[derive(Clone, Debug, PartialEq)]
@@ -144,7 +145,7 @@ impl App {
         platform::log(&format!("world {path}: {}x{} columns, {} states, {} items", header.size_x, header.size_z, header.states.len(), blocks.items.len()));
         let mixer = Arc::new(Mutex::new(Mixer::default()));
         platform::sound(mixer.clone());
-        Ok(Self {
+        let mut app = Self {
             header,
             models,
             blocks,
@@ -153,7 +154,7 @@ impl App {
             sim,
             ready: false,
             lag: 0.0,
-            radius: 5,
+            radius: 8,
             numbers: false,
             screen: Screen::Play,
             hint: 14.0,
@@ -172,7 +173,28 @@ impl App {
             meter: Meter::default(),
             bench: None,
             report: Vec::new(),
-        })
+        };
+        app.load_settings();
+        Ok(app)
+    }
+
+    /// What the menu keeps from one start to the next.
+    fn load_settings(&mut self) {
+        let text = std::fs::read_to_string(format!("{}/{SETTINGS}", platform::folder())).unwrap_or_default();
+        for (key, v) in text.lines().filter_map(|l| l.split_once(' ')).filter_map(|(k, v)| Some((k, v.parse::<i32>().ok()?))) {
+            match key {
+                "radius" => self.radius = v.clamp(MIN_RADIUS, MAX_RADIUS),
+                "volume" => self.volume = v.clamp(0, 10) as u8,
+                "numbers" => self.numbers = v != 0,
+                _ => {}
+            }
+        }
+    }
+    fn save_settings(&self) {
+        let text = format!("radius {}\nvolume {}\nnumbers {}\n", self.radius, self.volume, self.numbers as u8);
+        if let Err(e) = std::fs::write(format!("{}/{SETTINGS}", platform::folder()), text) {
+            platform::log(&format!("settings not saved: {e}"));
+        }
     }
 
     fn center(&self) -> (i32, i32) {
@@ -395,6 +417,9 @@ impl App {
             Entry::Help if press => self.screen = Screen::Help,
             Entry::Bench if press => self.start_bench(),
             _ => {}
+        }
+        if matches!(e, Entry::Distance | Entry::Volume | Entry::Numbers) {
+            self.save_settings();
         }
     }
 

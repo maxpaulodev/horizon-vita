@@ -476,6 +476,33 @@ pub mod tests {
         w.put([1, 65, 0], "water[level=0]");
         assert_eq!(aim(&w, [0.5, 65.3, 0.5], [1.0, 0.0, 0.0], 5.0).unwrap().at, [2, 65, 0]);
     }
+    /// From every angle, against a slow walk in tiny steps.
+    #[test]
+    fn the_pointer_misses_nothing_at_any_angle() {
+        let mut w = Field::new();
+        let mut r = crate::random::Random::new(3);
+        for _ in 0..500 {
+            let at = [r.int(13) - 6, 62 + r.int(9), r.int(13) - 6];
+            w.put(at, ["stone", "torch", "oak_slab[type=bottom]"][r.int(3) as usize]);
+        }
+        for i in 0..4000 {
+            // Some from the middle of blocks and straight along them, where rays run along edges.
+            let from = if i % 3 == 0 { [0.5, 66.62, 0.5] } else { [r.double() * 6.0 - 3.0, 64.0 + r.double() * 4.0, r.double() * 6.0 - 3.0] };
+            let (yaw, pitch) = if i % 5 == 0 { (r.int(8) as f32 * std::f32::consts::FRAC_PI_4, r.int(3) as f32 * 0.775) } else { (r.float() * 6.283, r.float() * 3.1 - 1.55) };
+            let dir = crate::math::forward(yaw, pitch).map(f64::from);
+            let slow = (0..10000).map(|s| s as f64 * 0.0005).find(|t| {
+                let p: [f64; 3] = std::array::from_fn(|i| from[i] + dir[i] * t);
+                let b = p.map(|v| v.floor() as i32);
+                let o = w.info(b[0], b[1], b[2]).unwrap().outline;
+                w.block(b[0], b[1], b[2]) != Some(0) && (0..3).all(|i| p[i] - b[i] as f64 >= o[i] as f64 + 1e-4 && p[i] - b[i] as f64 <= o[i + 3] as f64 - 1e-4)
+            });
+            let hit = aim(&w, from, dir, 5.0);
+            if let Some(t) = slow {
+                let h = hit.unwrap_or_else(|| panic!("nothing found from {from:?} along {dir:?}, there is a block at {t}"));
+                assert!(h.distance <= t + 1e-3, "from {from:?} along {dir:?}: {h:?}, not {t}");
+            }
+        }
+    }
     #[test]
     fn walls_block_sight_and_torches_do_not() {
         let mut w = Field::new();

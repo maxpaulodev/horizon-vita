@@ -100,7 +100,9 @@ pub struct Renderer {
     atlas: u32,
     font: u32,
     art: u32,
-    moving_buffer: u32,
+    /// One for each list of moving things and the sky. vitaGL keeps an attribute's place in a buffer in 16 bits, so
+    /// what is drawn has to start at a buffer's beginning.
+    moving_buffers: [u32; 6],
     pub moving: Moving,
     sky: Vec<Corner>,
     quads: u32,
@@ -211,12 +213,12 @@ impl Renderer {
         let font = texture(&[font::sheet()], 64, NEAREST);
         let art = texture(&[art::sheet()], art::SIZE, NEAREST);
         crate::platform::log("start: textures");
-        let (mut hud_buffer, mut moving_buffer) = (0, 0);
+        let (mut hud_buffer, mut moving_buffers) = (0, [0; 6]);
         unsafe {
             glGenBuffers(1, &mut hud_buffer);
-            glGenBuffers(1, &mut moving_buffer);
+            glGenBuffers(6, moving_buffers.as_mut_ptr());
         }
-        Ok(Self { passes, hud, models, models_at, atlas, font, art, moving_buffer, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), min_section: h.min_section, sections: h.sections as i32 })
+        Ok(Self { passes, hud, models, models_at, atlas, font, art, moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), min_section: h.min_section, sections: h.sections as i32 })
     }
 
     pub fn add(&mut self, at: At, meshes: Vec<Mesh>) {
@@ -258,15 +260,16 @@ impl Renderer {
         }
     }
 
-    /// Draws triangles of moving things; `from` is where they start in the buffer that holds them all.
-    fn batch(&self, from: usize, count: usize, sheet: Sheet) {
+    /// Draws one of the lists of moving things.
+    fn batch(&self, list: usize, count: usize, sheet: Sheet) {
         if count == 0 {
             return;
         }
         unsafe {
             glBindTexture(TEXTURE_2D, self.sheet(sheet));
+            glBindBuffer(ARRAY_BUFFER, self.moving_buffers[list]);
             for (i, (n, kind, norm, at)) in [(3, FLOAT, 0, 0), (2, FLOAT, 0, 12), (4, UNSIGNED_BYTE, 1, 20)].into_iter().enumerate() {
-                glVertexAttribPointer(i as u32, n, kind, norm, 24, (from * 24 + at) as *const c_void);
+                glVertexAttribPointer(i as u32, n, kind, norm, 24, at as *const c_void);
             }
             glDrawElements(TRIANGLES, count.min(MAX_QUADS * 4) as i32 / 4 * 6, UNSIGNED_SHORT, std::ptr::null());
         }
@@ -284,7 +287,6 @@ impl Renderer {
             glUniformMatrix4fv(self.models_at[0], 1, 0, m.as_ptr());
             glUniform2f(self.models_at[1], fog.0, fog.1);
             glUniform3f(self.models_at[2], color[0], color[1], color[2]);
-            glBindBuffer(ARRAY_BUFFER, self.moving_buffer);
             glBindBuffer(ELEMENT_ARRAY_BUFFER, self.quads);
             (0..3).for_each(|i| glEnableVertexAttribArray(i));
         }
@@ -323,26 +325,24 @@ impl Renderer {
             glDisable(CULL_FACE);
             glDepthMask(0);
         }
-        // All that moves goes to the GPU in one piece.
         self.sky.clear();
         if !s.under_water {
             sky(&mut self.sky, s.time, color, dusk, day);
         }
-        let mv = &mut self.moving;
-        let lists = [&mut self.sky, &mut mv.art, &mut mv.atlas, &mut mv.glass, &mut mv.hand_art, &mut mv.hand_atlas];
-        let mut starts = [0; 7];
-        for (i, l) in lists.iter().enumerate() {
-            starts[i + 1] = starts[i] + l.len();
+        let mv = &self.moving;
+        let lists = [&self.sky, &mv.art, &mv.atlas, &mv.glass, &mv.hand_art, &mv.hand_atlas];
+        let counts = lists.map(Vec::len);
+        for (list, id) in lists.into_iter().zip(self.moving_buffers) {
+            if !list.is_empty() {
+                unsafe {
+                    glBindBuffer(ARRAY_BUFFER, id);
+                    glBufferData(ARRAY_BUFFER, size_of_val(&list[..]) as Size, list.as_ptr().cast(), STREAM_DRAW);
+                }
+            }
         }
-        let mut all = std::mem::take(lists[0]);
-        lists.into_iter().skip(1).for_each(|l| all.append(l));
-        let len = |i: usize| starts[i + 1] - starts[i];
         self.use_models(&m, (0.0, 0.0), color);
         unsafe {
-            if !all.is_empty() {
-                glBufferData(ARRAY_BUFFER, size_of_val(&all[..]) as Size, all.as_ptr().cast(), STREAM_DRAW);
-            }
-            self.batch(starts[0], len(0), Sheet::Art);
+            self.batch(0, counts[0], Sheet::Art);
             glDepthMask(1);
             glEnable(DEPTH_TEST);
             glDisable(BLEND);
@@ -361,8 +361,8 @@ impl Renderer {
                     glDisableVertexAttribArray(3);
                     self.use_models(&m, fog, color);
                     glDisable(CULL_FACE);
-                    self.batch(starts[1], len(1), Sheet::Art);
-                    self.batch(starts[2], len(2), Sheet::Atlas);
+                    self.batch(1, counts[1], Sheet::Art);
+                    self.batch(2, counts[2], Sheet::Atlas);
                     glEnableVertexAttribArray(3);
                     glBindTexture(TEXTURE_2D, self.atlas);
                     glUseProgram(t.program.0);
@@ -392,25 +392,18 @@ impl Renderer {
                         glUniform3f(t.origin, d[0], d[1], d[2]);
                     }
                     glBindBuffer(ARRAY_BUFFER, sec.buffer);
-                    let mut moved = u32::MAX;
+                    let p = |o: usize| o as *const c_void;
+                    glVertexAttribPointer(0, 3, SHORT, 0, 16, p(0));
+                    glVertexAttribPointer(1, 1, SHORT, 0, 16, p(6));
+                    glVertexAttribPointer(2, 2, UNSIGNED_SHORT, 1, 16, p(8));
+                    glVertexAttribPointer(3, 4, UNSIGNED_BYTE, 1, 16, p(12));
                     let mut run = |a: u32, b: u32| {
-                        let mut a = a;
-                        while a < b {
-                            // The shared indices reach the first 16384 quads; past them the vertices are moved.
-                            let start = if b as usize <= MAX_QUADS { 0 } else { a };
-                            if moved != start {
-                                moved = start;
-                                let p = |o: usize| (start as usize * 64 + o) as *const c_void;
-                                glVertexAttribPointer(0, 3, SHORT, 0, 16, p(0));
-                                glVertexAttribPointer(1, 1, SHORT, 0, 16, p(6));
-                                glVertexAttribPointer(2, 2, UNSIGNED_SHORT, 1, 16, p(8));
-                                glVertexAttribPointer(3, 4, UNSIGNED_BYTE, 1, 16, p(12));
-                            }
-                            let n = (b - a).min(MAX_QUADS as u32);
-                            glDrawElements(TRIANGLES, n as i32 * 6, UNSIGNED_SHORT, ((a - start) as usize * 12) as *const c_void);
+                        // The indices reach the first 16384 quads. Only a section stuffed with plants has more.
+                        let b = b.min(MAX_QUADS as u32);
+                        if a < b {
+                            glDrawElements(TRIANGLES, (b - a) as i32 * 6, UNSIGNED_SHORT, (a as usize * 12) as *const c_void);
                             stats.draws += 1;
-                            stats.quads += n;
-                            a += n;
+                            stats.quads += b - a;
                         }
                     };
                     if pass > 0 {
@@ -435,22 +428,21 @@ impl Renderer {
             glDisableVertexAttribArray(3);
             self.use_models(&m, fog, color);
             glDepthMask(0);
-            self.batch(starts[3], len(3), Sheet::Art);
+            self.batch(3, counts[3], Sheet::Art);
             glDepthMask(1);
-            if len(4) + len(5) > 0 {
+            if counts[4] + counts[5] > 0 {
                 // The hand is all outer faces of one shape: it needs no depth, only its back faces left out.
                 let hand = math::perspective(70f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 0.05, 10.0);
                 self.use_models(&hand, (0.0, 0.0), color);
                 glDisable(DEPTH_TEST);
                 glEnable(CULL_FACE);
-                self.batch(starts[4], len(4), Sheet::Art);
-                self.batch(starts[5], len(5), Sheet::Atlas);
+                self.batch(4, counts[4], Sheet::Art);
+                self.batch(5, counts[5], Sheet::Atlas);
             }
         }
-        stats.quads += (all.len() / 4) as u32;
-        // Kept for its memory.
-        all.clear();
-        self.sky = all;
+        stats.quads += (counts.iter().sum::<usize>() / 4) as u32;
+        let mv = &mut self.moving;
+        [&mut mv.art, &mut mv.atlas, &mut mv.glass, &mut mv.hand_art, &mut mv.hand_atlas].into_iter().for_each(Vec::clear);
         stats
     }
 
