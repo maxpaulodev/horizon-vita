@@ -150,6 +150,9 @@ impl App {
         let part = (self.stream.loaded() as f32 / total).min(1.0);
         self.render.upload();
         self.ready = self.settled();
+        if self.ready {
+            platform::log("start: terrain ready");
+        }
         self.render.clear();
         self.render.text(330.0, 220.0, 4.0, "HORIZON VITA", WHITE);
         self.render.rect(330.0, 280.0, 300.0, 10.0, [255, 255, 255, 50]);

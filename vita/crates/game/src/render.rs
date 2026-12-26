@@ -111,16 +111,17 @@ fn mips(base: &[u8], size: usize) -> Vec<Vec<u8>> {
 
 impl Renderer {
     pub fn new(h: &Header) -> Result<Self, String> {
-        let terrain = |define: &str| -> Result<Terrain, String> {
-            let program = Program::new(shader!("terrain.vert"), &format!("{define}{}", shader!("terrain.frag")), &[c"aPosition", c"aLight", c"aTexcoord", c"aColor"])?;
+        let terrain = |name: &str, define: &str| -> Result<Terrain, String> {
+            let program = Program::new(name, shader!("terrain.vert"), &format!("{define}{}", shader!("terrain.frag")), &[c"aPosition", c"aLight", c"aTexcoord", c"aColor"])?;
             Ok(Terrain { viewproj: program.uniform(c"viewproj"), origin: program.uniform(c"origin"), fog: program.uniform(c"fog"), sky: program.uniform(c"sky"), fog_color: program.uniform(c"fogColor"), program })
         };
-        let passes = [terrain("")?, terrain("#define CUTOUT\n")?, terrain("#define WATER\n")?];
-        let hud = Program::new(shader!("hud.vert"), shader!("hud.frag"), &[c"aPosition", c"aTexcoord", c"aColor"])?;
+        let passes = [terrain("terrain", "")?, terrain("plants", "#define CUTOUT\n")?, terrain("water", "#define WATER\n")?];
+        let hud = Program::new("overlay", shader!("hud.vert"), shader!("hud.frag"), &[c"aPosition", c"aTexcoord", c"aColor"])?;
         let index: Vec<u16> = (0..MAX_QUADS).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| (q * 4 + i) as u16)).collect();
         let quads = buffer(ELEMENT_ARRAY_BUFFER, &index, STATIC_DRAW);
         let atlas = texture(&mips(&h.atlas, h.atlas_size as usize), h.atlas_size as usize, LINEAR_MIPMAP_NEAREST);
         let font = texture(&[font::sheet()], 64, NEAREST);
+        crate::platform::log("start: textures");
         let mut hud_buffer = 0;
         unsafe { glGenBuffers(1, &mut hud_buffer) };
         Ok(Self { passes, hud, atlas, font, quads, hud_buffer, text: Vec::new(), columns: HashMap::new(), uploads: VecDeque::new(), culler: Culler::default(), min_section: h.min_section, sections: h.sections as i32 })

@@ -60,4 +60,4 @@ cargo run --release -p horizon-vita -- world.hvw out.png --at 60 84 -50 --look 6
 
 Breaking and placing blocks, entities, sound, moving water, generating terrain on the console. Chests are plain boxes; signs, beds and banners are not drawn. Imports cover the Overworld from y -64 to 319.
 
-LGPL-3.0-or-later, as Horizon.
+LGPL-3.0-or-later, as Horizon. Drawn with Rinnegatamante's [vitaGL](https://github.com/Rinnegatamante/vitaGL).

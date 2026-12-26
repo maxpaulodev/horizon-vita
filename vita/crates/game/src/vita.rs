@@ -138,6 +138,8 @@ pub fn run() {
         }
         vglWaitVblankStart(1);
     }
+    // Each stage is logged, so that a crash says how far the start got.
+    log("start: vitaGL and the shader compiler");
     let mut app = match App::new() {
         Ok(a) => a,
         Err(e) => return message(&format!("Horizon Vita could not start.\n\n{e}")),
@@ -153,6 +155,9 @@ pub fn run() {
         unsafe {
             vglSwapBuffers(0);
             awake += 1;
+            if awake == 1 {
+                log("start: first frame shown");
+            }
             if awake % 600 == 0 {
                 sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
             }

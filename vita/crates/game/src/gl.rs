@@ -32,8 +32,15 @@ pub const ARRAY_BUFFER: u32 = 0x8892;
 pub const ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
 pub const STREAM_DRAW: u32 = 0x88e0;
 pub const STATIC_DRAW: u32 = 0x88e4;
-const FRAGMENT_SHADER: u32 = 0x8b30;
+// vitaGL takes the standard names to mean GLSL and rewrites the text; its own names are for Cg, left as written.
+#[cfg(target_os = "vita")]
+const VERTEX_SHADER: u32 = 0x890e;
+#[cfg(target_os = "vita")]
+const FRAGMENT_SHADER: u32 = 0x890f;
+#[cfg(not(target_os = "vita"))]
 const VERTEX_SHADER: u32 = 0x8b31;
+#[cfg(not(target_os = "vita"))]
+const FRAGMENT_SHADER: u32 = 0x8b30;
 const COMPILE_STATUS: u32 = 0x8b81;
 const LINK_STATUS: u32 = 0x8b82;
 
@@ -83,10 +90,10 @@ unsafe extern "C" {
 pub struct Program(pub u32);
 impl Program {
     /// `attributes[i]` is bound to index `i`.
-    pub fn new(vertex: &str, fragment: &str, attributes: &[&CStr]) -> Result<Self, String> {
+    pub fn new(name: &str, vertex: &str, fragment: &str, attributes: &[&CStr]) -> Result<Self, String> {
         unsafe {
             let p = glCreateProgram();
-            for (kind, source) in [(VERTEX_SHADER, vertex), (FRAGMENT_SHADER, fragment)] {
+            for (stage, kind, source) in [("vertex", VERTEX_SHADER, vertex), ("fragment", FRAGMENT_SHADER, fragment)] {
                 let s = glCreateShader(kind);
                 let text = CString::new(source).unwrap();
                 glShaderSource(s, 1, &text.as_ptr(), std::ptr::null());
@@ -97,7 +104,7 @@ impl Program {
                     let mut log = vec![0u8; 2048];
                     glGetShaderInfoLog(s, 2047, std::ptr::null_mut(), log.as_mut_ptr().cast());
                     let text = CStr::from_bytes_until_nul(&log).map(|t| t.to_string_lossy().into_owned()).unwrap_or_default();
-                    return Err(format!("shader failed to compile: {text}"));
+                    return Err(format!("{name} {stage} shader failed to compile: {text}"));
                 }
                 glAttachShader(p, s);
             }
@@ -107,7 +114,8 @@ impl Program {
             glLinkProgram(p);
             let mut ok = 0;
             glGetProgramiv(p, LINK_STATUS, &mut ok);
-            if ok == 0 { Err("shaders failed to link".into()) } else { Ok(Self(p)) }
+            crate::platform::log(&format!("start: {name} shaders"));
+            if ok == 0 { Err(format!("{name} shaders failed to link")) } else { Ok(Self(p)) }
         }
     }
     pub fn uniform(&self, name: &CStr) -> i32 {
