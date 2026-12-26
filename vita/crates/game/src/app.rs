@@ -6,7 +6,7 @@ use crate::render::{Renderer, Scene, Stats};
 use crate::store::Store;
 use crate::stream::Stream;
 use horizon_vita_core::art;
-use horizon_vita_core::blocks::{Blocks, World};
+use horizon_vita_core::blocks::{Blocks, Tool, World};
 use horizon_vita_core::clock;
 use horizon_vita_core::format::{self, Header};
 use horizon_vita_core::items::{BAR, Thing};
@@ -507,6 +507,8 @@ impl App {
             at[1] += 0.2 + (age * 0.1).sin() * 0.06;
             let l = light(d.at);
             match Thing::of(d.stack.item) {
+                // Near ones turn and have depth; from afar a picture will do.
+                Some(t) if math::dot(at, at) < 144.0 => models::thing(&mut mv.art, t, at, [0.0, age * 0.05, 0.0], 0.42, l),
                 Some(t) => {
                     let c = models::facing(at, sim.player.yaw, 0.0, 0.42);
                     models::card(&mut mv.art, c, art::icon(t), models::tinted(l, 1.0, 255));
@@ -584,16 +586,11 @@ impl App {
         if held.empty() {
             models::arm(&mut mv.hand_art, [at[0] + 0.08, at[1] - 0.14, at[2] + 0.2], [-0.62 - blow * 0.5, 0.35 + blow * 0.5, 0.0], [0.19, 0.19, 0.85], std::array::from_fn(|i| l[i] * [0.82, 0.62, 0.48][i]));
         } else if let Some(t) = Thing::of(held.item) {
-            let (sin, cos) = (0.35 + blow * 0.9f32).sin_cos();
-            // Mirrored, so that a tool points inward, as in the right hand.
-            let c = [(-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (1.0, 1.0)].map(|(x, y): (f32, f32)| {
-                let (x, y) = (x * 0.22, y * 0.22 + 0.12);
-                [at[0] + (x * cos - y * sin) * 0.9, at[1] + x * sin * 0.7 + y * cos, at[2] + x * 0.35 - blow * y * 0.5]
-            });
-            let p = art::icon(t);
-            let uv = [p.uv(1.0, 0.0), p.uv(1.0, 1.0), p.uv(0.0, 1.0), p.uv(0.0, 0.0)];
-            let color = models::tinted(l, 1.0, 255);
-            mv.hand_art.extend((0..4).map(|i| models::Vertex { pos: c[i], uv: uv[i], color }));
+            // Held by the handle's end, the head up and ahead, seen half from its side.
+            let tool = !matches!(t.tool(), Tool::None | Tool::Shears);
+            let (size, lift) = if tool { (0.68, 0.2) } else { (0.4, 0.1) };
+            let turn = [-blow * 0.9, -1.98 + blow * 0.45, 0.0];
+            models::thing(&mut mv.hand_art, t, [at[0] - 0.05, at[1] + lift, at[2]], turn, size, l);
         } else {
             let quads = &look.states[held.item as usize].quads;
             // Plants and torches are held a little closer.

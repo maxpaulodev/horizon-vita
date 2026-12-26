@@ -1,6 +1,7 @@
 //! Mobs and loose things as boxes, posed by Minecraft's animation formulas (Horizon's `mobs/anim.rs`) and turned into
 //! triangles each frame.
 use crate::art::{self, Look, Patch};
+use crate::items::Thing;
 use crate::math::Vec3;
 use crate::mobs::{Mob, Shown, Species, wrap};
 use std::f32::consts::PI;
@@ -325,6 +326,53 @@ pub fn block(out: &mut Vec<Vertex>, quads: &[crate::format::Quad], uv: impl Fn(u
     }
 }
 
+/// The sides of an item's pixels that have none beside them: the pixel, and which way the side looks.
+fn rims(t: Thing) -> &'static [([u8; 2], u8)] {
+    static RIMS: OnceLock<Vec<Vec<([u8; 2], u8)>>> = OnceLock::new();
+    let all = RIMS.get_or_init(|| {
+        Thing::all()
+            .map(|t| {
+                let on = |x: i32, y: i32| (0..16).contains(&x) && (0..16).contains(&y) && art::thing(t, x, y).is_some();
+                let beside = |x, y| [on(x, y + 1), on(x, y - 1), true, true, on(x - 1, y), on(x + 1, y)];
+                (0..256).map(|i| (i % 16, i / 16)).filter(|p| on(p.0, p.1)).flat_map(|(x, y)| (0..6).filter(move |&d| !beside(x, y)[d]).map(move |d| ([x as u8, y as u8], d as u8))).collect()
+            })
+            .collect()
+    });
+    &all[(t.id() - crate::items::THINGS) as usize]
+}
+/// An item's picture given the depth of a pixel, as Minecraft does with everything held that is no block. `size` is
+/// its height in blocks. The faces come from the farthest to the nearest, so that it also looks right without depth.
+pub fn thing(out: &mut Vec<Vertex>, t: Thing, at: Vec3, turn: Vec3, size: f32, light: Vec3) {
+    let f = Frame([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], at).at([0.0; 3], turn, size);
+    let patch = art::icon(t);
+    let bright = |d: usize| {
+        let axis = [1, 1, 2, 2, 0, 0][d];
+        // The rim is darker than the picture, or its depth would not show.
+        tinted(light, if d == 2 || d == 3 { 0.4 } else { 0.05 } + 0.6 * shade(f.0[axis].map(|v| if d & 1 == 0 { -v } else { v })), 255)
+    };
+    const HALF: f32 = 1.0 / 32.0;
+    let corner = |lo: Vec3, hi: Vec3, i: usize| f.apply([if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }]);
+    let mut sides: Vec<(f32, [Vertex; 4])> = rims(t)
+        .iter()
+        .map(|&([x, y], d)| {
+            let (x, y, d) = (x as f32, y as f32, d as usize);
+            let (lo, hi) = ([x / 16.0 - 0.5, 0.5 - (y + 1.0) / 16.0, -HALF], [(x + 1.0) / 16.0 - 0.5, 0.5 - y / 16.0, HALF]);
+            let uv = patch.uv((x + 0.5) / 16.0, (y + 0.5) / 16.0);
+            let q = FACES[d].map(|i| Vertex { pos: corner(lo, hi, i), uv, color: bright(d) });
+            let mid: Vec3 = std::array::from_fn(|i| q[0].pos[i] + q[2].pos[i]);
+            (crate::math::dot(mid, mid), q)
+        })
+        .collect();
+    sides.sort_by(|a, b| b.0.total_cmp(&a.0));
+    out.extend(sides.iter().flat_map(|s| s.1));
+    for d in [2, 3] {
+        // The back shows the picture mirrored.
+        let u = |v: f32| if d == 2 { 1.0 - v } else { v };
+        let uv = [patch.uv(u(0.0), 0.0), patch.uv(u(0.0), 1.0), patch.uv(u(1.0), 1.0), patch.uv(u(1.0), 0.0)];
+        out.extend((0..4).map(|i| Vertex { pos: corner([-0.5, -0.5, -HALF], [0.5, 0.5, HALF], FACES[d][i]), uv: uv[i], color: bright(d) }));
+    }
+}
+
 /// A picture standing in the world, seen from both sides or turned to the viewer.
 pub fn card(out: &mut Vec<Vertex>, corners: [Vec3; 4], p: Patch, color: [u8; 4]) {
     let uv = [p.uv(0.0, 0.0), p.uv(0.0, 1.0), p.uv(1.0, 1.0), p.uv(1.0, 0.0)];
@@ -377,6 +425,23 @@ mod tests {
             assert!(least.abs() < 0.25, "{s:?} stands at {least}");
             assert!((most(1) - s.kind().height).abs() < 0.4, "{s:?} is {} high, not {}", most(1), s.kind().height);
             assert!(out.len() % 4 == 0 && out.iter().all(|v| v.uv.iter().all(|u| (0.0..=1.0).contains(u))));
+        }
+    }
+    /// Each open side of each pixel once, looking out: the sides must close the shape the two pictures leave open.
+    #[test]
+    fn items_have_a_closed_rim_a_pixel_deep() {
+        for t in Thing::all() {
+            let mut out = Vec::new();
+            thing(&mut out, t, [0.0, 0.0, -3.0], [0.0; 3], 16.0, [1.0; 3]);
+            let mut area = [0.0f32; 3];
+            for q in out[..out.len() - 8].chunks_exact(4) {
+                let e = |a: Vec3, b: Vec3| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let (a, b) = (e(q[0].pos, q[1].pos), e(q[1].pos, q[2].pos));
+                let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+                assert!((crate::math::dot(n, n) - 1.0).abs() < 1e-3, "{t:?}: a side is one pixel by one");
+                (0..3).for_each(|i| area[i] += n[i]);
+            }
+            assert!(out.len() > 60 && area.iter().all(|a| a.abs() < 1e-2), "{t:?}: {area:?}");
         }
     }
     #[test]

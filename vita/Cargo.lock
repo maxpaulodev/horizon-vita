@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "horizon-vita"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "horizon-vita-core",
  "png",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "horizon-vita-convert"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "horizon-assets",
  "horizon-core",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "horizon-vita-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "lz4_flex",
 ]

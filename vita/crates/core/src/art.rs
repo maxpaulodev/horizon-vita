@@ -272,7 +272,7 @@ impl MapRgb for Color {
 }
 
 /// One pixel of an item's 16×16 picture.
-fn thing(t: Thing, x: i32, y: i32) -> Option<Color> {
+pub fn thing(t: Thing, x: i32, y: i32) -> Option<Color> {
     // Along the diagonal from the lower left, and across it.
     let (along, across) = (x + 15 - y, x - (15 - y));
     let handle = |from: i32, to: i32| ((from..=to).contains(&along) && across.abs() <= 1).then(|| lit([130, 90, 50], if across == 0 { 14 } else { -16 }));
