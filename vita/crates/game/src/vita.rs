@@ -1,7 +1,9 @@
 //! The console: buttons and sticks, clocks, vitaGL, files and the log.
 use crate::app::App;
+use horizon_vita_core::sound::{Mixer, OUT, Sound, synthesize};
 use std::ffi::{CString, c_char, c_int};
 use std::io::Write;
+use std::sync::{Arc, Mutex};
 use vitasdk_sys::*;
 // Links the C functions Rust's standard library expects and the console lacks.
 use vita_newlib_shims as _;
@@ -28,9 +30,12 @@ pub struct Pad {
     pub r: bool,
     pub up: bool,
     pub down: bool,
+    pub left: bool,
     pub right: bool,
     pub start: bool,
     pub select: bool,
+    /// Where a finger is on the screen.
+    pub touch: Option<[f32; 2]>,
 }
 
 unsafe extern "C" {
@@ -50,6 +55,38 @@ pub fn log(text: &str) {
 pub fn world() -> Option<String> {
     [format!("{DATA}/world.hvw"), "app0:world.hvw".into()].into_iter().find(|p| std::fs::File::open(p).is_ok())
 }
+pub fn folder() -> String {
+    DATA.into()
+}
+/// Plays the mixer on a thread of its own, which first makes the sounds. Without sound the game goes on.
+pub fn sound(mixer: Arc<Mutex<Mixer>>) {
+    const GRAIN: usize = 512;
+    let play = move || unsafe {
+        sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_2 as c_int);
+        for s in Sound::all() {
+            let data = synthesize(s);
+            mixer.lock().unwrap().learn(s, data);
+        }
+        log("start: sounds made");
+        let port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM as _, GRAIN as _, OUT as _, SCE_AUDIO_OUT_MODE_STEREO as _);
+        if port < 0 {
+            return log(&format!("no sound: {port:#x}"));
+        }
+        // Ahead of the workers, which fill whole cores.
+        sceKernelChangeThreadPriority(sceKernelGetThreadId(), 96);
+        // One plays while the other is filled.
+        let mut buffers = [[0i16; GRAIN * 2]; 2];
+        let mut turn = 0;
+        loop {
+            mixer.lock().unwrap().mix(&mut buffers[turn]);
+            sceAudioOutOutput(port, buffers[turn].as_ptr().cast());
+            turn ^= 1;
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("sound".into()).stack_size(128 << 10).spawn(play) {
+        log(&format!("no sound: {e}"));
+    }
+}
 pub fn save(name: &str, bytes: &[u8]) -> std::io::Result<String> {
     let path = format!("{DATA}/{name}");
     std::fs::write(&path, bytes)?;
@@ -64,6 +101,13 @@ pub fn pin_worker(i: usize) {
         let mask = [SCE_KERNEL_CPU_MASK_USER_1, SCE_KERNEL_CPU_MASK_USER_2][i & 1];
         sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), mask as c_int);
     }
+}
+
+fn read_touch() -> Option<[f32; 2]> {
+    let mut t: SceTouchData = unsafe { std::mem::zeroed() };
+    unsafe { sceTouchPeek(SCE_TOUCH_PORT_FRONT as _, &mut t, 1) };
+    // The panel counts twice the screen's pixels.
+    (t.reportNum > 0).then(|| [t.report[0].x as f32 / 2.0, t.report[0].y as f32 / 2.0])
 }
 
 fn read_pad() -> Pad {
@@ -86,9 +130,11 @@ fn read_pad() -> Pad {
         r: on(SCE_CTRL_RTRIGGER),
         up: on(SCE_CTRL_UP),
         down: on(SCE_CTRL_DOWN),
+        left: on(SCE_CTRL_LEFT),
         right: on(SCE_CTRL_RIGHT),
         start: on(SCE_CTRL_START),
         select: on(SCE_CTRL_SELECT),
+        touch: read_touch(),
     }
 }
 
@@ -125,6 +171,7 @@ pub fn run() {
     std::panic::set_hook(Box::new(|info| log(&format!("{info}"))));
     unsafe {
         sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
+        sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT as _, SCE_TOUCH_SAMPLING_STATE_START as _);
         scePowerSetArmClockFrequency(444);
         scePowerSetBusClockFrequency(222);
         scePowerSetGpuClockFrequency(222);

@@ -1,67 +1,89 @@
-//! The game: input, ticks, the camera, the benchmark and the overlay. The same on the console and in the PC preview.
+//! The game around the rules: buttons, screens, the camera, what is drawn of all that moves, saving and the benchmark.
+//! The same on the console and in the PC preview.
+use crate::hud::{self, Bag, YELLOW};
 use crate::platform::{self, Pad};
-use crate::render::{Renderer, Scene, Stats, WIDTH};
+use crate::render::{Renderer, Scene, Stats};
+use crate::store::Store;
 use crate::stream::Stream;
-use horizon_vita_core::format::{self, FLUID, Header, S};
+use horizon_vita_core::art;
+use horizon_vita_core::blocks::{Blocks, World};
+use horizon_vita_core::clock;
+use horizon_vita_core::format::{self, Header};
+use horizon_vita_core::items::{BAR, Thing};
+use horizon_vita_core::math::{self, Vec3};
 use horizon_vita_core::mesh::Models;
-use horizon_vita_core::player::{Ground, Input, Player, TICK};
-use std::sync::Arc;
+use horizon_vita_core::mobs::Species;
+use horizon_vita_core::models;
+use horizon_vita_core::player::{Input, TICK};
+use horizon_vita_core::sim::{Act, Sim, Speck};
+use horizon_vita_core::sound::{Mixer, Sound};
+use std::sync::{Arc, Mutex};
 
 pub const MIN_RADIUS: i32 = 2;
 pub const MAX_RADIUS: i32 = 8;
-const WHITE: [u8; 4] = [255, 255, 255, 255];
-const YELLOW: [u8; 4] = [255, 214, 90, 255];
-const SHADE: [u8; 4] = [0, 0, 0, 130];
+/// Seconds between two savings of the player and the mobs.
+const SAVE_EVERY: f32 = 15.0;
+
+/// What the buttons act on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Screen {
+    Play,
+    Menu(usize),
+    Bag(Bag),
+    Help,
+    /// What a benchmark found.
+    Report,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Entry {
+    Resume,
+    Mode,
+    Distance,
+    Hour,
+    Clock,
+    Wild,
+    Volume,
+    Numbers,
+    Help,
+    Bench,
+}
+pub const MENU: [Entry; 10] = [Entry::Resume, Entry::Mode, Entry::Distance, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Volume, Entry::Numbers, Entry::Help, Entry::Bench];
 
 pub struct App {
-    header: Arc<Header>,
-    models: Arc<Models>,
-    stream: Stream,
+    pub header: Arc<Header>,
+    pub models: Arc<Models>,
+    pub blocks: Arc<Blocks>,
+    pub stream: Stream,
     pub render: Renderer,
-    pub player: Player,
+    pub sim: Sim,
     ready: bool,
     lag: f32,
     pub radius: i32,
-    daylight: usize,
-    overlay: bool,
-    help: f32,
+    pub numbers: bool,
+    pub screen: Screen,
+    pub hint: f32,
+    /// How long the held item's name still shows.
+    pub named: f32,
     last: Pad,
+    act: Act,
     since_jump: f32,
-    meter: Meter,
-    bench: Option<Bench>,
-    report: Vec<String>,
-}
-
-struct World<'a>(&'a Header, &'a Models, &'a Stream);
-impl World<'_> {
-    /// `None` where nothing is loaded.
-    fn state(&self, x: i32, y: i32, z: i32) -> Option<u16> {
-        let c = self.2.column(x >> 4, z >> 4)?;
-        let y = y - self.0.min_section * 16;
-        if y < 0 {
-            return None;
-        }
-        Some(match c.sections.get(y as usize / S) {
-            Some(Some(s)) => s.blocks[format::index((x & 15) as usize, y as usize % S, (z & 15) as usize)],
-            _ => 0,
-        })
-    }
-}
-impl Ground for World<'_> {
-    fn boxes(&self, x: i32, y: i32, z: i32, each: &mut dyn FnMut([f32; 6])) {
-        match self.state(x, y, z) {
-            None => each([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
-            Some(id) => self.1.states[id as usize].boxes.iter().for_each(|b| each(b.map(|v| v as f32 / 32.0))),
-        }
-    }
-    fn is_liquid(&self, x: i32, y: i32, z: i32) -> bool {
-        self.state(x, y, z).is_some_and(|id| self.1.states[id as usize].is(FLUID))
-    }
+    since_ahead: f32,
+    ahead: bool,
+    sprint: bool,
+    crouch: f32,
+    pub volume: u8,
+    mixer: Arc<Mutex<Mixer>>,
+    since_save: f32,
+    /// Seconds this frame's ticks took.
+    pub ticking: f32,
+    pub meter: Meter,
+    pub bench: Option<Bench>,
+    pub report: Vec<String>,
 }
 
 /// Frame times of the last two seconds.
 #[derive(Default)]
-struct Meter {
+pub struct Meter {
     frames: std::collections::VecDeque<(f32, f32)>,
 }
 impl Meter {
@@ -71,7 +93,7 @@ impl Meter {
             self.frames.pop_front();
         }
     }
-    fn means(&self) -> (f32, f32) {
+    pub fn means(&self) -> (f32, f32) {
         let n = self.frames.len().max(1) as f32;
         let sum = self.frames.iter().fold((0.0, 0.0), |a, f| (a.0 + f.0, a.1 + f.1));
         (sum.0 / n, sum.1 / n)
@@ -79,15 +101,27 @@ impl Meter {
 }
 
 /// The scenes a benchmark plays, 15 seconds each, with vsync off.
-const SCENES: [&str; 3] = ["TURN ON THE SPOT", "FLY OVER, NEW LAND", "LOOK DOWN FROM HIGH"];
+pub const SCENES: [&str; 4] = ["TURN ON THE SPOT", "FLY OVER, NEW LAND", "LOOK DOWN FROM HIGH", "FORTY MOBS AROUND"];
 const SCENE_TIME: f32 = 15.0;
-struct Bench {
-    scene: usize,
+pub struct Bench {
+    pub scene: usize,
     time: f32,
     start: [f64; 3],
-    frames: Vec<(f32, f32, Stats)>,
+    /// Frame time, what the last one took to prepare, what its ticks took, and what was drawn.
+    frames: Vec<(f32, f32, f32, Stats)>,
     csv: String,
-    before: (Player, bool),
+    /// The game that waits meanwhile.
+    before: Sim,
+}
+
+/// The colour of a light, as the terrain's shader makes it.
+fn glow((sky, block): (u8, u8), daylight: f32) -> Vec3 {
+    let curve = |l: u8| {
+        let l = l as f32 / 15.0;
+        l / (4.0 - 3.0 * l)
+    };
+    let (day, lamp) = (curve(sky) * daylight, curve(block));
+    [0.04 + day + lamp, 0.04 + day + lamp * 0.86, 0.05 + day + lamp * 0.66].map(|v| v.min(1.0))
 }
 
 impl App {
@@ -97,14 +131,52 @@ impl App {
         let render = Renderer::new(&header)?;
         let header = Arc::new(Header { atlas: Vec::new(), ..header });
         let models = Arc::new(Models::new(header.states.clone(), header.atlas_size as usize));
-        let stream = Stream::new(&path, header.clone(), models.clone()).map_err(|e| e.to_string())?;
-        let player = Player::new(header.spawn.map(f64::from), header.yaw);
-        platform::log(&format!("world {path}: {}x{} columns, {} states", header.size_x, header.size_z, header.states.len()));
-        Ok(Self { header, models, stream, render, player, ready: false, lag: 0.0, radius: 5, daylight: 0, overlay: true, help: 12.0, last: Pad::default(), since_jump: 9.0, meter: Meter::default(), bench: None, report: Vec::new() })
+        let blocks = Arc::new(Blocks::new(&header.states));
+        // Without a place to save one can still play.
+        let store = Store::open(&platform::folder(), &header).map_err(|e| platform::log(&format!("no saving: {e}"))).ok();
+        let stream = Stream::new(&path, header.clone(), models.clone(), blocks.clone(), store).map_err(|e| e.to_string())?;
+        let mut sim = Sim::new(header.spawn.map(f64::from), header.yaw);
+        if stream.saved_games().iter().any(|t| sim.load(&blocks, t).is_some()) {
+            platform::log("start: saved game");
+        } else {
+            sim.outfit(&blocks);
+        }
+        platform::log(&format!("world {path}: {}x{} columns, {} states, {} items", header.size_x, header.size_z, header.states.len(), blocks.items.len()));
+        let mixer = Arc::new(Mutex::new(Mixer::default()));
+        platform::sound(mixer.clone());
+        Ok(Self {
+            header,
+            models,
+            blocks,
+            stream,
+            render,
+            sim,
+            ready: false,
+            lag: 0.0,
+            radius: 5,
+            numbers: false,
+            screen: Screen::Play,
+            hint: 14.0,
+            named: 0.0,
+            last: Pad::default(),
+            act: Act::default(),
+            since_jump: 9.0,
+            since_ahead: 9.0,
+            ahead: false,
+            sprint: false,
+            crouch: 0.0,
+            volume: 7,
+            mixer,
+            since_save: 0.0,
+            ticking: 0.0,
+            meter: Meter::default(),
+            bench: None,
+            report: Vec::new(),
+        })
     }
 
     fn center(&self) -> (i32, i32) {
-        (self.player.pos[0].floor() as i32 >> 4, self.player.pos[2].floor() as i32 >> 4)
+        (self.sim.player.pos[0].floor() as i32 >> 4, self.sim.player.pos[2].floor() as i32 >> 4)
     }
     /// Whether all terrain in range is on the GPU.
     pub fn settled(&self) -> bool {
@@ -113,34 +185,55 @@ impl App {
 
     /// One frame, `dt` seconds after the last; `cpu` is what the last one took to prepare.
     pub fn frame(&mut self, pad: &Pad, dt: f32, cpu: f32) -> Stats {
-        let (fresh, gone) = self.stream.update(self.center(), self.radius);
-        gone.into_iter().for_each(|at| self.render.forget(at));
-        fresh.into_iter().for_each(|(at, m)| self.render.add(at, m));
+        let news = self.stream.update(self.center(), self.radius);
+        news.gone.into_iter().for_each(|at| self.render.forget(at));
+        news.fresh.into_iter().for_each(|(at, m)| self.render.add(at, m));
+        news.patched.into_iter().for_each(|(at, m)| self.render.patch(at, m));
         if !self.ready {
             return self.loading();
         }
         self.meter.add(dt, cpu);
-        self.buttons(pad, dt);
         // After a stall the game goes on from where it was instead of racing to catch up.
         let step = dt.min(0.25);
+        self.ticking = 0.0;
+        self.buttons(pad, step);
+        self.last = *pad;
         if self.bench.is_some() {
             self.play_bench(step);
         } else {
-            self.look(pad, step);
-            self.walk(pad, step);
+            self.advance(pad, step);
+            self.since_save += step;
+            if self.since_save > SAVE_EVERY {
+                self.save();
+            }
         }
-        let eye = self.player.eye(if self.bench.is_some() { 1.0 } else { self.lag / TICK });
+        self.play_sounds();
+        let part = if self.bench.as_ref().is_some_and(|b| b.scene < 3) { 1.0 } else { self.lag / TICK };
+        let mut eye = self.sim.player.eye(part);
+        // One bends down smoothly, and the steps show a little.
+        let crouched = pad.circle && self.screen == Screen::Play && !self.sim.player.flying;
+        self.crouch += ((crouched as i32 as f32) - self.crouch) * (step * 14.0).min(1.0);
+        eye[1] -= self.crouch as f64 * 0.3;
+        if self.sim.player.on_ground {
+            eye[1] += (self.sim.player.walked * std::f32::consts::PI).sin().abs() as f64 * 0.045;
+        }
         let [x, y, z] = eye.map(|v| v.floor() as i32);
-        let under_water = World(&self.header, &self.models, &self.stream).is_liquid(x, y, z);
-        let daylight = [1.0, 0.55, 0.12][self.daylight];
-        let stats = self.render.draw(&Scene { eye, yaw: self.player.yaw, pitch: self.player.pitch, radius: self.radius, daylight, under_water });
+        let under_water = self.stream.info(x, y, z).is_some_and(|i| i.fluid && !i.lava);
+        let time = if self.bench.is_some() { 6000.0 } else { self.sim.time as f32 };
+        let daylight = (clock::daylight(time) - 0.2) / 0.8 * 0.87 + 0.13;
+        self.gather(eye, part, daylight);
+        let p = &self.sim.player;
+        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, time, under_water };
+        let stats = self.render.draw(&scene);
         if let Some(b) = &mut self.bench {
             // The first second of a scene still pays for the change of place.
             if b.time > 1.0 {
-                b.frames.push((dt, cpu, stats));
+                b.frames.push((dt, cpu, self.ticking, stats));
             }
         }
-        self.draw_overlay(&stats, dt);
+        self.hint = (self.hint - step).max(0.0);
+        self.named = (self.named - step).max(0.0);
+        hud::draw(self, &stats);
         stats
     }
 
@@ -153,85 +246,348 @@ impl App {
         if self.ready {
             platform::log("start: terrain ready");
         }
-        self.render.clear();
-        self.render.text(330.0, 220.0, 4.0, "HORIZON VITA", WHITE);
-        self.render.rect(330.0, 280.0, 300.0, 10.0, [255, 255, 255, 50]);
-        self.render.rect(330.0, 280.0, 300.0 * part, 10.0, YELLOW);
-        self.render.text(330.0, 300.0, 2.0, "LOADING TERRAIN", WHITE);
-        self.render.overlay();
+        hud::loading(&mut self.render, part);
         Stats::default()
     }
 
+    pub fn save(&mut self) {
+        self.since_save = 0.0;
+        self.stream.save_game(self.sim.save(&self.blocks));
+    }
+
     fn buttons(&mut self, pad: &Pad, dt: f32) {
-        let hit = |now: bool, was: bool| now && !was;
         let was = self.last;
-        self.last = *pad;
+        // The button went down in this frame.
+        let hit = |f: fn(&Pad) -> bool| f(pad) && !f(&was);
         self.since_jump += dt;
+        self.since_ahead += dt;
         if self.bench.is_some() {
-            if hit(pad.circle, was.circle) {
+            if hit(|p| p.circle) {
                 self.end_bench(false);
             }
             return;
         }
-        if hit(pad.select, was.select) {
-            self.overlay = !self.overlay;
+        if hit(|p| p.select) {
+            self.numbers = !self.numbers;
         }
-        if hit(pad.start, was.start) {
-            self.report.clear();
-            self.help = if self.help > 0.0 { 0.0 } else { 30.0 };
+        match self.screen.clone() {
+            Screen::Play => self.play_buttons(pad, &was),
+            Screen::Menu(at) => {
+                if hit(|p| p.start) || hit(|p| p.circle) {
+                    self.screen = Screen::Play;
+                } else if hit(|p| p.down) {
+                    self.screen = Screen::Menu((at + 1) % MENU.len());
+                } else if hit(|p| p.up) {
+                    self.screen = Screen::Menu((at + MENU.len() - 1) % MENU.len());
+                } else if hit(|p| p.cross) || hit(|p| p.right) {
+                    self.choose(MENU[at], 1, hit(|p| p.cross));
+                } else if hit(|p| p.left) {
+                    self.choose(MENU[at], -1, false);
+                }
+            }
+            Screen::Bag(mut bag) => {
+                let open = bag.buttons(pad, &was, dt, &mut self.sim, &self.blocks);
+                self.named = 2.0;
+                self.screen = if open { Screen::Bag(bag) } else { Screen::Play };
+            }
+            Screen::Help | Screen::Report => {
+                if hit(|p| p.start) || hit(|p| p.circle) || hit(|p| p.cross) {
+                    self.screen = Screen::Play;
+                }
+            }
         }
-        if hit(pad.circle, was.circle) {
-            self.report.clear();
+        if self.screen != Screen::Play {
+            self.act = Act::default();
         }
-        if hit(pad.triangle, was.triangle) {
-            self.player.flying = !self.player.flying;
+    }
+
+    fn play_buttons(&mut self, pad: &Pad, was: &Pad) {
+        let hit = |f: fn(&Pad) -> bool| f(pad) && !f(was);
+        if self.sim.dead() {
+            if hit(|p| p.cross) {
+                self.sim.respawn();
+                self.lag = 0.0;
+            }
+            return;
         }
-        if hit(pad.square, was.square) {
-            self.daylight = (self.daylight + 1) % 3;
+        if hit(|p| p.start) {
+            self.hint = 0.0;
+            self.screen = Screen::Menu(0);
+            // Whoever opens the menu may be about to leave.
+            self.stream.save_now();
+            self.save();
+            return;
         }
-        if hit(pad.cross, was.cross) {
-            if self.since_jump < 0.3 {
-                self.player.flying = !self.player.flying;
+        if hit(|p| p.triangle) {
+            self.screen = Screen::Bag(Bag::default());
+            return;
+        }
+        let held = &mut self.sim.inventory.held;
+        let before = *held;
+        if hit(|p| p.right) {
+            *held = (*held + 1) % BAR;
+        }
+        if hit(|p| p.left) {
+            *held = (*held + BAR - 1) % BAR;
+        }
+        if let (Some(at), None) = (pad.touch, was.touch)
+            && let Some(slot) = hud::bar_slot(at)
+        {
+            *held = slot;
+        }
+        if *held != before {
+            self.named = 2.0;
+        }
+        if hit(|p| p.up) {
+            self.sprint = !self.sprint;
+        }
+        if hit(|p| p.square) && !self.sim.survival && let Some(h) = self.sim.hit {
+            // Takes the block one looks at in hand.
+            let id = self.stream.block(h.at[0], h.at[1], h.at[2]).unwrap_or(0);
+            if let Some(item) = self.blocks.item(&self.blocks.get(id).block) {
+                self.sim.inventory.pick(item);
+                self.named = 2.0;
+            }
+        }
+        if hit(|p| p.cross) {
+            if self.since_jump < 0.3 && !self.sim.survival {
+                self.sim.player.flying = !self.sim.player.flying;
                 self.since_jump = 9.0;
             } else {
                 self.since_jump = 0.0;
             }
         }
-        if hit(pad.up, was.up) {
-            self.radius = (self.radius + 1).min(MAX_RADIUS);
+        // Twice forward, quickly, to run.
+        let ahead = -pad.walk[1] > 0.7;
+        if ahead && !self.ahead {
+            self.sprint |= self.since_ahead < 0.35;
+            self.since_ahead = 0.0;
         }
-        if hit(pad.down, was.down) {
-            self.radius = (self.radius - 1).max(MIN_RADIUS);
+        self.ahead = if ahead { true } else { self.ahead && -pad.walk[1] > 0.3 };
+        if -pad.walk[1] < 0.3 && self.since_ahead > 0.35 {
+            self.sprint = false;
         }
-        if hit(pad.right, was.right) {
-            self.start_bench();
+        self.act.attack_now |= hit(|p| p.r);
+        self.act.use_now |= hit(|p| p.l);
+        self.act.attack = pad.r;
+        self.act.use_ = pad.l;
+    }
+
+    fn choose(&mut self, e: Entry, step: i32, press: bool) {
+        let s = &mut self.sim;
+        match e {
+            Entry::Resume if press => self.screen = Screen::Play,
+            Entry::Mode => {
+                s.survival = !s.survival;
+                s.player.flying = false;
+            }
+            Entry::Distance => self.radius = if press && self.radius == MAX_RADIUS { MIN_RADIUS } else { (self.radius + step).clamp(MIN_RADIUS, MAX_RADIUS) },
+            Entry::Hour => s.time = (s.time as i32 + step * 1000).rem_euclid(clock::DAY as i32) as u32 / 1000 * 1000,
+            Entry::Clock => s.clock_runs = !s.clock_runs,
+            Entry::Wild => {
+                s.wild = !s.wild;
+                if !s.wild {
+                    s.mobs.retain(|m| !m.kind().hostile);
+                }
+            }
+            Entry::Volume => self.volume = if press && self.volume == 10 { 0 } else { (self.volume as i32 + step).clamp(0, 10) as u8 },
+            Entry::Numbers => self.numbers = !self.numbers,
+            Entry::Help if press => self.screen = Screen::Help,
+            Entry::Bench if press => self.start_bench(),
+            _ => {}
         }
     }
 
-    fn look(&mut self, pad: &Pad, dt: f32) {
-        // Squared, for fine aim near the middle of the stick.
-        let turn = pad.look.map(|v| v * v.abs() * 3.6 * dt);
-        self.player.yaw = (self.player.yaw + turn[0]).rem_euclid(std::f32::consts::TAU);
-        self.player.pitch = (self.player.pitch + turn[1] * 0.75).clamp(-1.55, 1.55);
-    }
-
-    fn walk(&mut self, pad: &Pad, dt: f32) {
+    /// Looks round and runs the ticks that are due.
+    fn advance(&mut self, pad: &Pad, dt: f32) {
+        let playing = self.screen == Screen::Play && !self.sim.dead();
+        if playing {
+            // Squared, for fine aim near the middle of the stick.
+            let turn = pad.look.map(|v| v * v.abs() * 3.6 * dt);
+            let p = &mut self.sim.player;
+            p.yaw = (p.yaw + turn[0]).rem_euclid(std::f32::consts::TAU);
+            p.pitch = (p.pitch + turn[1] * 0.75).clamp(-1.55, 1.55);
+        }
+        // The menu stops the world; the bag does not.
+        if matches!(self.screen, Screen::Menu(_) | Screen::Help | Screen::Report) {
+            return;
+        }
         self.lag += dt;
-        let input = Input { walk: [pad.walk[0], -pad.walk[1]], jump: pad.cross, sneak: pad.l, sprint: pad.r };
+        let input = if playing { Input { walk: [pad.walk[0], -pad.walk[1]], jump: pad.cross, sneak: pad.circle, sprint: self.sprint && !pad.circle && self.sim.eating == 0 } } else { Input::default() };
         while self.lag >= TICK {
             self.lag -= TICK;
-            self.player.tick(&input, &World(&self.header, &self.models, &self.stream));
+            let act = self.act;
+            (self.act.attack_now, self.act.use_now) = (false, false);
+            let start = std::time::Instant::now();
+            self.sim.tick(&mut self.stream, &input, &act);
+            self.ticking += start.elapsed().as_secs_f32();
+        }
+    }
+
+    fn play_sounds(&mut self) {
+        let sounds = std::mem::take(&mut self.sim.sounds);
+        if sounds.is_empty() || self.volume == 0 {
+            return;
+        }
+        // The audio thread holds the mixer for a moment at a time.
+        let Ok(mut mixer) = self.mixer.lock() else { return };
+        let ear = self.sim.eye();
+        let (sin, cos) = self.sim.player.yaw.sin_cos();
+        for (s, at) in sounds {
+            let d: Vec3 = std::array::from_fn(|i| (at[i] - ear[i]) as f32);
+            let far = math::dot(d, d).sqrt();
+            let reach = if s == Sound::Explode { 64.0 } else { 18.0 };
+            let loud = (1.0 - far / reach).max(0.0) * self.volume as f32 / 10.0;
+            let pan = (-d[0] * cos - d[2] * sin) / far.max(2.0);
+            let pitch = 0.9 + self.sim.random.float() * 0.2;
+            mixer.play(s, loud, pan, pitch);
+        }
+    }
+
+    /// All that is not terrain, as triangles.
+    fn gather(&mut self, eye: [f64; 3], part: f32, daylight: f32) {
+        let mv = &mut self.render.moving;
+        let (w, sim, look) = (&self.stream, &self.sim, &self.models);
+        let from_eye = |last: [f64; 3], at: [f64; 3]| -> Vec3 { std::array::from_fn(|i| (last[i] + (at[i] - last[i]) * part as f64 - eye[i]) as f32) };
+        let light = |at: [f64; 3]| {
+            let b = at.map(|v| v.floor() as i32);
+            glow(w.light(b[0], b[1], b[2]), daylight)
+        };
+        let ahead = math::forward(sim.player.yaw, sim.player.pitch);
+        // Behind one's back, or lost in the haze.
+        let shows = |at: Vec3, size: f32| {
+            let far = (self.radius * 16) as f32;
+            math::dot(at, ahead) > -size && at[0] * at[0] + at[2] * at[2] < far * far
+        };
+        for m in &sim.mobs {
+            if shows(from_eye(m.at, m.at), 2.5) {
+                let e = m.eye();
+                models::mob(&mut mv.art, m, eye, part, light(e));
+            }
+        }
+        let tints = |at: [f64; 3]| -> [Vec3; 4] {
+            let (x, z) = (at[0].floor() as i32, at[2].floor() as i32);
+            let cell = ((z & 15) >> 2) * 4 + ((x & 15) >> 2);
+            let t = w.column(x >> 4, z >> 4).map_or([[120, 190, 90]; 3], |c| c.tints[cell as usize]);
+            let f = |c: [u8; 3]| c.map(|v| v as f32 / 255.0);
+            [[1.0; 3], f(t[0]), f(t[1]), f(t[2])]
+        };
+        let uv = |tile: u16, uv: [u8; 2]| look.uv(tile, uv).map(|v| v as f32 / 65535.0);
+        for d in &sim.drops {
+            let mut at = from_eye(d.last, d.at);
+            if !shows(at, 1.0) {
+                continue;
+            }
+            let age = d.age as f32 + part;
+            at[1] += 0.2 + (age * 0.1).sin() * 0.06;
+            let l = light(d.at);
+            match Thing::of(d.stack.item) {
+                Some(t) => {
+                    let c = models::facing(at, sim.player.yaw, 0.0, 0.42);
+                    models::card(&mut mv.art, c, art::icon(t), models::tinted(l, 1.0, 255));
+                }
+                None => models::block(&mut mv.atlas, &look.states[d.stack.item as usize].quads, uv, tints(d.at), at, [0.0, age * 0.05, 0.0], 0.25, l),
+            }
+        }
+        for f in &sim.falling {
+            let mut at = from_eye(f.last, f.at);
+            at[1] += 0.5;
+            models::block(&mut mv.atlas, &look.states[f.id as usize].quads, uv, tints(f.at), at, [0.0; 3], 0.98, light(f.at));
+        }
+        for a in &sim.arrows {
+            let at = from_eye(a.last, a.at);
+            let v = a.velocity;
+            let l = math::dot(v, v).sqrt().max(1e-4);
+            let d = v.map(|v| v / l * 0.4);
+            let flat = (d[0] * d[0] + d[2] * d[2]).sqrt().max(1e-4);
+            let across = [-d[2] / flat * 0.16, 0.0, d[0] / flat * 0.16];
+            for side in [across, [0.0, 0.16, 0.0]] {
+                let c = [(-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (1.0, 1.0)].map(|(p, q): (f32, f32)| std::array::from_fn(|i| at[i] + d[i] * p + side[i] * q));
+                models::card(&mut mv.art, c, art::ARROW, models::tinted(light(a.at), 1.0, 255));
+            }
+        }
+        for p in &sim.particles {
+            let at = from_eye(p.last, p.at);
+            if !shows(at, 0.5) {
+                continue;
+            }
+            let age = (p.age as f32 + part) / p.life as f32;
+            let size = p.size * if matches!(p.kind, Speck::Crumb(..)) { 1.0 } else { 1.0 - age * 0.6 };
+            let c = models::facing(at, sim.player.yaw, sim.player.pitch, size);
+            let l = light(p.at);
+            match p.kind {
+                Speck::Crumb(id, from) => {
+                    let Some(q) = look.states[id as usize].quads.last() else { continue };
+                    let t = tints(p.at)[q.tint as usize];
+                    let color = models::tinted(std::array::from_fn(|i| l[i] * t[i]), 0.85, 255);
+                    let to = [(0, 0), (0, 32), (32, 32), (32, 0)];
+                    mv.atlas.extend((0..4).map(|i| models::Vertex { pos: c[i], uv: uv(q.tile, [from[0] + to[i].0, from[1] + to[i].1]), color }));
+                }
+                Speck::Smoke => models::card(&mut mv.art, c, art::PUFF, models::tinted(l, 0.55, 255)),
+                Speck::Flame => models::card(&mut mv.art, c, art::PUFF, [255, (190.0 - age * 120.0) as u8, 50, 255]),
+                Speck::Heart => models::card(&mut mv.art, c, art::HEART, [255; 4]),
+            }
+        }
+        if self.bench.is_some() || sim.dead() {
+            return;
+        }
+        if let Some(h) = sim.hit {
+            let info = w.info(h.at[0], h.at[1], h.at[2]);
+            let corner: Vec3 = std::array::from_fn(|i| (h.at[i] as f64 - eye[i]) as f32);
+            if let Some(info) = info {
+                outline(&mut mv.glass, corner, info.outline);
+            }
+            let cracked = sim.mining.filter(|m| m.at == h.at && sim.survival && m.progress > 0.02);
+            if let (Some(m), Some(id)) = (cracked, w.block(h.at[0], h.at[1], h.at[2])) {
+                let p = art::crack((m.progress * art::CRACKS as f32) as usize);
+                for q in &look.states[id as usize].quads {
+                    let pos: [Vec3; 4] = q.pos.map(|c| std::array::from_fn(|i| corner[i] + 0.5 + (c[i] as f32 / 32.0 - 0.5) * 1.004));
+                    mv.glass.extend((0..4).map(|i| models::Vertex { pos: pos[i], uv: p.uv(q.uv[i][0] as f32 / 128.0, q.uv[i][1] as f32 / 128.0), color: [255; 4] }));
+                }
+            }
+        }
+        // The hand, and what it holds.
+        let l = light(eye);
+        let s = if sim.swing > 0 { 1.0 - (sim.swing as f32 - part) / 6.0 } else { 0.0 }.clamp(0.0, 1.0);
+        let (blow, dip) = ((s.sqrt() * std::f32::consts::PI).sin(), (s * std::f32::consts::PI).sin());
+        let walk = if sim.player.on_ground { sim.player.walked * std::f32::consts::PI } else { 0.0 };
+        let mut at = [0.62 - blow * 0.32 + walk.sin() * 0.012, -0.52 + dip * 0.14 - walk.cos().abs() * 0.018 - self.crouch * 0.03, -0.95 - dip * 0.12];
+        if sim.eating > 0 {
+            at = [0.16, -0.38 + (sim.eating as f32 * 1.6).sin() * 0.025, -0.72];
+        }
+        let held = sim.inventory.hand();
+        if held.empty() {
+            models::arm(&mut mv.hand_art, [at[0] + 0.08, at[1] - 0.14, at[2] + 0.2], [-0.62 - blow * 0.5, 0.35 + blow * 0.5, 0.0], [0.19, 0.19, 0.85], std::array::from_fn(|i| l[i] * [0.82, 0.62, 0.48][i]));
+        } else if let Some(t) = Thing::of(held.item) {
+            let (sin, cos) = (0.35 + blow * 0.9f32).sin_cos();
+            // Mirrored, so that a tool points inward, as in the right hand.
+            let c = [(-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (1.0, 1.0)].map(|(x, y): (f32, f32)| {
+                let (x, y) = (x * 0.22, y * 0.22 + 0.12);
+                [at[0] + (x * cos - y * sin) * 0.9, at[1] + x * sin * 0.7 + y * cos, at[2] + x * 0.35 - blow * y * 0.5]
+            });
+            let p = art::icon(t);
+            let uv = [p.uv(1.0, 0.0), p.uv(1.0, 1.0), p.uv(0.0, 1.0), p.uv(0.0, 0.0)];
+            let color = models::tinted(l, 1.0, 255);
+            mv.hand_art.extend((0..4).map(|i| models::Vertex { pos: c[i], uv: uv[i], color }));
+        } else {
+            let quads = &look.states[held.item as usize].quads;
+            // Plants and torches are held a little closer.
+            let size = if self.blocks.get(held.item).boxes.is_empty() { 0.52 } else { 0.34 };
+            models::block(&mut mv.hand_atlas, quads, uv, tints(eye), at, [0.12 + blow * 0.5, 0.8 + blow * 0.6, 0.0], size, l);
         }
     }
 
     pub fn start_bench(&mut self) {
+        self.save();
         self.report.clear();
-        self.help = 0.0;
-        self.lag = 0.0;
-        let before = (self.player.clone(), self.player.flying);
-        self.player = Player::new(self.header.spawn.map(f64::from), self.header.yaw);
-        self.player.flying = true;
-        self.bench = Some(Bench { scene: 0, time: 0.0, start: self.player.pos, frames: Vec::new(), csv: "scene,frame_ms,cpu_ms,sections,draws,quads\n".into(), before });
+        self.screen = Screen::Play;
+        (self.hint, self.lag, self.act) = (0.0, 0.0, Act::default());
+        let start = self.header.spawn.map(f64::from);
+        let mut sim = Sim::new(start, self.header.yaw);
+        // Mobs hunt, but nothing they do lasts.
+        (sim.survival, sim.wild, sim.clock_runs, sim.still, sim.player.flying) = (true, false, false, true, true);
+        let before = std::mem::replace(&mut self.sim, sim);
+        self.bench = Some(Bench { scene: 0, time: 0.0, start, frames: Vec::new(), csv: "scene,frame_ms,cpu_ms,tick_ms,sections,draws,quads\n".into(), before });
         platform::vsync(false);
     }
 
@@ -239,7 +595,7 @@ impl App {
         let Some(b) = &mut self.bench else { return };
         b.time += dt;
         let (t, tau) = (b.time, std::f64::consts::TAU);
-        let p = &mut self.player;
+        let p = &mut self.sim.player;
         let start = b.start;
         match b.scene {
             0 => {
@@ -252,18 +608,44 @@ impl App {
                 p.pos = [start[0] + 72.0 * angle.sin(), start[1] + 14.0, start[2] + 72.0 * (1.0 - angle.cos())];
                 (p.yaw, p.pitch) = ((angle as f32 - std::f32::consts::FRAC_PI_2).rem_euclid(tau as f32), 0.2);
             }
-            _ => {
+            2 => {
                 p.pos = [start[0], start[1] + 60.0, start[2]];
                 (p.yaw, p.pitch) = (t * 0.4, 0.75);
             }
+            _ => {
+                p.pos = [start[0], start[1] + 3.0, start[2]];
+                (p.yaw, p.pitch) = (t * 0.6, 0.3);
+            }
         }
         p.last = p.pos;
+        if b.scene == 3 {
+            if self.sim.mobs.is_empty() {
+                for i in 0..40 {
+                    let (a, r) = (i as f64 * 2.399, 5.0 + (i % 7) as f64 * 2.2);
+                    let (x, z) = (start[0] + a.cos() * r, start[2] + a.sin() * r);
+                    let (lo, hi) = self.stream.heights();
+                    let y = (lo..hi).rev().find(|&y| self.stream.info(x.floor() as i32, y, z.floor() as i32).is_some_and(|i| !i.boxes.is_empty())).unwrap_or(64);
+                    self.sim.birth(Species::ALL[i % 7], [x, y as f64 + 1.0, z], false);
+                }
+            }
+            self.lag += dt;
+            while self.lag >= TICK {
+                self.lag -= TICK;
+                (self.sim.health, self.sim.hurt) = (20.0, 10);
+                let held = self.sim.player.clone();
+                let start = std::time::Instant::now();
+                self.sim.tick(&mut self.stream, &Input::default(), &Act::default());
+                self.ticking += start.elapsed().as_secs_f32();
+                self.sim.player = held;
+            }
+        }
+        let Some(b) = &mut self.bench else { return };
         if b.time < SCENE_TIME {
             return;
         }
         let mut frames: Vec<f32> = b.frames.iter().map(|f| f.0 * 1000.0).collect();
         for f in &b.frames {
-            b.csv += &format!("{},{:.2},{:.2},{},{},{}\n", b.scene, f.0 * 1000.0, f.1 * 1000.0, f.2.sections, f.2.draws, f.2.quads);
+            b.csv += &format!("{},{:.2},{:.2},{:.2},{},{},{}\n", b.scene, f.0 * 1000.0, f.1 * 1000.0, f.2 * 1000.0, f.3.sections, f.3.draws, f.3.quads);
         }
         frames.sort_by(f32::total_cmp);
         let n = b.frames.len().max(1) as f32;
@@ -271,8 +653,8 @@ impl App {
         let worst = &frames[frames.len() - (frames.len() / 100).max(1).min(frames.len())..];
         let low = worst.iter().sum::<f32>() / worst.len().max(1) as f32;
         let cpu = b.frames.iter().map(|f| f.1 * 1000.0).sum::<f32>() / n;
-        let quads = b.frames.iter().map(|f| f.2.quads as f32).sum::<f32>() / n;
-        let draws = b.frames.iter().map(|f| f.2.draws as f32).sum::<f32>() / n;
+        let quads = b.frames.iter().map(|f| f.3.quads as f32).sum::<f32>() / n;
+        let draws = b.frames.iter().map(|f| f.3.draws as f32).sum::<f32>() / n;
         let line = format!("{:<20} {:>5.1} FPS  1% LOW {:>5.1}  CPU {:>4.1} MS  {:>3.0} DRAWS  {:>5.0} QUADS", SCENES[b.scene], 1000.0 / mean, 1000.0 / low, cpu, draws, quads);
         platform::log(&line);
         self.report.push(line);
@@ -285,8 +667,8 @@ impl App {
 
     fn end_bench(&mut self, finished: bool) {
         let Some(b) = self.bench.take() else { return };
-        self.player = b.before.0;
-        self.player.flying = b.before.1;
+        self.sim = b.before;
+        self.lag = 0.0;
         platform::vsync(true);
         if !finished {
             self.report.clear();
@@ -300,40 +682,30 @@ impl App {
         self.report.insert(0, format!("BENCHMARK, {} CHUNKS", self.radius));
         self.report.push(saved);
         self.report.push("CIRCLE CLOSES".into());
+        self.screen = Screen::Report;
     }
     #[cfg(not(target_os = "vita"))]
     pub fn benching(&self) -> bool {
         self.bench.is_some()
     }
+}
 
-    fn draw_overlay(&mut self, s: &Stats, dt: f32) {
-        let r = &mut self.render;
-        if self.overlay {
-            let (frame, cpu) = self.meter.means();
-            let p = self.player.pos;
-            r.rect(8.0, 8.0, 408.0, 68.0, SHADE);
-            r.text(16.0, 14.0, 2.0, &format!("{:.0} FPS  {:.1} MS  CPU {:.1}", 1.0 / frame.max(1e-4), frame * 1000.0, cpu * 1000.0), YELLOW);
-            r.text(16.0, 34.0, 2.0, &format!("{} CHUNKS  {} DRAWS  {} TRI", self.radius, s.draws, s.quads * 2), WHITE);
-            r.text(16.0, 54.0, 2.0, &format!("{:.0} {:.0} {:.0}{}", p[0].floor(), p[1].floor(), p[2].floor(), if self.player.flying { "  FLYING" } else { "" }), WHITE);
+/// The edges of a box as thin dark bars.
+fn outline(out: &mut Vec<models::Vertex>, corner: Vec3, b: [f32; 6]) {
+    let lo: Vec3 = std::array::from_fn(|i| corner[i] + b[i] - 0.002);
+    let hi: Vec3 = std::array::from_fn(|i| corner[i] + b[i + 3] + 0.002);
+    // As thick on the screen from near and far.
+    let mid: Vec3 = std::array::from_fn(|i| (lo[i] + hi[i]) / 2.0);
+    let t = (math::dot(mid, mid).sqrt() * 0.0022).clamp(0.002, 0.012);
+    for axis in 0..3 {
+        let (a, c) = ((axis + 1) % 3, (axis + 2) % 3);
+        for (p, q) in [(lo[a], lo[c]), (lo[a], hi[c]), (hi[a], lo[c]), (hi[a], hi[c])] {
+            let (mut from, mut to) = (lo, hi);
+            (from[a], to[a], from[c], to[c]) = (p - t, p + t, q - t, q + t);
+            models::plain(out, from, to, [0, 0, 0, 150]);
         }
-        if let Some(b) = &self.bench {
-            r.text(16.0, 510.0, 2.0, &format!("BENCHMARK {}/{}: {}  CIRCLE STOPS", b.scene + 1, SCENES.len(), SCENES[b.scene]), YELLOW);
-        }
-        if !self.report.is_empty() && self.bench.is_none() {
-            let h = self.report.len() as f32 * 26.0 + 24.0;
-            r.rect(20.0, 180.0, WIDTH as f32 - 40.0, h, [0, 0, 0, 190]);
-            for (i, line) in self.report.iter().enumerate() {
-                r.text(34.0, 194.0 + i as f32 * 26.0, 1.75, line, if i == 0 { YELLOW } else { WHITE });
-            }
-        }
-        if self.help > 0.0 {
-            self.help -= dt;
-            const HELP: [&str; 8] = ["LEFT STICK   MOVE", "RIGHT STICK  LOOK", "X            JUMP, TWICE TO FLY", "L / R        DOWN OR SNEAK / SPRINT", "SQUARE       TIME OF DAY", "UP / DOWN    RENDER DISTANCE", "RIGHT        BENCHMARK", "SELECT / START  NUMBERS / HELP"];
-            r.rect(8.0, 372.0, 460.0, 164.0, SHADE);
-            for (i, line) in HELP.iter().enumerate() {
-                r.text(18.0, 380.0 + i as f32 * 19.0, 1.75, line, WHITE);
-            }
-        }
-        r.overlay();
     }
 }
+
+/// The line that tells how to begin.
+pub const HINT: (&str, [u8; 4]) = ("START MENU   TRIANGLE ITEMS   R BREAK   L PLACE", YELLOW);

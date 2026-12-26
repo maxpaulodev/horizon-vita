@@ -1,7 +1,6 @@
 //! Imports part of a Minecraft: Java Edition (or Horizon) world. Chunks are read by Horizon's own region and NBT code,
 //! models and textures by its asset code from the player's own game jar. Nothing of the game is kept in this project.
 use crate::atlas::{Alpha, Atlas, Texture, fast_leaves};
-use crate::light::{Optics, light};
 use horizon_assets::bake::{BlockModelTransform, ModelQuad, bake_block_model};
 use horizon_assets::blockstate::{BlockStateDefinition, Condition, Variant, VariantSet};
 use horizon_assets::model::{CuboidModel, Direction};
@@ -9,6 +8,7 @@ use horizon_assets::resolve::ModelLibrary;
 use horizon_assets::zip::Zip;
 use horizon_core::nbt::{Limits, Tag};
 use horizon_core::position::ChunkPos;
+use horizon_vita_core::edit::light;
 use horizon_vita_core::format::*;
 use horizon_vita_core::mesh::box_quads;
 use horizon_world::region::RegionFile;
@@ -83,7 +83,6 @@ struct Blocks {
     models: ModelLibrary,
     atlas: Atlas,
     states: Vec<State>,
-    optics: Optics,
     ids: HashMap<(String, Properties), u16>,
     groups: HashMap<String, u16>,
     definitions: HashMap<String, Option<BlockStateDefinition>>,
@@ -115,8 +114,7 @@ impl Blocks {
             jar,
             models: ModelLibrary::new(models).map_err(|e| e.to_string())?,
             atlas: Atlas::default(),
-            states: vec![State::default()],
-            optics: Optics { blocks: vec![0], glows: vec![0] },
+            states: vec![State { name: "air".into(), ..Default::default() }],
             ids: HashMap::new(),
             groups: HashMap::new(),
             definitions: HashMap::new(),
@@ -132,15 +130,49 @@ impl Blocks {
         let id = if matches!(name.as_str(), "air" | "cave_air" | "void_air" | "light" | "barrier" | "structure_void") {
             0
         } else {
-            let state = self.state(&name, &key.1);
-            let blocks = if state.is(OPAQUE) { 15 } else if state.is(FLUID) || name.ends_with("leaves") { 1 } else { 0 };
+            let mut state = self.state(&name, &key.1);
+            state.opacity = if state.is(OPAQUE) { 15 } else if state.is(FLUID) || name.ends_with("leaves") { 1 } else { 0 };
+            state.glow = glow(&name, &key.1);
+            let properties: Vec<String> = key.1.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            state.name = if properties.is_empty() { name } else { format!("{name}[{}]", properties.join(",")) };
             self.states.push(state);
-            self.optics.blocks.push(blocks);
-            self.optics.glows.push(glow(&name, &key.1));
             u16::try_from(self.states.len() - 1).map_err(|_| "over 65535 block states")?
         };
         self.ids.insert(key, id);
         Ok(id)
+    }
+
+    /// Adds what a player builds with and what water needs to run, whether or not the area holds any.
+    fn more(&mut self) -> Result<(), String> {
+        const BUILDING: &str = "stone cobblestone dirt grass_block sand gravel oak_planks spruce_planks birch_planks dark_oak_planks glass bricks stone_bricks smooth_stone sandstone bookshelf obsidian glowstone sea_lantern torch iron_block gold_block diamond_block white_wool light_gray_wool gray_wool black_wool brown_wool red_wool orange_wool yellow_wool green_wool lime_wool light_blue_wool blue_wool purple_wool pink_wool poppy dandelion";
+        let known = |b: &Self, name: &str| b.jar.read(&format!("assets/minecraft/blockstates/{name}.json")).is_ok();
+        let add = |b: &mut Self, name: &str, p: &[(&str, &str)]| -> Result<(), String> {
+            if known(b, name) {
+                b.id((format!("minecraft:{name}"), p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()))?;
+            }
+            Ok(())
+        };
+        for name in BUILDING.split(' ') {
+            let snowy: &[_] = if name == "grass_block" { &[("snowy", "false")] } else { &[] };
+            add(self, name, snowy)?;
+        }
+        for log in ["oak_log", "spruce_log", "birch_log"] {
+            for axis in ["x", "y", "z"] {
+                add(self, log, &[("axis", axis)])?;
+            }
+        }
+        for kind in ["oak", "cobblestone", "stone_brick"] {
+            for half in ["bottom", "top"] {
+                add(self, &format!("{kind}_slab"), &[("type", half), ("waterlogged", "false")])?;
+                for facing in ["north", "east", "south", "west"] {
+                    add(self, &format!("{kind}_stairs"), &[("facing", facing), ("half", half), ("shape", "straight"), ("waterlogged", "false")])?;
+                }
+            }
+        }
+        for level in ["0", "1", "2", "3", "4", "5", "6", "7", "8"] {
+            add(self, "water", &[("level", level)])?;
+        }
+        Ok(())
     }
 
     fn texture(&mut self, sprite: &str, tint: Option<[u8; 3]>) -> u16 {
@@ -169,7 +201,7 @@ impl Blocks {
             let level = properties.get("level").and_then(|l| l.parse().ok()).unwrap_or(0);
             let mut quads = fluid(self, "minecraft:block/lava_still", 0);
             quads.iter_mut().for_each(|q| q.shade = 0);
-            return State { flags: FLUID | CULL_SAME, group: LAVA, fluid_height: surface(level), quads, boxes: vec![] };
+            return State { flags: FLUID | CULL_SAME, group: LAVA, fluid_height: surface(level), quads, boxes: vec![], ..Default::default() };
         }
         let (mut quads, mut boxes) = self.model(name, properties);
         if quads.is_empty() && name.contains("chest") {
@@ -193,7 +225,7 @@ impl Blocks {
             let level = if name == "water" { properties.get("level").and_then(|l| l.parse().ok()).unwrap_or(0) } else { 0 };
             let mut all = fluid(self, "minecraft:block/water_still", 3);
             all.append(&mut quads);
-            return State { flags: FLUID | TRANSLUCENT | CULL_SAME, group: WATER, fluid_height: surface(level), quads: all, boxes };
+            return State { flags: FLUID | TRANSLUCENT | CULL_SAME, group: WATER, fluid_height: surface(level), quads: all, boxes, ..Default::default() };
         }
         let alpha = |a: Alpha| quads.iter().any(|q| self.atlas.alpha(q.tile) == a);
         let mut flags = 0;
@@ -208,7 +240,7 @@ impl Blocks {
         } else if full {
             flags |= CULL_SAME;
         }
-        State { flags, group, fluid_height: 0, quads, boxes }
+        State { flags, group, quads, boxes, ..Default::default() }
     }
 
     /// The quads and collision boxes of a state's models, taking the first of any random choice.
@@ -296,7 +328,7 @@ fn covers(q: &Quad) -> bool {
 }
 /// The height of a liquid's surface from its `level`.
 fn surface(level: i32) -> u8 {
-    if level >= 8 { 32 } else { (28 - level * 28 / 8).max(3) as u8 }
+    if level == 0 || level >= 8 { 28 } else { ((8 - level) * 32 / 9) as u8 }
 }
 fn passable(name: &str) -> bool {
     const PARTS: [&str; 34] = ["torch", "sapling", "flower", "tulip", "orchid", "allium", "bluet", "daisy", "poppy", "dandelion", "fern", "bush", "vine", "button", "lever", "rail", "sign", "banner", "pressure_plate", "redstone_wire", "tripwire", "kelp", "seagrass", "sugar_cane", "wheat", "carrots", "potatoes", "beetroots", "fire", "portal", "coral_fan", "roots", "sprouts", "mushroom"];
@@ -419,9 +451,10 @@ pub fn build(o: &Options) -> Result<(Header, Vec<Column>), String> {
     if columns.is_empty() {
         return Err(format!("no finished chunks around {} {}; choose another --center", center.0, center.1));
     }
+    blocks.more()?;
     if dark > 0 {
         eprintln!("{dark} chunks were saved without light; lighting the whole area anew");
-        light(&mut columns, &blocks.optics);
+        light(&mut columns, &blocks.states.iter().map(|s| (s.opacity, s.glow)).collect::<Vec<_>>());
     }
     if !blocks.unknown.is_empty() {
         eprintln!("no model, so not drawn: {}", blocks.unknown.join(", "));
@@ -558,7 +591,7 @@ mod tests {
     fn zip(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let crc = |b: &[u8]| !b.iter().fold(!0u32, |mut c, &v| {
             c ^= v as u32;
-            (0..8).for_each(|_| c = c >> 1 ^ (c & 1) * 0xedb8_8320);
+            (0..8).for_each(|_| c = (c >> 1) ^ ((c & 1) * 0xedb8_8320));
             c
         });
         let (mut out, mut directory) = (Vec::new(), Vec::new());

@@ -123,7 +123,8 @@ impl Models {
         let edge = opaque.iter().position(|&o| o).unwrap_or(0) as u16;
         Self { states, opaque, edge, atlas_cells: atlas_size / CELL, atlas_size }
     }
-    fn uv(&self, tile: u16, uv: [u8; 2]) -> [u16; 2] {
+    /// Where a point of a tile lies on the atlas, 65535 = 1.
+    pub fn uv(&self, tile: u16, uv: [u8; 2]) -> [u16; 2] {
         let t = tile as usize;
         let cell = [t % self.atlas_cells, t / self.atlas_cells];
         std::array::from_fn(|i| {
@@ -220,16 +221,21 @@ impl Mesher {
     fn fluid(&mut self, m: &Models, state: &State, base: [i32; 3], tints: &[Tint; 16], p: [i32; 3], at: usize) {
         let same = |n: usize| m.states[self.padded.blocks[n] as usize].group == state.group;
         let above = (at as i32 + STEPS[1]) as usize;
-        let top = if same(above) { UNITS } else { state.fluid_height as i16 };
+        // The surface at the corners: north-west, north-east, south-west, south-east.
+        let tops: [i16; 4] = if same(above) {
+            [UNITS; 4]
+        } else {
+            std::array::from_fn(|i| self.surface(m, state.group, at, [i as i32 % 2, i as i32 / 2]))
+        };
+        let full = tops == [UNITS; 4];
         let faces: [Option<Quad>; 6] = std::array::from_fn(|d| {
             let n = (at as i32 + STEPS[d]) as usize;
             // Side and bottom faces vanish against rock; the surface is lower than the block above, so it stays.
-            if same(n) || (m.opaque[self.padded.blocks[n] as usize] && (d != 1 || top == UNITS)) {
+            if same(n) || (m.opaque[self.padded.blocks[n] as usize] && (d != 1 || full)) {
                 return None;
             }
-            let like = state.quads.get(d)?;
-            let mut q = *like;
-            q.pos.iter_mut().for_each(|c| c[1] = c[1].min(top));
+            let mut q = *state.quads.get(d)?;
+            q.pos.iter_mut().filter(|c| c[1] > 0).for_each(|c| c[1] = tops[(c[0] > 0) as usize + (c[2] > 0) as usize * 2]);
             Some(q)
         });
         let group = if state.is(TRANSLUCENT) { Some(TRANSLUCENT_GROUP) } else { None };
@@ -238,6 +244,26 @@ impl Mesher {
                 self.quad(m, base, tints, p, at, q, group.unwrap_or(d));
             }
         }
+    }
+
+    /// The height of a liquid at a corner: the mean of the four blocks that meet there, sources counting most.
+    fn surface(&self, m: &Models, group: u16, at: usize, corner: [i32; 2]) -> i16 {
+        let (mut sum, mut count) = (0, 0);
+        for i in 0..4 {
+            let n = at as i32 + (corner[0] + i % 2 - 1) * STEPS[5] + (corner[1] + i / 2 - 1) * STEPS[3];
+            let s = &m.states[self.padded.blocks[n as usize] as usize];
+            if s.is(FLUID) && s.group == group {
+                if m.states[self.padded.blocks[(n + STEPS[1]) as usize] as usize].group == group {
+                    return UNITS;
+                }
+                let h = s.fluid_height as i32;
+                let weight = if h >= 26 { 10 } else { 1 };
+                (sum, count) = (sum + h * weight, count + weight);
+            } else if s.boxes.is_empty() {
+                count += 1;
+            }
+        }
+        (sum / count.max(1)) as i16
     }
 
     #[inline]
@@ -430,7 +456,11 @@ mod tests {
     fn water_joins_and_has_a_low_surface() {
         let m = mesh(&[([5, 20, 5], 2), ([5, 21, 5], 2)]);
         assert_eq!(m.starts[9] - m.starts[TRANSLUCENT_GROUP], 10);
-        assert_eq!(m.vertices.iter().map(|v| v.pos[1]).max(), Some(5 * 32 + 28));
+        // Alone, its corners sink toward the air around: 10 parts of 28 to 3 of nothing.
+        assert_eq!(m.vertices.iter().map(|v| v.pos[1]).max(), Some(5 * 32 + 21));
+        // In a pool the middle lies flat at its full height.
+        let pool: Vec<_> = (0..9).map(|i| ([5 + i % 3, 20, 5 + i / 3], 2)).collect();
+        assert_eq!(mesh(&pool).vertices.iter().map(|v| v.pos[1]).max(), Some(4 * 32 + 28));
     }
     #[test]
     fn a_wall_separates_the_faces_on_its_two_sides() {

@@ -1,0 +1,8 @@
+uniform sampler2D atlas;
+uniform float3 fogColor;
+
+float4 main(float2 vTexcoord : TEXCOORD0, float4 vColor : TEXCOORD1, float vFog : TEXCOORD2) : COLOR {
+	float4 t = tex2D(atlas, vTexcoord) * vColor;
+	if (t.a < 0.1f) discard;
+	return float4(lerp(t.rgb, fogColor, vFog), t.a);
+}

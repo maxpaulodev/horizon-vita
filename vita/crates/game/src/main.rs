@@ -1,10 +1,12 @@
-//! Horizon for the PS Vita, first step: walk and fly through a prepared world.
+//! Horizon for the PS Vita: build in a prepared world, among mobs.
 mod app;
 mod gl;
+mod hud;
 #[cfg_attr(target_os = "vita", path = "vita.rs")]
 #[cfg_attr(not(target_os = "vita"), path = "pc.rs")]
 mod platform;
 mod render;
+mod store;
 mod stream;
 
 fn main() {

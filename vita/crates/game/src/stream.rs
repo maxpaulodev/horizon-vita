@@ -1,8 +1,13 @@
-//! Loads and meshes columns on two worker threads, nearest first.
-use horizon_vita_core::format::{self, Column, Header};
+//! The world in memory: loads and meshes columns on two worker threads, nearest first, takes changes to blocks, and
+//! writes changed columns to the memory card.
+use crate::store::{Store, Tables};
+use horizon_vita_core::blocks::{Blocks, Land, World};
+use horizon_vita_core::edit::Area;
+use horizon_vita_core::format::{self, Column, Header, S, index};
 use horizon_vita_core::mesh::{Mesh, Mesher, Models, origin};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::BufReader;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -10,19 +15,45 @@ use std::sync::{Arc, Condvar, Mutex};
 pub type At = (i32, i32);
 type Around = [Option<Arc<Column>>; 9];
 
+/// Every block that is looked up goes through a column's place: the standard hash takes too long for that.
+#[derive(Default)]
+pub struct Quick(u32);
+impl Hasher for Quick {
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_i32(b as i32));
+    }
+    fn write_i32(&mut self, v: i32) {
+        self.0 = (self.0.rotate_left(5) ^ v as u32).wrapping_mul(0x9e37_79b9);
+    }
+    fn finish(&self) -> u64 {
+        // The table takes its place from the low bits and its tag from the top seven.
+        let h = self.0 ^ self.0 >> 15;
+        (h as u64) << 32 | h as u64
+    }
+}
+pub type Map<V> = HashMap<At, V, BuildHasherDefault<Quick>>;
+type Set = HashSet<At, BuildHasherDefault<Quick>>;
+
 enum Job {
     Load(At),
     Mesh(At, Box<Around>),
+    /// Some sections of a column, a bit each.
+    Patch(At, u64, Box<Around>),
+    Save(At, Arc<Column>),
+    Game(String),
 }
 enum Done {
     Load(At, std::io::Result<Option<Column>>),
     Mesh(At, Vec<Mesh>),
+    Patch(At, Vec<(usize, Mesh)>),
+    Save(Option<At>, std::io::Result<()>),
 }
 struct Shared {
     jobs: Mutex<VecDeque<Job>>,
     wake: Condvar,
     header: Arc<Header>,
     models: Arc<Models>,
+    store: Option<Store>,
 }
 
 enum Slot {
@@ -32,25 +63,47 @@ enum Slot {
     Ready(Arc<Column>),
 }
 
+/// What an update brings for the renderer.
+#[derive(Default)]
+pub struct News {
+    pub fresh: Vec<(At, Vec<Mesh>)>,
+    pub patched: Vec<(At, Vec<(usize, Mesh)>)>,
+    pub gone: Vec<At>,
+}
+
 pub struct Stream {
     shared: Arc<Shared>,
+    blocks: Arc<Blocks>,
     done: Receiver<Done>,
-    columns: HashMap<At, Slot>,
-    /// Columns whose mesh was asked for.
-    meshed: HashMap<At, bool>,
+    columns: Map<Slot>,
+    /// Columns whose mesh was asked for, and whether it came.
+    meshed: Map<bool>,
+    /// Sections to mesh again, and the columns that is under way for.
+    stale: Map<u64>,
+    patching: Set,
+    /// Changed columns by how many updates ago, and those being written.
+    unsaved: Map<u32>,
+    saving: Set,
+    /// The player's side of the game to write next, and whether one is being written.
+    game: Option<String>,
+    writing: bool,
     waiting: usize,
     /// Offsets by distance, for the radius in `.0`.
     order: (i32, Vec<At>),
     pub errors: usize,
+    /// Why the last write failed.
+    pub trouble: Option<String>,
 }
 
 /// Jobs handed out at once: enough to keep both threads busy, few enough that turning round is noticed.
 const IN_FLIGHT: usize = 6;
 const THREADS: usize = 2;
+/// Updates a changed column waits for further changes before it is written: about three seconds.
+const REST: u32 = 180;
 
 impl Stream {
-    pub fn new(path: &str, header: Arc<Header>, models: Arc<Models>) -> std::io::Result<Self> {
-        let shared = Arc::new(Shared { jobs: Mutex::default(), wake: Condvar::new(), header, models });
+    pub fn new(path: &str, header: Arc<Header>, models: Arc<Models>, blocks: Arc<Blocks>, store: Option<Store>) -> std::io::Result<Self> {
+        let shared = Arc::new(Shared { jobs: Mutex::default(), wake: Condvar::new(), header, models, store });
         let (send, done) = channel();
         for i in 0..THREADS {
             let (shared, send, file) = (shared.clone(), send.clone(), File::open(path)?);
@@ -59,7 +112,23 @@ impl Stream {
                 work(&shared, &send, file)
             })?;
         }
-        Ok(Self { shared, done, columns: HashMap::new(), meshed: HashMap::new(), waiting: 0, order: (-1, Vec::new()), errors: 0 })
+        Ok(Self {
+            shared,
+            blocks,
+            done,
+            columns: Map::default(),
+            meshed: Map::default(),
+            stale: Map::default(),
+            patching: Set::default(),
+            unsaved: Map::default(),
+            saving: Set::default(),
+            game: None,
+            writing: false,
+            waiting: 0,
+            order: (-1, Vec::new()),
+            errors: 0,
+            trouble: None,
+        })
     }
 
     pub fn column(&self, x: i32, z: i32) -> Option<&Arc<Column>> {
@@ -73,15 +142,46 @@ impl Stream {
     }
     /// Whether everything within `radius` is meshed.
     pub fn settled(&self, center: At, radius: i32) -> bool {
-        self.waiting == 0 && (-radius..=radius).all(|z| (-radius..=radius).all(|x| self.settled_at((center.0 + x, center.1 + z))))
+        self.waiting == 0 && self.stale.is_empty() && (-radius..=radius).all(|z| (-radius..=radius).all(|x| self.settled_at((center.0 + x, center.1 + z))))
     }
     fn settled_at(&self, at: At) -> bool {
         matches!(self.columns.get(&at), Some(Slot::Missing)) || self.meshed.get(&at) == Some(&true)
     }
+    /// Whether nothing is left to write.
+    #[cfg(not(target_os = "vita"))]
+    pub fn saved(&self) -> bool {
+        self.unsaved.is_empty() && self.saving.is_empty() && self.game.is_none() && !self.writing
+    }
 
-    /// Takes finished work and hands out more. Returns new meshes and the columns to forget.
-    pub fn update(&mut self, center: At, radius: i32) -> (Vec<(At, Vec<Mesh>)>, Vec<At>) {
-        let mut fresh = Vec::new();
+    fn around(&self, at: At) -> Option<Box<Around>> {
+        let mut around: Around = Default::default();
+        for (i, a) in around.iter_mut().enumerate() {
+            match self.columns.get(&(at.0 + i as i32 % 3 - 1, at.1 + i as i32 / 3 - 1)) {
+                Some(Slot::Ready(c)) => *a = Some(c.clone()),
+                Some(Slot::Missing) => {}
+                _ => return None,
+            }
+        }
+        around[4].is_some().then(|| Box::new(around))
+    }
+
+    /// Writes the player's side of the game when the workers get to it.
+    pub fn save_game(&mut self, text: String) {
+        if self.shared.store.is_some() {
+            self.game = Some(text);
+        }
+    }
+    pub fn saved_games(&self) -> Vec<String> {
+        self.shared.store.as_ref().map(Store::load_game).unwrap_or_default()
+    }
+    /// Has all changes written at the next update.
+    pub fn save_now(&mut self) {
+        self.unsaved.values_mut().for_each(|a| *a = REST);
+    }
+
+    /// Takes finished work and hands out more.
+    pub fn update(&mut self, center: At, radius: i32) -> News {
+        let mut news = News::default();
         while let Ok(done) = self.done.try_recv() {
             self.waiting -= 1;
             match done {
@@ -100,18 +200,76 @@ impl Stream {
                 Done::Mesh(at, meshes) => {
                     if let Some(m) = self.meshed.get_mut(&at) {
                         *m = true;
-                        fresh.push((at, meshes));
+                        news.fresh.push((at, meshes));
+                    }
+                }
+                Done::Patch(at, sections) => {
+                    self.patching.remove(&at);
+                    if self.meshed.contains_key(&at) {
+                        news.patched.push((at, sections));
+                    }
+                }
+                Done::Save(at, result) => {
+                    match at {
+                        Some(at) => _ = self.saving.remove(&at),
+                        None => self.writing = false,
+                    }
+                    match result {
+                        Ok(()) => self.trouble = None,
+                        Err(e) => {
+                            if self.trouble.is_none() {
+                                crate::platform::log(&format!("could not save: {e}"));
+                            }
+                            self.trouble = Some(e.to_string());
+                            if let Some(at) = at {
+                                // Tried again after the usual rest.
+                                self.unsaved.entry(at).or_insert(0);
+                            }
+                        }
                     }
                 }
             }
         }
         let far = |at: &At| (at.0 - center.0).abs().max((at.1 - center.1).abs());
-        let gone: Vec<At> = self.meshed.keys().filter(|a| far(a) > radius + 1).copied().collect();
-        for at in &gone {
+        news.gone = self.meshed.keys().filter(|a| far(a) > radius + 1).copied().collect();
+        for at in &news.gone {
             self.meshed.remove(at);
         }
-        // A column still being read stays until it arrives.
-        self.columns.retain(|at, s| far(at) <= radius + 2 || matches!(s, Slot::Loading));
+        let mut urgent = Vec::new();
+        for (at, age) in &mut self.unsaved {
+            *age += 1;
+            if (*age > REST || far(at) > radius + 2)
+                && !self.saving.contains(at)
+                && let Some(Slot::Ready(c)) = self.columns.get(at)
+            {
+                self.saving.insert(*at);
+                urgent.push(Job::Save(*at, c.clone()));
+            }
+        }
+        if !self.writing && let Some(text) = self.game.take() {
+            self.writing = true;
+            urgent.push(Job::Game(text));
+        }
+        for j in &urgent {
+            if let Job::Save(at, _) = j {
+                self.unsaved.remove(at);
+            }
+        }
+        // A column still being read stays until it arrives, a changed one until it is written.
+        let (unsaved, saving) = (&self.unsaved, &self.saving);
+        self.columns.retain(|at, s| far(at) <= radius + 2 || matches!(s, Slot::Loading) || unsaved.contains_key(at) || saving.contains(at));
+
+        // Changes come before new land.
+        self.stale.retain(|at, _| self.meshed.contains_key(at));
+        let ready: Vec<At> = self.stale.keys().filter(|at| self.meshed.get(at) == Some(&true) && !self.patching.contains(at)).copied().collect();
+        for at in ready {
+            if let Some(around) = self.around(at) {
+                let mask = self.stale.remove(&at).unwrap_or(0);
+                self.patching.insert(at);
+                urgent.push(Job::Patch(at, mask, around));
+            }
+        }
+
         if self.order.0 != radius {
             let r = radius + 1;
             let mut all: Vec<At> = (-r..=r).flat_map(|z| (-r..=r).map(move |x| (x, z))).collect();
@@ -130,35 +288,101 @@ impl Stream {
                     new.push(Job::Load(at));
                 }
                 Some(Slot::Ready(_)) if far(&at) <= radius && !self.meshed.contains_key(&at) => {
-                    let mut around: Around = Default::default();
-                    let ready = around.iter_mut().enumerate().all(|(i, a)| {
-                        match self.columns.get(&(at.0 + i as i32 % 3 - 1, at.1 + i as i32 / 3 - 1)) {
-                            Some(Slot::Ready(c)) => *a = Some(c.clone()),
-                            Some(Slot::Missing) => {}
-                            _ => return false,
-                        }
-                        true
-                    });
-                    if ready {
+                    if let Some(around) = self.around(at) {
                         self.meshed.insert(at, false);
-                        new.push(Job::Mesh(at, Box::new(around)));
+                        new.push(Job::Mesh(at, around));
                     }
                 }
                 _ => {}
             }
         }
-        if !new.is_empty() {
-            self.waiting += new.len();
-            self.shared.jobs.lock().unwrap().extend(new);
+        if !new.is_empty() || !urgent.is_empty() {
+            self.waiting += new.len() + urgent.len();
+            let mut jobs = self.shared.jobs.lock().unwrap();
+            jobs.extend(new);
+            for j in urgent {
+                jobs.push_front(j);
+            }
+            drop(jobs);
             self.shared.wake.notify_all();
         }
-        (fresh, gone)
+        news
+    }
+}
+
+impl World for Stream {
+    fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        let c = self.column(x >> 4, z >> 4)?;
+        let y = y - self.shared.header.min_section * 16;
+        if y < 0 {
+            return None;
+        }
+        Some(match c.sections.get(y as usize / S) {
+            Some(Some(s)) => s.blocks[index((x & 15) as usize, y as usize % S, (z & 15) as usize)],
+            _ => 0,
+        })
+    }
+    fn light(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
+        let Some(c) = self.column(x >> 4, z >> 4) else { return (0, 0) };
+        let y = y - self.shared.header.min_section * 16;
+        if y < 0 {
+            return (0, 0);
+        }
+        match c.sections.get(y as usize / S) {
+            Some(Some(s)) => {
+                let l = s.light[index((x & 15) as usize, y as usize % S, (z & 15) as usize)];
+                (l >> 4, l & 15)
+            }
+            _ => (15, 0),
+        }
+    }
+    fn blocks(&self) -> &Blocks {
+        &self.blocks
+    }
+    fn heights(&self) -> (i32, i32) {
+        let h = &self.shared.header;
+        (h.min_section * 16, (h.min_section + h.sections as i32) * 16)
+    }
+}
+impl Land for Stream {
+    fn set(&mut self, x: i32, y: i32, z: i32, id: u16) -> bool {
+        let middle = (x >> 4, z >> 4);
+        let place = |i: usize| (middle.0 + i as i32 % 3 - 1, middle.1 + i as i32 / 3 - 1);
+        // Taken out rather than copied: a column nobody else holds is then changed where it is.
+        let columns = std::array::from_fn(|i| {
+            let slot = self.columns.get_mut(&place(i))?;
+            match std::mem::replace(slot, Slot::Missing) {
+                Slot::Ready(c) => Some(c),
+                other => {
+                    *slot = other;
+                    None
+                }
+            }
+        });
+        let (floor, top) = self.heights();
+        let mut area = Area::new(columns, middle, floor, top - floor);
+        let done = area.set(&self.blocks, x, y, z, id);
+        for (i, c) in area.columns.into_iter().enumerate() {
+            let Some(c) = c else { continue };
+            self.columns.insert(place(i), Slot::Ready(c));
+            if area.stale[i] != 0 {
+                *self.stale.entry(place(i)).or_insert(0) |= area.stale[i];
+            }
+            if area.changed[i] {
+                self.unsaved.entry(place(i)).or_insert(0);
+            }
+        }
+        done
+    }
+    fn world(&self) -> &dyn World {
+        self
     }
 }
 
 fn work(shared: &Shared, send: &Sender<Done>, file: File) {
     let mut file = BufReader::with_capacity(64 << 10, file);
     let mut mesher = Mesher::default();
+    let mut tables = Tables::new();
     loop {
         let job = {
             let mut jobs = shared.jobs.lock().unwrap();
@@ -169,9 +393,17 @@ fn work(shared: &Shared, send: &Sender<Done>, file: File) {
                 }
             }
         };
+        let h = &shared.header;
+        let store = shared.store.as_ref();
         let done = match job {
-            Job::Load(at) => Done::Load(at, format::read_column(&mut file, &shared.header, at.0, at.1)),
-            Job::Mesh(at, around) => Done::Mesh(at, mesh(shared, &mut mesher, at, &around)),
+            Job::Load(at) => Done::Load(at, match store.and_then(|s| s.load(at.0, at.1, h, &mut tables)) {
+                Some(c) => Ok(Some(c)),
+                None => format::read_column(&mut file, h, at.0, at.1),
+            }),
+            Job::Mesh(at, around) => Done::Mesh(at, (0..h.sections as usize).map(|sy| mesh(shared, &mut mesher, at, &around, sy)).collect()),
+            Job::Patch(at, mask, around) => Done::Patch(at, (0..h.sections as usize).filter(|sy| mask >> sy & 1 != 0).map(|sy| (sy, mesh(shared, &mut mesher, at, &around, sy))).collect()),
+            Job::Save(at, c) => Done::Save(Some(at), store.map_or(Ok(()), |s| s.save(&c))),
+            Job::Game(text) => Done::Save(None, store.map_or(Ok(()), |s| s.save_game(&text))),
         };
         if send.send(done).is_err() {
             return;
@@ -179,17 +411,13 @@ fn work(shared: &Shared, send: &Sender<Done>, file: File) {
     }
 }
 
-fn mesh(shared: &Shared, mesher: &mut Mesher, at: At, around: &Around) -> Vec<Mesh> {
+fn mesh(shared: &Shared, mesher: &mut Mesher, at: At, around: &Around, sy: usize) -> Mesh {
     let refs: [Option<&Column>; 9] = std::array::from_fn(|i| around[i].as_deref());
     let middle = refs[4].expect("the column being meshed");
-    (0..middle.sections.len())
-        .map(|sy| {
-            if middle.sections[sy].is_none() {
-                return Mesh::default();
-            }
-            mesher.padded.fill(&refs, sy, shared.models.edge);
-            let corner = [at.0 * 16, (shared.header.min_section + sy as i32) * 16, at.1 * 16];
-            mesher.build(&shared.models, corner.map(|b| b - origin(b)), &middle.tints)
-        })
-        .collect()
+    if middle.sections.get(sy).is_none_or(Option::is_none) {
+        return Mesh::default();
+    }
+    mesher.padded.fill(&refs, sy, shared.models.edge);
+    let corner = [at.0 * 16, (shared.header.min_section + sy as i32) * 16, at.1 * 16];
+    mesher.build(&shared.models, corner.map(|b| b - origin(b)), &middle.tints)
 }

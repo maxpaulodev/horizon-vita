@@ -1,12 +1,13 @@
-//! Draws the terrain and the overlay.
+//! Draws the sky, the terrain, everything that moves, the hand and the overlay.
 use crate::gl::*;
-use crate::stream::At;
+use crate::stream::{At, Map};
 use horizon_vita_core::cull::{Culler, Frustum};
 use horizon_vita_core::format::Header;
 use horizon_vita_core::math::{self, Vec3};
 use horizon_vita_core::mesh::{CUTOUT_GROUP, Links, MAX_QUADS, Mesh, TRANSLUCENT_GROUP, Vertex, origin};
-use horizon_vita_core::font;
-use std::collections::{HashMap, VecDeque};
+use horizon_vita_core::models::{self, Vertex as Corner};
+use horizon_vita_core::{art, font};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 
 pub const WIDTH: i32 = 960;
@@ -50,6 +51,27 @@ pub struct Stats {
     pub quads: u32,
 }
 
+/// A picture sheet the overlay and moving things are drawn from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sheet {
+    Font,
+    Atlas,
+    Art,
+}
+
+/// The triangles of moving things, relative to the eye, gathered anew each frame.
+#[derive(Default)]
+pub struct Moving {
+    /// Solid, from the art sheet and from the block atlas.
+    pub art: Vec<Corner>,
+    pub atlas: Vec<Corner>,
+    /// Blended, over everything.
+    pub glass: Vec<Corner>,
+    /// In the hand: in front of all, in eye space.
+    pub hand_art: Vec<Corner>,
+    pub hand_atlas: Vec<Corner>,
+}
+
 pub struct Scene {
     pub eye: [f64; 3],
     pub yaw: f32,
@@ -57,6 +79,8 @@ pub struct Scene {
     pub radius: i32,
     /// 0 night, 1 day.
     pub daylight: f32,
+    /// In ticks, for the sun, the moon and the stars.
+    pub time: f32,
     pub under_water: bool,
 }
 
@@ -71,12 +95,20 @@ struct HudVertex {
 pub struct Renderer {
     passes: [Terrain; 3],
     hud: Program,
+    models: Program,
+    models_at: [i32; 3],
     atlas: u32,
     font: u32,
+    art: u32,
+    moving_buffer: u32,
+    pub moving: Moving,
+    sky: Vec<Corner>,
     quads: u32,
     hud_buffer: u32,
     text: Vec<HudVertex>,
-    columns: HashMap<At, Meshed>,
+    /// Which sheet the overlay's corners from here on use.
+    runs: Vec<(Sheet, usize)>,
+    columns: Map<Meshed>,
     uploads: VecDeque<(At, usize, Mesh)>,
     culler: Culler,
     min_section: i32,
@@ -109,6 +141,60 @@ fn mips(base: &[u8], size: usize) -> Vec<Vec<u8>> {
     out
 }
 
+/// A dome from the haze up to the open sky, the stars, the sun and the moon.
+fn sky(out: &mut Vec<Corner>, time: f32, haze: Vec3, dusk: Option<[f32; 4]>, day: f32) {
+    use horizon_vita_core::clock;
+    use std::f32::consts::TAU;
+    const FAR: f32 = 90.0;
+    let uv = art::WHITE.uv(0.5, 0.5);
+    let byte = |c: Vec3| models::tinted(c, 1.0, 255);
+    let angle = clock::angle(time) * TAU;
+    // The sun goes over from the east, +x, to the west.
+    let sun = [-angle.sin(), angle.cos(), 0.0f32];
+    let zenith = [0.34 * day, 0.55 * day, 0.95 * day];
+    let ring = |i: i32, up: f32| {
+        let a = i as f32 / 16.0 * TAU;
+        [a.cos() * FAR * (1.0 - up * up).sqrt(), up * FAR, a.sin() * FAR * (1.0 - up * up).sqrt()]
+    };
+    let shade = |i: i32, up: f32| -> Vec3 {
+        let base: Vec3 = std::array::from_fn(|c| haze[c] + (zenith[c] - haze[c]) * (up * 1.6).min(1.0));
+        let Some(d) = dusk else { return base };
+        let toward = ((i as f32 / 16.0 * TAU).cos() * sun[0].signum()).max(0.0).powi(2) * (1.0 - up * 2.2).max(0.0) * d[3];
+        std::array::from_fn(|c| base[c] + (d[c] - base[c]) * toward)
+    };
+    for (low, high) in [(-0.12, 0.03), (0.03, 0.2), (0.2, 0.5), (0.5, 1.0)] {
+        for i in 0..16 {
+            for (i, up) in [(i, high), (i, low), (i + 1, low), (i + 1, high)] {
+                out.push(Corner { pos: ring(i, up), uv, color: byte(shade(i, up.max(0.0))) });
+            }
+        }
+    }
+    // Their own axes: along the path, and north.
+    let along = [sun[1], -sun[0], 0.0];
+    let mut disc = |to: Vec3, side: f32, up: f32, half: f32, p: Option<art::Patch>, alpha: u8| {
+        let north = [0.0, 0.0, 1.0];
+        let at: Vec3 = std::array::from_fn(|i| to[i] * FAR * 0.95 + along[i] * side + north[i] * up);
+        let corners = [(-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (1.0, 1.0)].map(|(a, b): (f32, f32)| std::array::from_fn(|i| at[i] + (along[i] * a + north[i] * b) * half));
+        models::card(out, corners, p.unwrap_or(art::WHITE), [255, 255, 255, alpha]);
+    };
+    let stars = clock::stars(time);
+    if stars > 0.02 {
+        for i in 0..90 {
+            // Spread over the whole turning sky, by the golden angle.
+            let h = 1.0 - (i as f32 + 0.5) / 45.0;
+            let a = i as f32 * 2.399_963;
+            let r = (1.0 - h * h).sqrt();
+            let v = [a.cos() * r, h, a.sin() * r];
+            let to: Vec3 = std::array::from_fn(|k| along[k] * v[0] + sun[k] * v[1] + if k == 2 { v[2] } else { 0.0 });
+            if to[1] > -0.05 {
+                disc(to, 0.0, 0.0, 0.22 + (i % 5) as f32 * 0.05, None, (stars * 2.0 * 230.0) as u8);
+            }
+        }
+    }
+    disc(sun, 0.0, 0.0, 11.0, Some(art::SUN), 255);
+    disc(sun.map(|v| -v), 0.0, 0.0, 7.5, Some(art::MOON), 255);
+}
+
 impl Renderer {
     pub fn new(h: &Header) -> Result<Self, String> {
         let terrain = |name: &str, define: &str| -> Result<Terrain, String> {
@@ -117,14 +203,20 @@ impl Renderer {
         };
         let passes = [terrain("terrain", "")?, terrain("plants", "#define CUTOUT\n")?, terrain("water", "#define WATER\n")?];
         let hud = Program::new("overlay", shader!("hud.vert"), shader!("hud.frag"), &[c"aPosition", c"aTexcoord", c"aColor"])?;
+        let models = Program::new("models", shader!("models.vert"), shader!("models.frag"), &[c"aPosition", c"aTexcoord", c"aColor"])?;
+        let models_at = [models.uniform(c"viewproj"), models.uniform(c"fog"), models.uniform(c"fogColor")];
         let index: Vec<u16> = (0..MAX_QUADS).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| (q * 4 + i) as u16)).collect();
         let quads = buffer(ELEMENT_ARRAY_BUFFER, &index, STATIC_DRAW);
         let atlas = texture(&mips(&h.atlas, h.atlas_size as usize), h.atlas_size as usize, LINEAR_MIPMAP_NEAREST);
         let font = texture(&[font::sheet()], 64, NEAREST);
+        let art = texture(&[art::sheet()], art::SIZE, NEAREST);
         crate::platform::log("start: textures");
-        let mut hud_buffer = 0;
-        unsafe { glGenBuffers(1, &mut hud_buffer) };
-        Ok(Self { passes, hud, atlas, font, quads, hud_buffer, text: Vec::new(), columns: HashMap::new(), uploads: VecDeque::new(), culler: Culler::default(), min_section: h.min_section, sections: h.sections as i32 })
+        let (mut hud_buffer, mut moving_buffer) = (0, 0);
+        unsafe {
+            glGenBuffers(1, &mut hud_buffer);
+            glGenBuffers(1, &mut moving_buffer);
+        }
+        Ok(Self { passes, hud, models, models_at, atlas, font, art, moving_buffer, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), min_section: h.min_section, sections: h.sections as i32 })
     }
 
     pub fn add(&mut self, at: At, meshes: Vec<Mesh>) {
@@ -137,6 +229,18 @@ impl Renderer {
         self.uploads.retain(|u| u.0 != at);
         for s in self.columns.remove(&at).into_iter().flat_map(|m| m.sections).flatten() {
             unsafe { glDeleteBuffers(1, &s.buffer) };
+        }
+    }
+    /// Puts sections meshed anew in the place of the old, at once: these are changes the player waits for.
+    pub fn patch(&mut self, at: At, sections: Vec<(usize, Mesh)>) {
+        let Some(c) = self.columns.get_mut(&at) else { return };
+        for (i, mesh) in sections {
+            self.uploads.retain(|u| (u.0, u.1) != (at, i));
+            c.links[i] = mesh.links;
+            let new = (!mesh.vertices.is_empty()).then(|| Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts });
+            if let Some(old) = std::mem::replace(&mut c.sections[i], new) {
+                unsafe { glDeleteBuffers(1, &old.buffer) };
+            }
         }
     }
     pub fn uploading(&self) -> bool {
@@ -154,11 +258,50 @@ impl Renderer {
         }
     }
 
+    /// Draws triangles of moving things; `from` is where they start in the buffer that holds them all.
+    fn batch(&self, from: usize, count: usize, sheet: Sheet) {
+        if count == 0 {
+            return;
+        }
+        unsafe {
+            glBindTexture(TEXTURE_2D, self.sheet(sheet));
+            for (i, (n, kind, norm, at)) in [(3, FLOAT, 0, 0), (2, FLOAT, 0, 12), (4, UNSIGNED_BYTE, 1, 20)].into_iter().enumerate() {
+                glVertexAttribPointer(i as u32, n, kind, norm, 24, (from * 24 + at) as *const c_void);
+            }
+            glDrawElements(TRIANGLES, count.min(MAX_QUADS * 4) as i32 / 4 * 6, UNSIGNED_SHORT, std::ptr::null());
+        }
+    }
+    fn sheet(&self, s: Sheet) -> u32 {
+        match s {
+            Sheet::Font => self.font,
+            Sheet::Atlas => self.atlas,
+            Sheet::Art => self.art,
+        }
+    }
+    fn use_models(&self, m: &math::Mat4, fog: (f32, f32), color: [f32; 3]) {
+        unsafe {
+            glUseProgram(self.models.0);
+            glUniformMatrix4fv(self.models_at[0], 1, 0, m.as_ptr());
+            glUniform2f(self.models_at[1], fog.0, fog.1);
+            glUniform3f(self.models_at[2], color[0], color[1], color[2]);
+            glBindBuffer(ARRAY_BUFFER, self.moving_buffer);
+            glBindBuffer(ELEMENT_ARRAY_BUFFER, self.quads);
+            (0..3).for_each(|i| glEnableVertexAttribArray(i));
+        }
+    }
+
     pub fn draw(&mut self, s: &Scene) -> Stats {
         self.upload();
         let far = (s.radius * 16) as f32;
         let day = 0.05 + 0.95 * s.daylight;
-        let color = if s.under_water { [0.05 * day, 0.16 * day, 0.35 * day] } else { [0.62 * day, 0.77 * day, 0.98 * day] };
+        let dusk = horizon_vita_core::clock::dusk(s.time);
+        let mut color = if s.under_water { [0.05 * day, 0.16 * day, 0.35 * day] } else { [0.62 * day, 0.77 * day, 0.98 * day] };
+        let sun = std::f32::consts::TAU * horizon_vita_core::clock::angle(s.time);
+        if let (Some(d), false) = (dusk, s.under_water) {
+            // The haze takes the dusk's colour when one looks toward the sun.
+            let k = (-math::forward(s.yaw, 0.0)[0] * sun.sin()).max(0.0) * d[3] * 0.6;
+            (0..3).for_each(|i| color[i] += (d[i] - color[i]) * k);
+        }
         let fog = if s.under_water { (2.0, 1.0 / 22.0) } else { (far * 0.72, 1.0 / (far * 0.26)) };
         // Single precision holds from the section grid's point of view: the eye is kept to its own 512-block cell.
         let base = s.eye.map(|v| origin(v.floor() as i32));
@@ -174,6 +317,33 @@ impl Renderer {
             glClearColor(color[0], color[1], color[2], 1.0);
             glDepthMask(1);
             glClear(COLOR_AND_DEPTH);
+            glEnable(BLEND);
+            glBlendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA);
+            glDisable(DEPTH_TEST);
+            glDisable(CULL_FACE);
+            glDepthMask(0);
+        }
+        // All that moves goes to the GPU in one piece.
+        self.sky.clear();
+        if !s.under_water {
+            sky(&mut self.sky, s.time, color, dusk, day);
+        }
+        let mv = &mut self.moving;
+        let lists = [&mut self.sky, &mut mv.art, &mut mv.atlas, &mut mv.glass, &mut mv.hand_art, &mut mv.hand_atlas];
+        let mut starts = [0; 7];
+        for (i, l) in lists.iter().enumerate() {
+            starts[i + 1] = starts[i] + l.len();
+        }
+        let mut all = std::mem::take(lists[0]);
+        lists.into_iter().skip(1).for_each(|l| all.append(l));
+        let len = |i: usize| starts[i + 1] - starts[i];
+        self.use_models(&m, (0.0, 0.0), color);
+        unsafe {
+            if !all.is_empty() {
+                glBufferData(ARRAY_BUFFER, size_of_val(&all[..]) as Size, all.as_ptr().cast(), STREAM_DRAW);
+            }
+            self.batch(starts[0], len(0), Sheet::Art);
+            glDepthMask(1);
             glEnable(DEPTH_TEST);
             glDisable(BLEND);
             glEnable(CULL_FACE);
@@ -187,6 +357,15 @@ impl Renderer {
                 glUniform1f(t.sky, s.daylight);
                 glUniform3f(t.fog_color, color[0], color[1], color[2]);
                 if pass == 2 {
+                    // Mobs and things before the water they may stand in.
+                    glDisableVertexAttribArray(3);
+                    self.use_models(&m, fog, color);
+                    glDisable(CULL_FACE);
+                    self.batch(starts[1], len(1), Sheet::Art);
+                    self.batch(starts[2], len(2), Sheet::Atlas);
+                    glEnableVertexAttribArray(3);
+                    glBindTexture(TEXTURE_2D, self.atlas);
+                    glUseProgram(t.program.0);
                     glEnable(BLEND);
                     glBlendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA);
                     glDisable(CULL_FACE);
@@ -254,7 +433,24 @@ impl Renderer {
                 }
             }
             glDisableVertexAttribArray(3);
+            self.use_models(&m, fog, color);
+            glDepthMask(0);
+            self.batch(starts[3], len(3), Sheet::Art);
+            glDepthMask(1);
+            if len(4) + len(5) > 0 {
+                // The hand is all outer faces of one shape: it needs no depth, only its back faces left out.
+                let hand = math::perspective(70f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 0.05, 10.0);
+                self.use_models(&hand, (0.0, 0.0), color);
+                glDisable(DEPTH_TEST);
+                glEnable(CULL_FACE);
+                self.batch(starts[4], len(4), Sheet::Art);
+                self.batch(starts[5], len(5), Sheet::Atlas);
+            }
         }
+        stats.quads += (all.len() / 4) as u32;
+        // Kept for its memory.
+        all.clear();
+        self.sky = all;
         stats
     }
 
@@ -266,9 +462,20 @@ impl Renderer {
     }
     #[allow(clippy::too_many_arguments)]
     fn glyph(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 2], size: [f32; 2], color: [u8; 4]) {
-        for (a, b) in [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)] {
-            self.text.push(HudVertex { pos: [x + a * w, y + b * h], uv: [(uv[0] + a * size[0]) / 64.0, (uv[1] + b * size[1]) / 64.0], color });
+        let corner = |a: f32, b: f32| ([x + a * w, y + b * h], [(uv[0] + a * size[0]) / 64.0, (uv[1] + b * size[1]) / 64.0]);
+        self.quad(Sheet::Font, [corner(0.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0), corner(1.0, 0.0)], color);
+    }
+    /// Any four corners of the overlay, each a place on the screen and one on the sheet.
+    pub fn quad(&mut self, sheet: Sheet, corners: [([f32; 2], [f32; 2]); 4], color: [u8; 4]) {
+        if self.runs.last().is_none_or(|r| r.0 != sheet) {
+            self.runs.push((sheet, self.text.len()));
         }
+        self.text.extend(corners.map(|(pos, uv)| HudVertex { pos, uv, color }));
+    }
+    /// A picture of the art sheet.
+    pub fn picture(&mut self, x: f32, y: f32, size: f32, p: art::Patch) {
+        let corner = |a: f32, b: f32| ([x + a * size, y + b * size], p.uv(a, b));
+        self.quad(Sheet::Art, [corner(0.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0), corner(1.0, 0.0)], [255; 4]);
     }
     pub fn text(&mut self, x: f32, y: f32, scale: f32, text: &str, color: [u8; 4]) {
         for (i, c) in text.chars().enumerate() {
@@ -299,7 +506,6 @@ impl Renderer {
             glEnable(BLEND);
             glBlendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA);
             glUseProgram(self.hud.0);
-            glBindTexture(TEXTURE_2D, self.font);
             glBindBuffer(ARRAY_BUFFER, self.hud_buffer);
             glBufferData(ARRAY_BUFFER, size_of_val(&self.text[..]) as Size, self.text.as_ptr().cast(), STREAM_DRAW);
             glBindBuffer(ELEMENT_ARRAY_BUFFER, self.quads);
@@ -307,8 +513,15 @@ impl Renderer {
                 glEnableVertexAttribArray(i as u32);
                 glVertexAttribPointer(i as u32, n, kind, norm, 20, at as *const c_void);
             }
-            glDrawElements(TRIANGLES, self.text.len() as i32 / 4 * 6, UNSIGNED_SHORT, std::ptr::null());
+            for (i, &(sheet, from)) in self.runs.iter().enumerate() {
+                let to = self.runs.get(i + 1).map_or(self.text.len(), |r| r.1).min(self.text.len());
+                if to > from {
+                    glBindTexture(TEXTURE_2D, self.sheet(sheet));
+                    glDrawElements(TRIANGLES, (to - from) as i32 / 4 * 6, UNSIGNED_SHORT, (from / 4 * 12) as *const c_void);
+                }
+            }
         }
         self.text.clear();
+        self.runs.clear();
     }
 }

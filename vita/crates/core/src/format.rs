@@ -2,7 +2,7 @@
 //! Columns are LZ4 blocks found through an index, so the console reads one with a single seek.
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-pub const MAGIC: [u8; 4] = *b"HVW1";
+pub const MAGIC: [u8; 4] = *b"HVW2";
 /// Blocks along a section's edge.
 pub const S: usize = 16;
 pub const SECTION: usize = S * S * S;
@@ -43,7 +43,12 @@ pub struct Quad {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
+    /// The block and its properties, as `oak_log[axis=y]`. Saved edits find their blocks again by it.
+    pub name: String,
     pub flags: u8,
+    /// How much light the block takes away (15 = all) and gives.
+    pub opacity: u8,
+    pub glow: u8,
     /// States of one block share a group.
     pub group: u16,
     /// The surface of a liquid in 1/32 block.
@@ -120,6 +125,11 @@ impl Out {
     fn u8(&mut self, v: u8) {
         self.0.push(v);
     }
+    fn text(&mut self, v: &str) {
+        let v = &v.as_bytes()[..v.len().min(255)];
+        self.u8(v.len() as u8);
+        self.0.extend(v);
+    }
     fn u16(&mut self, v: u16) {
         self.0.extend(v.to_le_bytes());
     }
@@ -149,6 +159,10 @@ impl<'a> In<'a> {
     fn u32(&mut self) -> io::Result<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
+    fn text(&mut self) -> io::Result<String> {
+        let n = self.u8()? as usize;
+        Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
+    }
     fn f32(&mut self) -> io::Result<f32> {
         Ok(f32::from_bits(self.u32()?))
     }
@@ -168,6 +182,8 @@ impl Header {
         o.u32(self.atlas_size);
         o.u32(self.states.len() as u32);
         for s in &self.states {
+            o.text(&s.name);
+            o.u8(s.opacity << 4 | s.glow & 15);
             o.u8(s.flags);
             o.u8(s.fluid_height);
             o.u16(s.group);
@@ -210,7 +226,8 @@ impl Header {
             return Err(bad("bad state count"));
         }
         for _ in 0..states {
-            let mut s = State { flags: i.u8()?, fluid_height: i.u8()?, group: i.u16()?, ..Default::default() };
+            let (name, optics) = (i.text()?, i.u8()?);
+            let mut s = State { name, opacity: optics >> 4, glow: optics & 15, flags: i.u8()?, fluid_height: i.u8()?, group: i.u16()?, ..Default::default() };
             let (quads, boxes) = (i.u16()?, i.u16()?);
             for _ in 0..quads {
                 let mut q = Quad::default();
@@ -338,6 +355,9 @@ pub fn write(out: &mut (impl Write + Seek), mut header: Header, columns: &[Colum
 pub fn read_header(file: &mut impl Read) -> io::Result<Header> {
     let mut start = [0; 8];
     file.read_exact(&mut start)?;
+    if start[..4] == *b"HVW1" {
+        return Err(bad("made for Horizon Vita 0.1; prepare it again with this version's converter"));
+    }
     if start[..4] != MAGIC {
         return Err(bad("not a Horizon Vita world"));
     }
@@ -378,7 +398,7 @@ mod tests {
             *b = (i % 300) as u16;
         }
         let c = Column { x: -3, z: 5, sections: vec![Some(s), None, Some(wide)], tints: [[[1, 2, 3], [4, 5, 6], [7, 8, 9]]; 16] };
-        let state = State { flags: OPAQUE, group: 9, fluid_height: 28, quads: vec![Quad { cull: 6, tile: 4, ..Default::default() }], boxes: vec![[0, 0, 0, 32, 32, -1]] };
+        let state = State { name: "oak_log[axis=y]".into(), opacity: 15, glow: 3, flags: OPAQUE, group: 9, fluid_height: 28, quads: vec![Quad { cull: 6, tile: 4, ..Default::default() }], boxes: vec![[0, 0, 0, 32, 32, -1]] };
         let h = Header { min_section: -4, sections: 3, min_x: -4, min_z: 4, size_x: 3, size_z: 2, atlas_size: 32, atlas: vec![7; 4096], states: vec![state; 300], ..Default::default() };
         let mut file = io::Cursor::new(Vec::new());
         write(&mut file, h.clone(), std::slice::from_ref(&c)).unwrap();
@@ -396,7 +416,7 @@ mod tests {
     }
     #[test]
     fn damage_is_an_error_not_a_crash() {
-        assert!(read_header(&mut &b"HVW1\x10\0\0\0abc"[..]).is_err());
+        assert!(read_header(&mut &b"HVW2\x10\0\0\0abc"[..]).is_err());
         assert!(decode_column(&[255; 40], 0, 0, 4, 1).is_err());
     }
 }

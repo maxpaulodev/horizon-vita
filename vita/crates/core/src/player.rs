@@ -1,8 +1,8 @@
 //! Walking and flying at Minecraft's speeds: 20 ticks a second, drawn between ticks.
 use crate::math::Vec3;
 
-const WIDTH: f32 = 0.6;
-const HEIGHT: f32 = 1.8;
+pub const WIDTH: f32 = 0.6;
+pub const HEIGHT: f32 = 1.8;
 pub const EYE: f32 = 1.62;
 const STEP: f32 = 0.6;
 pub const TICK: f32 = 0.05;
@@ -33,11 +33,17 @@ pub struct Player {
     pub pitch: f32,
     pub on_ground: bool,
     pub flying: bool,
+    pub wet: bool,
+    /// How far the player has fallen since last on the ground, and that same distance on the tick of the landing.
+    pub fall: f32,
+    pub landed: Option<f32>,
+    /// Blocks walked, for footsteps and the swing of the view.
+    pub walked: f32,
 }
 
 impl Player {
     pub fn new(pos: [f64; 3], yaw: f32) -> Self {
-        Self { pos, last: pos, velocity: [0.0; 3], yaw, pitch: 0.0, on_ground: false, flying: false }
+        Self { pos, last: pos, velocity: [0.0; 3], yaw, pitch: 0.0, on_ground: false, flying: false, wet: false, fall: 0.0, landed: None, walked: 0.0 }
     }
 
     /// The eye, `part` of the way from the last tick to this one.
@@ -52,6 +58,8 @@ impl Player {
         let at = |p: &[f64; 3], up: f64| [p[0].floor() as i32, (p[1] + up).floor() as i32, p[2].floor() as i32];
         let [x, y, z] = at(&self.pos, 0.4);
         let wet = ground.is_liquid(x, y, z);
+        self.wet = wet;
+        self.landed = None;
         let v = &mut self.velocity;
         let slip = if self.on_ground && !self.flying { 0.6 * 0.91 } else { 0.91 };
         let speed = if input.sprint { 1.3 } else if input.sneak && !self.flying { 0.3 } else { 1.0 };
@@ -83,7 +91,16 @@ impl Player {
                 v[2] += cos * 0.2;
             }
         }
+        if input.sneak && self.on_ground && !self.flying {
+            self.hold_back(ground);
+        }
         self.travel(ground);
+        let down = (self.last[1] - self.pos[1]) as f32;
+        if self.on_ground {
+            self.landed = (self.fall > 0.0).then_some(self.fall + down.max(0.0));
+            self.walked += ((self.pos[0] - self.last[0]).powi(2) + (self.pos[2] - self.last[2]).powi(2)).sqrt() as f32;
+        }
+        self.fall = if self.on_ground || self.flying || wet { 0.0 } else { (self.fall + down).max(0.0) };
         let v = &mut self.velocity;
         if self.flying {
             v[0] *= slip;
@@ -102,18 +119,36 @@ impl Player {
         }
     }
 
+    /// Keeps a sneaking player from walking off an edge.
+    fn hold_back(&mut self, ground: &impl Ground) {
+        let held = |x: f32, z: f32| sweep([self.pos[0] + x as f64, self.pos[1], self.pos[2] + z as f64], [0.0, -STEP, 0.0], [WIDTH, HEIGHT], ground)[1] > -STEP;
+        let ease = |v: f32| if v.abs() < 0.05 { 0.0 } else { v - 0.05 * v.signum() };
+        let [mut x, _, mut z] = self.velocity;
+        while x != 0.0 && !held(x, 0.0) {
+            x = ease(x);
+        }
+        while z != 0.0 && !held(0.0, z) {
+            z = ease(z);
+        }
+        while x != 0.0 && z != 0.0 && !held(x, z) {
+            (x, z) = (ease(x), ease(z));
+        }
+        (self.velocity[0], self.velocity[2]) = (x, z);
+    }
+
     fn travel(&mut self, ground: &impl Ground) {
+        let me = [WIDTH, HEIGHT];
         let want = self.velocity;
-        let got = sweep(self.pos, want, ground);
+        let got = sweep(self.pos, want, me, ground);
         let blocked = |g: &Vec3| g[0] != want[0] || g[2] != want[2];
         let mut best = got;
         // Steps up ledges as the game does, by trying the same move from higher up.
         if blocked(&got) && self.on_ground && !self.flying {
-            let up = sweep(self.pos, [0.0, STEP, 0.0], ground)[1];
+            let up = sweep(self.pos, [0.0, STEP, 0.0], me, ground)[1];
             let lifted = [self.pos[0], self.pos[1] + up as f64, self.pos[2]];
-            let across = sweep(lifted, [want[0], 0.0, want[2]], ground);
+            let across = sweep(lifted, [want[0], 0.0, want[2]], me, ground);
             let there = [lifted[0] + across[0] as f64, lifted[1], lifted[2] + across[2] as f64];
-            let down = sweep(there, [0.0, -up, 0.0], ground)[1];
+            let down = sweep(there, [0.0, -up, 0.0], me, ground)[1];
             if across[0].powi(2) + across[2].powi(2) > got[0].powi(2) + got[2].powi(2) + 1e-7 {
                 best = [across[0], up + down, across[2]];
             }
@@ -133,16 +168,18 @@ impl Player {
     }
 }
 
-/// How far the player's box gets along `by`: down or up first, then the longer way across.
-fn sweep(from: [f64; 3], by: Vec3, ground: &impl Ground) -> Vec3 {
+/// How far a box standing at `from`, `size` wide and high, gets along `by`: down or up first, then the longer way
+/// across.
+pub fn sweep(from: [f64; 3], by: Vec3, size: [f32; 2], ground: &(impl Ground + ?Sized)) -> Vec3 {
     // Relative to the block at the feet, so that single precision is enough anywhere in the world.
     let base = from.map(|v| v.floor() as i32);
     let p: Vec3 = std::array::from_fn(|i| (from[i] - base[i] as f64) as f32);
-    let h = WIDTH / 2.0;
-    let mut me = [p[0] - h, p[1], p[2] - h, p[0] + h, p[1] + HEIGHT, p[2] + h];
-    let lo: [i32; 3] = std::array::from_fn(|i| (me[i] + by[i].min(0.0)).floor() as i32 - 1);
-    let hi: [i32; 3] = std::array::from_fn(|i| (me[i + 3] + by[i].max(0.0)).floor() as i32 + 1);
-    let mut boxes: Vec<[f32; 6]> = Vec::new();
+    let h = size[0] / 2.0;
+    let mut me = [p[0] - h, p[1], p[2] - h, p[0] + h, p[1] + size[1], p[2] + h];
+    // One more below: fences reach half a block over their own. Nothing reaches out sideways.
+    let lo: [i32; 3] = std::array::from_fn(|i| (me[i] + by[i].min(0.0) - 1e-3).floor() as i32 - (i == 1) as i32);
+    let hi: [i32; 3] = std::array::from_fn(|i| (me[i + 3] + by[i].max(0.0) + 1e-3).floor() as i32);
+    let mut boxes: Vec<[f32; 6]> = Vec::with_capacity(8);
     for y in lo[1]..=hi[1] {
         for z in lo[2]..=hi[2] {
             for x in lo[0]..=hi[0] {
@@ -216,6 +253,19 @@ mod tests {
             top = top.max(p.pos[1]);
         }
         assert!((top - 64.5).abs() < 0.01 && (p.pos[0] - 7.7).abs() < 0.01, "{p:?} {top}");
+    }
+    #[test]
+    fn sneaking_stops_at_an_edge_and_a_fall_is_measured() {
+        let mut p = Player::new([8.5, 66.0, 0.5], EAST);
+        let sneak = Input { walk: [0.0, 1.0], sneak: true, ..Default::default() };
+        (0..80).for_each(|_| p.tick(&sneak, &Flat));
+        assert!(p.on_ground && (p.pos[1] - 66.0).abs() < 1e-3 && p.pos[0] < 9.3, "{p:?}");
+        let mut fell = None;
+        for _ in 0..60 {
+            p.tick(&Input { sneak: false, ..sneak }, &Flat);
+            fell = fell.or(p.landed);
+        }
+        assert!((fell.unwrap() - 2.0).abs() < 0.01, "{fell:?}");
     }
     #[test]
     fn jumps_a_block_and_a_quarter() {

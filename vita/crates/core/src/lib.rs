@@ -1,10 +1,20 @@
 //! The platform-independent half of the Vita client. Everything here runs and is tested on a PC.
+pub mod art;
+pub mod blocks;
+pub mod clock;
 pub mod cull;
+pub mod edit;
 pub mod font;
 pub mod format;
 pub mod math;
+pub mod items;
 pub mod mesh;
+pub mod mobs;
+pub mod models;
 pub mod player;
+pub mod random;
+pub mod sim;
+pub mod sound;
 
 /// Faces in this order everywhere: down, up, north (-z), south (+z), west (-x), east (+x).
 pub const DIRS: [[i32; 3]; 6] = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];

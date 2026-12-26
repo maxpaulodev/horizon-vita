@@ -2,7 +2,6 @@
 mod atlas;
 mod demo;
 mod java;
-mod light;
 
 use horizon_vita_core::format::{self, Column, Header};
 use std::path::PathBuf;

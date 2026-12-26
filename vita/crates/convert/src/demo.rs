@@ -1,9 +1,10 @@
 //! The demo world that comes with the game. Terrain from Horizon's own noise; every texture is drawn here, so it
 //! holds nothing of Mojang's.
 use crate::atlas::{Atlas, Texture, fast_leaves};
-use crate::light::{Optics, light};
 use horizon_core::noise::PerlinNoise;
 use horizon_core::random::LegacyRandom;
+use horizon_vita_core::edit::light;
+use horizon_vita_core::DIRS;
 use horizon_vita_core::format::*;
 use horizon_vita_core::mesh::box_quads;
 
@@ -43,13 +44,10 @@ fn dim(p: [u8; 4], by: i32) -> [i32; 4] {
 struct Kit {
     atlas: Atlas,
     states: Vec<State>,
-    optics: Optics,
 }
 impl Kit {
-    fn add(&mut self, state: State, blocks: u8, glows: u8) -> u16 {
-        self.states.push(State { group: self.states.len() as u16, ..state });
-        self.optics.blocks.push(blocks);
-        self.optics.glows.push(glows);
+    fn add(&mut self, name: &str, state: State, opacity: u8, glow: u8) -> u16 {
+        self.states.push(State { name: name.into(), group: self.states.len() as u16, opacity, glow, ..state });
         self.states.len() as u16 - 1
     }
     fn tile(&mut self, t: Texture) -> u16 {
@@ -57,18 +55,60 @@ impl Kit {
         self.atlas.tile(&name, || t)
     }
     /// A full block; `t` is bottom, top, sides.
-    fn cube(&mut self, t: [Texture; 3], tint: [u8; 3]) -> u16 {
+    fn cube(&mut self, name: &str, t: [Texture; 3], tint: [u8; 3]) -> u16 {
         let [b, u, s] = t.map(|t| self.tile(t));
         let quads = box_quads([0, 0, 0, 32, 32, 32], [b, u, s, s, s, s], [tint[0], tint[1], tint[2], tint[2], tint[2], tint[2]]);
-        self.add(State { flags: OPAQUE, quads, boxes: vec![[0, 0, 0, 32, 32, 32]], ..Default::default() }, 15, 0)
+        self.add(name, State { flags: OPAQUE, quads, boxes: vec![[0, 0, 0, 32, 32, 32]], ..Default::default() }, 15, 0)
     }
-    fn all(&mut self, t: Texture) -> u16 {
-        self.cube([t; 3], [0; 3])
-    }
-    fn plant(&mut self, t: Texture, tint: u8) -> u16 {
+    fn all(&mut self, name: &str, t: Texture) -> u16 {
         let tile = self.tile(t);
-        self.add(State { flags: CUTOUT, quads: cross(tile, tint), ..Default::default() }, 0, 0)
+        self.add(name, State { flags: OPAQUE, quads: box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [0; 6]), boxes: vec![[0, 0, 0, 32, 32, 32]], ..Default::default() }, 15, 0)
     }
+    /// A log, lying each way; the upright one is returned.
+    fn log(&mut self, name: &str, end: Texture, side: Texture) -> u16 {
+        let [e, s] = [end, side].map(|t| self.tile(t));
+        let quads = box_quads([0, 0, 0, 32, 32, 32], [e, e, s, s, s, s], [0; 6]);
+        let state = |quads| State { flags: OPAQUE, quads, boxes: vec![[0, 0, 0, 32, 32, 32]], ..Default::default() };
+        let id = self.add(&format!("{name}[axis=y]"), state(quads.clone()), 15, 0);
+        self.add(&format!("{name}[axis=x]"), state(turned(&quads, |[x, y, z]| [32 - y, x, z])), 15, 0);
+        self.add(&format!("{name}[axis=z]"), state(turned(&quads, |[x, y, z]| [x, z, 32 - y])), 15, 0);
+        id
+    }
+    /// Slabs and stairs of a block's texture; the lower slab is returned.
+    fn cuts(&mut self, name: &str, tile: u16) -> u16 {
+        let slab = |low: i16| State { quads: box_quads([0, low, 0, 32, low + 16, 32], [tile; 6], [0; 6]), boxes: vec![[0, low, 0, 32, low + 16, 32]], ..Default::default() };
+        let id = self.add(&format!("{name}_slab[type=bottom]"), slab(0), 0, 0);
+        self.add(&format!("{name}_slab[type=top]"), slab(16), 0, 0);
+        for (half, low, high) in [("bottom", 0, 16), ("top", 16, 0)] {
+            // The step is at the back when one climbs north.
+            let boxes = [[0, low, 0, 32, low + 16, 32], [0, high, 0, 32, high + 16, 16]];
+            let mut quads: Vec<Quad> = boxes.iter().flat_map(|&b| box_quads(b, [tile; 6], [0; 6])).collect();
+            let mut boxes = boxes.to_vec();
+            for facing in ["north", "east", "south", "west"] {
+                self.add(&format!("{name}_stairs[facing={facing},half={half}]"), State { quads: quads.clone(), boxes: boxes.clone(), ..Default::default() }, 0, 0);
+                let quarter = |[x, y, z]: [i16; 3]| [32 - z, y, x];
+                quads = turned(&quads, quarter);
+                boxes = boxes.iter().map(|b| {
+                    let (a, c) = (quarter([b[0], b[1], b[2]]), quarter([b[3], b[4], b[5]]));
+                    [a[0].min(c[0]), a[1].min(c[1]), a[2].min(c[2]), a[0].max(c[0]), a[1].max(c[1]), a[2].max(c[2])]
+                }).collect();
+            }
+        }
+        id
+    }
+    fn plant(&mut self, name: &str, t: Texture, tint: u8) -> u16 {
+        let tile = self.tile(t);
+        self.add(name, State { flags: CUTOUT, quads: cross(tile, tint), ..Default::default() }, 0, 0)
+    }
+}
+/// Quads carried round by a turn of the block about its middle.
+fn turned(quads: &[Quad], turn: impl Fn([i16; 3]) -> [i16; 3]) -> Vec<Quad> {
+    let side = |d: u8| {
+        let Some(v) = DIRS.get(d as usize) else { return d };
+        let (a, b) = (turn([16; 3]), turn(std::array::from_fn(|i| 16 + v[i] as i16)));
+        DIRS.iter().position(|w| (0..3).all(|i| w[i] == (b[i] - a[i]) as i32)).unwrap() as u8
+    };
+    quads.iter().map(|q| Quad { pos: q.pos.map(&turn), cull: side(q.cull), dir: side(q.dir), ..*q }).collect()
 }
 /// Two crossed cards, each seen from both sides.
 fn cross(tile: u16, tint: u8) -> Vec<Quad> {
@@ -87,7 +127,7 @@ fn cross(tile: u16, tint: u8) -> Vec<Quad> {
 }
 
 pub fn build(size: i32) -> Result<(Header, Vec<Column>), String> {
-    let mut k = Kit { atlas: Atlas::default(), states: vec![State::default()], optics: Optics { blocks: vec![0], glows: vec![0] } };
+    let mut k = Kit { atlas: Atlas::default(), states: vec![State { name: "air".into(), ..Default::default() }] };
     let stone_t = grain([126, 126, 128], 14, 1);
     let dirt_t = grain([134, 96, 67], 22, 2);
     let turf = grain([172, 178, 168], 34, 3);
@@ -99,7 +139,7 @@ pub fn build(size: i32) -> Result<(Header, Vec<Column>), String> {
     };
     let ore = |c: [i32; 3], salt| {
         over(stone_t, move |x, y, p| {
-            let blob = hash(x / 3, y / 3, 0, salt) % 4 == 0 && hash(x, y, 0, salt) % 4 != 0;
+            let blob = hash(x / 3, y / 3, 0, salt).is_multiple_of(4) && !hash(x, y, 0, salt).is_multiple_of(4);
             if blob { [c[0], c[1], c[2], 255] } else { rgb(p) }
         })
     };
@@ -115,13 +155,13 @@ pub fn build(size: i32) -> Result<(Header, Vec<Column>), String> {
     let foliage = |salt| paint(move |x, y| {
         let h = hash(x, y, 0, salt) % 256;
         let v = 120 + (h % 90) as i32 + if y % 5 == 0 { -22 } else { 0 };
-        [v, v, v, if h % 5 == 0 { 0 } else { 255 }]
+        [v, v, v, if h.is_multiple_of(5) { 0 } else { 255 }]
     });
 
-    let bedrock = k.all(grain([74, 74, 78], 50, 4));
-    let stone = k.all(stone_t);
-    let deepslate = k.all(over(grain([78, 78, 86], 12, 5), |_, y, p| dim(p, if y % 4 == 0 { 14 } else { 0 })));
-    let dirt = k.all(dirt_t);
+    let bedrock = k.all("bedrock", grain([74, 74, 78], 50, 4));
+    let stone = k.all("stone", stone_t);
+    let deepslate = k.all("deepslate", over(grain([78, 78, 86], 12, 5), |_, y, p| dim(p, if y % 4 == 0 { 14 } else { 0 })));
+    let dirt = k.all("dirt", dirt_t);
     let grass = {
         // A strip of turf over dirt. The strip takes the biome's green only roughly, as its own colour.
         let side = over(dirt_t, |x, y, p| {
@@ -129,76 +169,109 @@ pub fn build(size: i32) -> Result<(Header, Vec<Column>), String> {
             let v = turf[(y * 16 + x) as usize][0] as i32;
             if y <= edge { [v * 116 / 255, v * 178 / 255, v * 80 / 255, 255] } else { rgb(p) }
         });
-        k.cube([dirt_t, turf, side], [0, 1, 0])
+        k.cube("grass_block", [dirt_t, turf, side], [0, 1, 0])
     };
-    let sand = k.all(grain([219, 207, 163], 12, 7));
-    let gravel = k.all(grain([136, 128, 126], 44, 8));
+    let sand = k.all("sand", grain([219, 207, 163], 12, 7));
+    let gravel = k.all("gravel", grain([136, 128, 126], 44, 8));
     let snow = {
         let top = grain([242, 248, 252], 6, 9);
         let side = over(dirt_t, |x, y, p| if y <= 3 + (hash(x, 1, 0, 6) % 2) as i32 { [240, 246, 250, 255] } else { rgb(p) });
-        k.cube([dirt_t, top, side], [0; 3])
+        k.cube("snow_block", [dirt_t, top, side], [0; 3])
     };
-    let coal = k.all(ore([44, 44, 46], 10));
-    let iron = k.all(ore([216, 175, 147], 11));
-    let gold = k.all(ore([250, 222, 80], 12));
-    let oak = k.cube([rings([178, 142, 88]), rings([178, 142, 88]), bark([108, 84, 50], 13)], [0; 3]);
+    let coal = k.all("coal_ore", ore([44, 44, 46], 10));
+    let iron = k.all("iron_ore", ore([216, 175, 147], 11));
+    let gold = k.all("gold_ore", ore([250, 222, 80], 12));
+    let oak = k.log("oak_log", rings([178, 142, 88]), bark([108, 84, 50], 13));
     let birch = {
-        let side = paint(|x, y| if hash(x / 4, y, 0, 14) % 9 == 0 { [58, 56, 52, 255] } else { let d = (hash(x, y, 1, 14) % 14) as i32; [214 + d, 214 + d, 208 + d, 255] });
-        k.cube([rings([196, 178, 124]), rings([196, 178, 124]), side], [0; 3])
+        let side = paint(|x, y| if hash(x / 4, y, 0, 14).is_multiple_of(9) { [58, 56, 52, 255] } else { let d = (hash(x, y, 1, 14) % 14) as i32; [214 + d, 214 + d, 208 + d, 255] });
+        k.log("birch_log", rings([196, 178, 124]), side)
     };
-    let leaves = |k: &mut Kit, t: Texture| {
+    let leaves = |k: &mut Kit, name: &str, t: Texture| {
         let tile = k.tile(fast_leaves(t));
-        k.add(State { flags: CULL_SAME, quads: box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [2; 6]), boxes: vec![[0, 0, 0, 32, 32, 32]], ..Default::default() }, 1, 0)
+        k.add(name, State { flags: CULL_SAME, quads: box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [2; 6]), boxes: vec![[0, 0, 0, 32, 32, 32]], ..Default::default() }, 1, 0)
     };
-    let oak_leaves = leaves(&mut k, foliage(15));
-    let birch_leaves = leaves(&mut k, over(foliage(16), |_, _, p| [p[0] as i32 + 24, p[1] as i32 + 22, p[2] as i32, p[3] as i32]));
+    let oak_leaves = leaves(&mut k, "oak_leaves", foliage(15));
+    let birch_leaves = leaves(&mut k, "birch_leaves", over(foliage(16), |_, _, p| [p[0] as i32 + 24, p[1] as i32 + 22, p[2] as i32, p[3] as i32]));
     let planks_t = over(grain([176, 140, 86], 12, 17), |x, y, p| dim(p, if y % 4 == 3 { 44 } else if x == (y / 4 * 5 + 3) % 16 { 30 } else { 0 }));
-    let planks = k.all(planks_t);
-    let cobble = k.all(over(grain([122, 122, 122], 20, 18), |x, y, p| {
+    let planks = k.all("oak_planks", planks_t);
+    let cobble_t = over(grain([122, 122, 122], 20, 18), |x, y, p| {
         let near = |x: i32, y: i32| hash(x.div_euclid(5), y.div_euclid(4), 0, 19) % 3;
         dim(p, if near(x, y) != near(x + 1, y) || near(x, y) != near(x, y + 1) { 46 } else { (near(x, y) * 10) as i32 - 10 })
-    }));
-    let brick = k.all(bricks(60, [116, 116, 120], 20));
+    });
+    let cobble = k.all("cobblestone", cobble_t);
+    let brick_t = bricks(60, [116, 116, 120], 20);
+    let brick = k.all("stone_bricks", brick_t);
     let glass = {
         let tile = k.tile(paint(|x, y| {
             let frame = x == 0 || y == 0 || x == 15 || y == 15;
             if frame { [196, 226, 232, 255] } else if (x + y == 7 || x + y == 8) && x > 1 && y > 1 { [232, 246, 250, 255] } else { [0, 0, 0, 0] }
         }));
-        k.add(State { flags: CUTOUT | CULL_SAME, quads: box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [0; 6]), boxes: vec![[0, 0, 0, 32, 32, 32]], ..Default::default() }, 0, 0)
+        k.add("glass", State { flags: CUTOUT | CULL_SAME, quads: box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [0; 6]), boxes: vec![[0, 0, 0, 32, 32, 32]], ..Default::default() }, 0, 0)
     };
     let slab = {
+        for (name, t) in [("cobblestone", cobble_t), ("stone_brick", brick_t)] {
+            let t = k.tile(t);
+            k.cuts(name, t);
+        }
         let t = k.tile(planks_t);
-        k.add(State { quads: box_quads([0, 0, 0, 32, 16, 32], [t; 6], [0; 6]), boxes: vec![[0, 0, 0, 32, 16, 32]], ..Default::default() }, 0, 0)
+        k.cuts("oak", t)
     };
-    let short_grass = k.plant(paint(|x, y| {
+    let short_grass = k.plant("short_grass", paint(|x, y| {
         let tall = 3 + (hash(x, 0, 0, 21) % 11) as i32;
         let v = 130 + (hash(x, y, 0, 21) % 70) as i32;
-        [v, v, v, if hash(x, 1, 0, 21) % 5 != 0 && 15 - y < tall { 255 } else { 0 }]
+        [v, v, v, if !hash(x, 1, 0, 21).is_multiple_of(5) && 15 - y < tall { 255 } else { 0 }]
     }), 1);
-    let flower = |k: &mut Kit, c: [i32; 3]| {
-        k.plant(paint(move |x, y| {
+    let flower = |k: &mut Kit, name: &str, c: [i32; 3]| {
+        k.plant(name, paint(move |x, y| {
             let r = (2 * x - 15).pow(2) + (2 * y - 11).pow(2);
             if r < 6 { [250, 220, 90, 255] } else if r < 34 { [c[0], c[1], c[2], 255] } else if (7..=8).contains(&x) && y > 7 { [62, 134, 48, 255] } else { [0; 4] }
         }), 0)
     };
-    let poppy = flower(&mut k, [206, 44, 38]);
-    let daisy = flower(&mut k, [240, 240, 244]);
-    let cornflower = flower(&mut k, [82, 110, 230]);
+    let poppy = flower(&mut k, "poppy", [206, 44, 38]);
+    let daisy = flower(&mut k, "oxeye_daisy", [240, 240, 244]);
+    let cornflower = flower(&mut k, "cornflower", [82, 110, 230]);
     let torch = {
         let tile = k.tile(paint(|x, y| if !(7..=8).contains(&x) || y < 6 { [0; 4] } else if y < 8 { [255, 236, 150, 255] } else { [124, 96, 56, 255] }));
         let mut quads = box_quads([14, 0, 14, 18, 20, 18], [tile; 6], [0; 6]);
         quads.iter_mut().for_each(|q| q.shade = 0);
-        k.add(State { flags: CUTOUT, quads, ..Default::default() }, 0, 14)
+        k.add("torch", State { flags: CUTOUT, quads, ..Default::default() }, 0, 14)
     };
-    let lantern = k.all(over(grain([246, 208, 126], 30, 22), |x, y, p| if x % 15 == 0 || y % 15 == 0 { [120, 84, 50, 255] } else { rgb(p) }));
-    k.optics.glows[lantern as usize] = 15;
+    let lantern = k.all("sea_lantern", over(grain([246, 208, 126], 30, 22), |x, y, p| if x % 15 == 0 || y % 15 == 0 { [120, 84, 50, 255] } else { rgb(p) }));
+    k.states[lantern as usize].glow = 15;
     let water = {
         let tile = k.tile(paint(|x, y| {
             let v = 176 + (hash(x / 3, y / 2, 0, 23) % 50) as i32;
             [v, v, v, 172]
         }));
-        k.add(State { flags: FLUID | TRANSLUCENT | CULL_SAME, fluid_height: 28, quads: box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [3; 6]), ..Default::default() }, 1, 0)
+        let group = k.states.len() as u16;
+        for level in 0..9u8 {
+            // 0 is a source, 8 falls, those between run thinner and thinner.
+            let fluid_height = if level == 0 || level == 8 { 28 } else { (8 - level) * 32 / 9 };
+            let id = k.add(&format!("water[level={level}]"), State { flags: FLUID | TRANSLUCENT | CULL_SAME, fluid_height, quads: box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [3; 6]), ..Default::default() }, 1, 0);
+            k.states[id as usize].group = group;
+        }
+        group
     };
+
+    // For building only: none of these is in the land.
+    k.all("bricks", bricks(-50, [150, 74, 58], 24));
+    k.all("dark_oak_planks", over(planks_t, |_, _, p| [p[0] as i32 * 45 / 100, p[1] as i32 * 42 / 100, p[2] as i32 * 42 / 100, 255]));
+    k.all("birch_planks", over(planks_t, |_, _, p| [p[0] as i32 + 34, p[1] as i32 + 46, p[2] as i32 + 48, 255]));
+    k.all("smooth_stone", over(grain([164, 164, 166], 8, 25), |x, y, p| dim(p, if x % 15 == 0 || y % 15 == 0 { 34 } else { 0 })));
+    k.all("sandstone", over(grain([214, 200, 154], 10, 26), |_, y, p| dim(p, if y % 5 == 4 { 22 } else { 0 })));
+    k.all("obsidian", over(grain([28, 22, 42], 18, 27), |x, y, p| if hash(x, y, 0, 27).is_multiple_of(23) { [96, 70, 140, 255] } else { rgb(p) }));
+    let metal = |c: [i32; 3], salt| over(grain(c, 8, salt), |x, y, p| dim(p, if x == 0 || y == 0 { -24 } else if x == 15 || y == 15 { 44 } else if (x + y) % 7 == 0 { -12 } else { 0 }));
+    k.all("coal_block", metal([38, 38, 42], 28));
+    k.all("iron_block", metal([214, 214, 216], 29));
+    k.all("gold_block", metal([242, 206, 74], 30));
+    k.all("diamond_block", metal([112, 222, 214], 31));
+    k.cube("bookshelf", [planks_t, planks_t, over(planks_t, |x, y, p| {
+        let (row, book) = (y % 8, hash(x / 2, y / 8, 0, 32));
+        if !(1..=6).contains(&row) || row < 1 + (book % 3) as i32 { if !(1..=6).contains(&row) { rgb(p) } else { [42, 32, 26, 255] } } else { let c = [[142, 52, 46], [60, 96, 62], [64, 78, 134], [168, 136, 72]][(book / 7 % 4) as usize]; [c[0] - x % 2 * 26, c[1] - x % 2 * 26, c[2] - x % 2 * 26, 255] }
+    })], [0; 3]);
+    for (i, (name, c)) in [("white", [228, 230, 230]), ("light_gray", [150, 150, 146]), ("gray", [70, 74, 78]), ("black", [28, 28, 32]), ("brown", [116, 74, 44]), ("red", [164, 44, 40]), ("orange", [232, 122, 32]), ("yellow", [240, 196, 52]), ("green", [88, 114, 34]), ("lime", [116, 186, 32]), ("light_blue", [66, 178, 216]), ("blue", [56, 62, 158]), ("purple", [124, 46, 172]), ("pink", [234, 144, 172])].into_iter().enumerate() {
+        k.all(&format!("{name}_wool"), over(grain(c, 14, 50 + i as u32), |x, y, p| dim(p, if (x + y * 2) % 4 == 0 { 9 } else { 0 })));
+    }
 
     let mut random = LegacyRandom::new(20261226);
     let mut noise = || PerlinNoise::new(&mut random);
@@ -290,7 +363,7 @@ pub fn build(size: i32) -> Result<(Header, Vec<Column>), String> {
             let open = wx.abs().max(wz.abs()) < 9;
             if !open && (r % 1000) < (forest.max(0.0) * 70.0) as u32 + 1 {
                 let kind = hash(wx, 1, wz, 40);
-                let (log, leaf) = if kind % 4 == 0 { (birch, birch_leaves) } else { (oak, oak_leaves) };
+                let (log, leaf) = if kind.is_multiple_of(4) { (birch, birch_leaves) } else { (oak, oak_leaves) };
                 let tall = 4 + (kind / 7 % 3) as i32;
                 if (-1..=1).any(|a| (-1..=1).any(|b| [oak, birch].contains(&w.get(wx + a, y + 1, wz + b)))) {
                     continue;
@@ -301,7 +374,7 @@ pub fn build(size: i32) -> Result<(Header, Vec<Column>), String> {
                     for a in -reach..=reach {
                         for b in -reach..=reach {
                             let corner = a.abs() == reach && b.abs() == reach;
-                            if corner && (dy == tall + 1 || hash(wx + a, dy, wz + b, 41) % 2 == 0) || w.get(wx + a, y + dy, wz + b) != 0 {
+                            if corner && (dy == tall + 1 || hash(wx + a, dy, wz + b, 41).is_multiple_of(2)) || w.get(wx + a, y + dy, wz + b) != 0 {
                                 continue;
                             }
                             w.set(wx + a, y + dy, wz + b, leaf);
@@ -324,7 +397,8 @@ pub fn build(size: i32) -> Result<(Header, Vec<Column>), String> {
     build_house(&mut w, &height, [cobble, planks, oak, glass, slab, torch, lantern, brick, dirt]);
 
     let mut columns = w.columns;
-    light(&mut columns, &k.optics);
+    let optics: Vec<(u8, u8)> = k.states.iter().map(|s| (s.opacity, s.glow)).collect();
+    light(&mut columns, &optics);
     let (atlas, atlas_size) = k.atlas.image()?;
     let header = Header {
         min_section: MIN_SECTION,

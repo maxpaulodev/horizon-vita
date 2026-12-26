@@ -21,9 +21,12 @@ pub struct Pad {
     pub r: bool,
     pub up: bool,
     pub down: bool,
+    pub left: bool,
     pub right: bool,
     pub start: bool,
     pub select: bool,
+    /// Where a finger is on the screen.
+    pub touch: Option<[f32; 2]>,
 }
 
 pub fn pin_worker(_: usize) {}
@@ -34,6 +37,11 @@ pub fn log(text: &str) {
 pub fn world() -> Option<String> {
     std::env::args().nth(1)
 }
+/// Where saves go: `HORIZON_VITA_DATA`, else a folder that this run alone uses.
+pub fn folder() -> String {
+    std::env::var("HORIZON_VITA_DATA").unwrap_or_else(|_| std::env::temp_dir().join(format!("horizon-vita-{}", std::process::id())).display().to_string())
+}
+pub fn sound(_: std::sync::Arc<std::sync::Mutex<horizon_vita_core::sound::Mixer>>) {}
 pub fn save(name: &str, bytes: &[u8]) -> std::io::Result<String> {
     let path = std::env::temp_dir().join(name);
     std::fs::write(&path, bytes)?;
@@ -71,61 +79,133 @@ fn picture(path: &str) {
     let (w, h) = (WIDTH as usize, HEIGHT as usize);
     let mut px = vec![0u8; w * h * 4];
     unsafe { gl::glReadPixels(0, 0, WIDTH, HEIGHT, gl::RGBA, gl::UNSIGNED_BYTE, px.as_mut_ptr().cast()) };
-    let rgb: Vec<u8> = (0..h).rev().flat_map(|y| px[y * w * 4..][..w * 4].chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]])).collect();
+    let rgb: Vec<u8> = (0..h).rev().flat_map(|y| px[y * w * 4..][..w * 4].as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]])).collect();
     let mut e = png::Encoder::new(std::fs::File::create(path).unwrap(), WIDTH as u32, HEIGHT as u32);
     e.set_color(png::ColorType::Rgb);
     e.write_header().unwrap().write_image_data(&rgb).unwrap();
 }
 
+fn pad(name: &str) -> Pad {
+    let mut p = Pad::default();
+    for n in name.split('+') {
+        match n {
+            "x" => p.cross = true,
+            "circle" => p.circle = true,
+            "square" => p.square = true,
+            "triangle" => p.triangle = true,
+            "l" => p.l = true,
+            "r" => p.r = true,
+            "up" => p.up = true,
+            "down" => p.down = true,
+            "left" => p.left = true,
+            "right" => p.right = true,
+            "start" => p.start = true,
+            "select" => p.select = true,
+            "walk" => p.walk = [0.0, -1.0],
+            "wait" => {}
+            _ => panic!("no button called {n}"),
+        }
+    }
+    p
+}
+
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("horizon-vita <world.hvw> <out.png> [--at X Y Z] [--look YAW PITCH] [--radius N] [--walk SECONDS] [--night] [--clean] [--bench]");
+        eprintln!("horizon-vita <world.hvw> <out.png> [--at X Y Z] [--look YAW PITCH] [--radius N] [--time TICKS] [--survival] [--mobs [ONE]] [--hold ITEM] [--bench [FROM]] [--press BUTTONS[:SECONDS],...]");
+        eprintln!("  --press x,r:0.5,walk+x:1   buttons one after the other, each held a moment or as long as said");
         std::process::exit(2);
     }
+    let has = |name: &str| args.iter().any(|a| a == name);
+    let text = |name: &str| args.iter().position(|a| a == name).and_then(|p| args.get(p + 1));
     let after = |name: &str, i: usize| args.iter().position(|a| a == name).and_then(|p| args.get(p + i)).and_then(|v| v.parse::<f64>().ok());
     open_gl();
     let mut app = App::new().unwrap_or_else(|e| panic!("{e}"));
+    app.hint = 0.0;
     if let (Some(x), Some(y), Some(z)) = (after("--at", 1), after("--at", 2), after("--at", 3)) {
-        app.player.pos = [x, y, z];
-        app.player.last = app.player.pos;
-        app.player.flying = true;
+        app.sim.player.pos = [x, y, z];
+        app.sim.player.last = app.sim.player.pos;
+        app.sim.player.flying = true;
     }
     if let (Some(yaw), Some(pitch)) = (after("--look", 1), after("--look", 2)) {
-        (app.player.yaw, app.player.pitch) = ((yaw as f32).to_radians(), (pitch as f32).to_radians());
+        (app.sim.player.yaw, app.sim.player.pitch) = ((yaw as f32).to_radians(), (pitch as f32).to_radians());
     }
     if let Some(r) = after("--radius", 1) {
         app.radius = r as i32;
     }
+    if let Some(t) = after("--time", 1) {
+        app.sim.time = t as u32;
+    }
+    app.sim.survival = has("--survival");
+    app.sim.wild = has("--wild");
     let begin = Instant::now();
     while !app.settled() {
         app.frame(&Pad::default(), 0.001, 0.0);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     eprintln!("settled in {:.2?}", begin.elapsed());
-    if args.iter().any(|a| a == "--bench") {
-        app.frame(&Pad::default(), 0.016, 0.0);
+    if let Some(item) = text("--hold") {
+        let item = horizon_vita_core::items::by_name(&app.blocks, item).expect("no such item");
+        app.sim.inventory.pick(item);
+    }
+    if has("--mobs") {
+        // One of each in a row, seen from the player.
+        let f = horizon_vita_core::math::forward(app.sim.player.yaw, 0.0).map(f64::from);
+        let p = app.sim.player.pos;
+        let one = text("--mobs").and_then(|n| horizon_vita_core::mobs::Species::by_name(n));
+        for (i, s) in horizon_vita_core::mobs::Species::ALL.into_iter().enumerate().filter(|s| one.is_none_or(|o| o == s.1)) {
+            let (a, b) = if one.is_some() { (2.4, 0.0) } else { (5.0 + (i / 4) as f64 * 3.0, (i % 4) as f64 * 2.2 - 3.3) };
+            let id = app.sim.birth(s, [p[0] + f[0] * a - f[2] * b, p[1] + 1.0, p[2] + f[2] * a + f[0] * b], false);
+            if let Some(m) = app.sim.mobs.iter_mut().find(|m| m.id == id) {
+                m.yaw = app.sim.player.yaw.to_degrees() + 150.0;
+                (m.body_yaw, m.head_yaw) = (m.yaw, m.yaw);
+            }
+        }
+    }
+    let step = 1.0 / 60.0;
+    let (mut slowest, mut ticks) = (0.0f32, Vec::new());
+    let mut frame = |app: &mut App, p: &Pad| {
+        let start = Instant::now();
+        app.frame(p, step, slowest);
+        slowest = start.elapsed().as_secs_f32();
+        ticks.push(app.ticking * 1000.0);
+        // The workers get the time they would have had.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    if has("--bench") {
+        frame(&mut app, &Pad::default());
         app.start_bench();
+        if let (Some(b), Some(n)) = (&mut app.bench, after("--bench", 1)) {
+            b.scene = n as usize;
+        }
         while app.benching() {
-            app.frame(&Pad::default(), 1.0 / 30.0, 0.0);
+            frame(&mut app, &Pad::default());
         }
     }
-    if args.iter().any(|a| a == "--night") {
-        for _ in 0..2 {
-            app.frame(&Pad { square: true, ..Pad::default() }, 0.001, 0.0);
-            app.frame(&Pad::default(), 0.001, 0.0);
+    for press in text("--press").iter().flat_map(|p| p.split(',')) {
+        let (name, seconds) = press.split_once(':').unwrap_or((press, "0.05"));
+        let p = pad(name);
+        for _ in 0..(seconds.parse::<f32>().expect("seconds") * 60.0).ceil() as usize {
+            frame(&mut app, &p);
         }
+        frame(&mut app, &Pad::default());
     }
-    if args.iter().any(|a| a == "--clean") {
-        app.frame(&Pad { select: true, start: true, ..Pad::default() }, 0.001, 0.0);
+    for _ in 0..3 {
+        frame(&mut app, &Pad::default());
     }
-    let walk = Pad { walk: [0.0, -1.0], ..Pad::default() };
-    for _ in 0..(after("--walk", 1).unwrap_or(0.0) * 60.0) as usize {
-        app.frame(&walk, 1.0 / 60.0, 0.0);
+    ticks.retain(|t| *t > 0.0);
+    ticks.sort_by(f32::total_cmp);
+    if let Some(most) = ticks.last() {
+        eprintln!("ticks: mean {:.3} ms, longest {most:.3} ms", ticks.iter().sum::<f32>() / ticks.len() as f32);
     }
-    let start = Instant::now();
-    app.frame(&Pad::default(), 0.016, 0.0);
-    let stats = app.frame(&Pad::default(), 0.016, 0.0);
+    let stats = app.frame(&Pad::default(), step, 0.0);
     picture(&args[2]);
-    eprintln!("{stats:?} at {:?}, two frames in {:.2?}", app.player.pos, start.elapsed());
+    let p = &app.sim.player;
+    eprintln!("{stats:?} at {:?} health {} mobs {} drops {} hit {:?}", p.pos, app.sim.health, app.sim.mobs.len(), app.sim.drops.len(), app.sim.hit.map(|h| h.at));
+    app.save();
+    app.stream.save_now();
+    while !app.stream.saved() {
+        app.frame(&Pad::default(), 0.0, 0.0);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
