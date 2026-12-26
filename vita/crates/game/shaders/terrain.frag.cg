@@ -1,0 +1,15 @@
+// Terrain, fogged into the sky colour. CUTOUT: leaves and plants. WATER: blended.
+uniform sampler2D atlas;
+uniform float3 fogColor;
+
+float4 main(float2 vTexcoord : TEXCOORD0, float4 vColor : TEXCOORD1) : COLOR {
+	float4 t = tex2D(atlas, vTexcoord);
+#ifdef CUTOUT
+	if (t.a < 0.5f) discard;
+#endif
+#ifdef WATER
+	return float4(lerp(t.rgb * vColor.rgb, fogColor, vColor.a), t.a);
+#else
+	return float4(lerp(t.rgb * vColor.rgb, fogColor, vColor.a), 1.0f);
+#endif
+}

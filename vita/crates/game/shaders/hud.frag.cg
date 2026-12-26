@@ -1,0 +1,5 @@
+uniform sampler2D atlas;
+
+float4 main(float2 vTexcoord : TEXCOORD0, float4 vColor : TEXCOORD1) : COLOR {
+	return tex2D(atlas, vTexcoord) * vColor;
+}

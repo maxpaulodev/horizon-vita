@@ -1,0 +1,402 @@
+//! `world.hvw`: a world prepared on a PC for the Vita. One file holds the atlas, the block models and the columns.
+//! Columns are LZ4 blocks found through an index, so the console reads one with a single seek.
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+pub const MAGIC: [u8; 4] = *b"HVW1";
+/// Blocks along a section's edge.
+pub const S: usize = 16;
+pub const SECTION: usize = S * S * S;
+/// Model and vertex positions are in 1/32 block.
+pub const UNITS: i16 = 32;
+/// An atlas cell: a 16×16 texture with 8 pixels of itself repeated around it, so three mip levels don't bleed.
+pub const CELL: usize = 32;
+pub const GUTTER: usize = 8;
+
+/// The state hides whatever is behind it.
+pub const OPAQUE: u8 = 1;
+/// Drawn with an alpha test.
+pub const CUTOUT: u8 = 2;
+/// Blended, after everything else.
+pub const TRANSLUCENT: u8 = 4;
+/// A liquid. Its first six quads are the liquid's own faces, one per direction, fitted to its surface by the mesher;
+/// any others are a plant or block standing in it, drawn with an alpha test.
+pub const FLUID: u8 = 8;
+/// Faces between two of the same group are not drawn (glass, leaves).
+pub const CULL_SAME: u8 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Quad {
+    /// Corners in 1/32 block, counter-clockwise from the front.
+    pub pos: [[i16; 3]; 4],
+    /// In 1/8 texel: 0..=128.
+    pub uv: [[u8; 2]; 4],
+    pub tile: u16,
+    /// The neighbour that hides this quad when it is opaque; 6 = nothing does.
+    pub cull: u8,
+    /// The way the quad faces; 6 = no axis (plants).
+    pub dir: u8,
+    /// 0 none, 1 grass, 2 foliage, 3 water.
+    pub tint: u8,
+    /// Whether the face is darkened by its direction.
+    pub shade: u8,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct State {
+    pub flags: u8,
+    /// States of one block share a group.
+    pub group: u16,
+    /// The surface of a liquid in 1/32 block.
+    pub fluid_height: u8,
+    pub quads: Vec<Quad>,
+    /// Collision boxes in 1/32 block: min x, y, z, max x, y, z.
+    pub boxes: Vec<[i16; 6]>,
+}
+impl State {
+    pub fn is(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+}
+
+/// Grass, foliage and water colours of a 4×4 block cell.
+pub type Tint = [[u8; 3]; 3];
+
+#[derive(Clone, Debug)]
+pub struct Section {
+    /// State ids, `y << 8 | z << 4 | x`. State 0 is air.
+    pub blocks: Box<[u16; SECTION]>,
+    /// Sky light in the high four bits, block light in the low.
+    pub light: Box<[u8; SECTION]>,
+}
+impl Section {
+    pub fn new(sky: u8) -> Self {
+        Self { blocks: Box::new([0; SECTION]), light: Box::new([sky << 4; SECTION]) }
+    }
+}
+pub const fn index(x: usize, y: usize, z: usize) -> usize {
+    y << 8 | z << 4 | x
+}
+
+#[derive(Clone, Debug)]
+pub struct Column {
+    pub x: i32,
+    pub z: i32,
+    /// `None` is air under open sky.
+    pub sections: Vec<Option<Section>>,
+    pub tints: [Tint; 16],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Header {
+    pub min_section: i32,
+    pub sections: u32,
+    pub min_x: i32,
+    pub min_z: i32,
+    pub size_x: u32,
+    pub size_z: u32,
+    pub spawn: [f32; 3],
+    pub yaw: f32,
+    pub atlas_size: u32,
+    pub states: Vec<State>,
+    /// RGBA, `atlas_size` squared.
+    pub atlas: Vec<u8>,
+    /// Offset and length of each column, x first; length 0 = no column.
+    pub index: Vec<(u32, u32)>,
+}
+impl Header {
+    pub fn slot(&self, x: i32, z: i32) -> Option<usize> {
+        let (dx, dz) = (x.checked_sub(self.min_x)?, z.checked_sub(self.min_z)?);
+        (dx >= 0 && dz >= 0 && (dx as u32) < self.size_x && (dz as u32) < self.size_z)
+            .then(|| dz as usize * self.size_x as usize + dx as usize)
+    }
+}
+
+fn bad(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("world.hvw: {what}"))
+}
+
+struct Out(Vec<u8>);
+impl Out {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend(v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend(v.to_le_bytes());
+    }
+    fn f32(&mut self, v: f32) {
+        self.0.extend(v.to_le_bytes());
+    }
+}
+struct In<'a>(&'a [u8]);
+impl<'a> In<'a> {
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        if n > self.0.len() {
+            return Err(bad("truncated"));
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> io::Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn f32(&mut self) -> io::Result<f32> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+}
+
+impl Header {
+    fn encode(&self) -> Vec<u8> {
+        let mut o = Out(Vec::new());
+        o.u32(self.min_section as u32);
+        o.u32(self.sections);
+        o.u32(self.min_x as u32);
+        o.u32(self.min_z as u32);
+        o.u32(self.size_x);
+        o.u32(self.size_z);
+        self.spawn.iter().for_each(|&v| o.f32(v));
+        o.f32(self.yaw);
+        o.u32(self.atlas_size);
+        o.u32(self.states.len() as u32);
+        for s in &self.states {
+            o.u8(s.flags);
+            o.u8(s.fluid_height);
+            o.u16(s.group);
+            o.u16(s.quads.len() as u16);
+            o.u16(s.boxes.len() as u16);
+            for q in &s.quads {
+                q.pos.iter().flatten().for_each(|&v| o.u16(v as u16));
+                q.uv.iter().flatten().for_each(|&v| o.u8(v));
+                o.u16(q.tile);
+                [q.cull, q.dir, q.tint, q.shade].iter().for_each(|&v| o.u8(v));
+            }
+            s.boxes.iter().flatten().for_each(|&v| o.u16(v as u16));
+        }
+        o.0.extend(&self.atlas);
+        for &(at, len) in &self.index {
+            o.u32(at);
+            o.u32(len);
+        }
+        o.0
+    }
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let mut i = In(bytes);
+        let mut h = Header {
+            min_section: i.u32()? as i32,
+            sections: i.u32()?,
+            min_x: i.u32()? as i32,
+            min_z: i.u32()? as i32,
+            size_x: i.u32()?,
+            size_z: i.u32()?,
+            spawn: [i.f32()?, i.f32()?, i.f32()?],
+            yaw: i.f32()?,
+            atlas_size: i.u32()?,
+            ..Default::default()
+        };
+        if h.sections == 0 || h.sections > 128 || h.atlas_size > 4096 || h.size_x > 4096 || h.size_z > 4096 {
+            return Err(bad("sizes out of range"));
+        }
+        let states = i.u32()?;
+        if states == 0 || states > u16::MAX as u32 + 1 {
+            return Err(bad("bad state count"));
+        }
+        for _ in 0..states {
+            let mut s = State { flags: i.u8()?, fluid_height: i.u8()?, group: i.u16()?, ..Default::default() };
+            let (quads, boxes) = (i.u16()?, i.u16()?);
+            for _ in 0..quads {
+                let mut q = Quad::default();
+                for v in q.pos.iter_mut().flatten() {
+                    *v = i.u16()? as i16;
+                }
+                for v in q.uv.iter_mut().flatten() {
+                    *v = i.u8()?;
+                }
+                q.tile = i.u16()?;
+                (q.cull, q.dir, q.tint, q.shade) = (i.u8()?, i.u8()?, i.u8()?, i.u8()?);
+                if q.cull > 6 || q.dir > 6 || q.tint > 3 {
+                    return Err(bad("bad quad"));
+                }
+                s.quads.push(q);
+            }
+            for _ in 0..boxes {
+                let mut b = [0; 6];
+                for v in &mut b {
+                    *v = i.u16()? as i16;
+                }
+                s.boxes.push(b);
+            }
+            h.states.push(s);
+        }
+        h.atlas = i.take(h.atlas_size as usize * h.atlas_size as usize * 4)?.to_vec();
+        for _ in 0..h.size_x as usize * h.size_z as usize {
+            h.index.push((i.u32()?, i.u32()?));
+        }
+        Ok(h)
+    }
+}
+
+/// Packs a column. Each section is absent, or a palette with one-byte or two-byte entries and its light.
+pub fn encode_column(c: &Column) -> Vec<u8> {
+    let mut o = Out(Vec::new());
+    c.tints.iter().flatten().flatten().for_each(|&v| o.u8(v));
+    for section in &c.sections {
+        let Some(s) = section else {
+            o.u8(0);
+            continue;
+        };
+        let mut palette: Vec<u16> = s.blocks.to_vec();
+        palette.sort_unstable();
+        palette.dedup();
+        if palette.len() <= 256 {
+            o.u8(1);
+            o.u16(palette.len() as u16);
+            palette.iter().for_each(|&v| o.u16(v));
+            for b in s.blocks.iter() {
+                o.u8(palette.binary_search(b).unwrap() as u8);
+            }
+        } else {
+            o.u8(2);
+            s.blocks.iter().for_each(|&v| o.u16(v));
+        }
+        o.0.extend(s.light.iter());
+    }
+    lz4_flex::block::compress_prepend_size(&o.0)
+}
+
+pub fn decode_column(bytes: &[u8], x: i32, z: i32, sections: usize, states: usize) -> io::Result<Column> {
+    let most = 144 + sections * (1 + SECTION * 3);
+    if bytes.len() < 4 || u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize > most {
+        return Err(bad("column too large"));
+    }
+    let raw = lz4_flex::block::decompress_size_prepended(bytes).map_err(|_| bad("damaged column"))?;
+    let mut i = In(&raw);
+    let mut c = Column { x, z, sections: Vec::with_capacity(sections), tints: [[[0; 3]; 3]; 16] };
+    for v in c.tints.iter_mut().flatten().flatten() {
+        *v = i.u8()?;
+    }
+    for _ in 0..sections {
+        let kind = i.u8()?;
+        if kind == 0 {
+            c.sections.push(None);
+            continue;
+        }
+        let mut s = Section::new(0);
+        if kind == 1 {
+            let count = i.u16()? as usize;
+            let mut palette = [0u16; 256];
+            for p in palette.get_mut(..count).ok_or_else(|| bad("palette too large"))? {
+                *p = i.u16()?;
+            }
+            for (b, &e) in s.blocks.iter_mut().zip(i.take(SECTION)?) {
+                *b = palette[e as usize];
+            }
+        } else {
+            for (b, e) in s.blocks.iter_mut().zip(i.take(SECTION * 2)?.chunks_exact(2)) {
+                *b = u16::from_le_bytes([e[0], e[1]]);
+            }
+        }
+        if s.blocks.iter().any(|&b| b as usize >= states) {
+            return Err(bad("unknown state"));
+        }
+        s.light.copy_from_slice(i.take(SECTION)?);
+        c.sections.push(Some(s));
+    }
+    Ok(c)
+}
+
+/// Writes the whole file. `header.index` is filled in here.
+pub fn write(out: &mut (impl Write + Seek), mut header: Header, columns: &[Column]) -> io::Result<u64> {
+    header.index = vec![(0, 0); header.size_x as usize * header.size_z as usize];
+    let head = header.encode().len() as u32;
+    let mut at = 8 + head;
+    let mut data = Vec::new();
+    for c in columns {
+        let slot = header.slot(c.x, c.z).ok_or_else(|| bad("column outside the world"))?;
+        let bytes = encode_column(c);
+        header.index[slot] = (at, bytes.len() as u32);
+        at = at.checked_add(bytes.len() as u32).ok_or_else(|| bad("over 4 GB"))?;
+        data.push(bytes);
+    }
+    out.write_all(&MAGIC)?;
+    out.write_all(&head.to_le_bytes())?;
+    out.write_all(&header.encode())?;
+    for d in data {
+        out.write_all(&d)?;
+    }
+    out.stream_position()
+}
+
+pub fn read_header(file: &mut impl Read) -> io::Result<Header> {
+    let mut start = [0; 8];
+    file.read_exact(&mut start)?;
+    if start[..4] != MAGIC {
+        return Err(bad("not a Horizon Vita world"));
+    }
+    let len = u32::from_le_bytes(start[4..].try_into().unwrap()) as usize;
+    if len > 96 << 20 {
+        return Err(bad("header too large"));
+    }
+    let mut bytes = vec![0; len];
+    file.read_exact(&mut bytes)?;
+    Header::decode(&bytes)
+}
+
+pub fn read_column(file: &mut (impl Read + Seek), h: &Header, x: i32, z: i32) -> io::Result<Option<Column>> {
+    let Some(&(at, len)) = h.slot(x, z).and_then(|s| h.index.get(s)) else { return Ok(None) };
+    if len == 0 {
+        return Ok(None);
+    }
+    if len > 8 << 20 {
+        return Err(bad("column too large"));
+    }
+    file.seek(SeekFrom::Start(at as u64))?;
+    let mut bytes = vec![0; len as usize];
+    file.read_exact(&mut bytes)?;
+    decode_column(&bytes, x, z, h.sections as usize, h.states.len()).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_world_reads_back_as_written() {
+        let mut s = Section::new(15);
+        for (i, b) in s.blocks.iter_mut().enumerate() {
+            *b = (i % 3) as u16;
+        }
+        let mut wide = Section::new(7);
+        for (i, b) in wide.blocks.iter_mut().enumerate() {
+            *b = (i % 300) as u16;
+        }
+        let c = Column { x: -3, z: 5, sections: vec![Some(s), None, Some(wide)], tints: [[[1, 2, 3], [4, 5, 6], [7, 8, 9]]; 16] };
+        let state = State { flags: OPAQUE, group: 9, fluid_height: 28, quads: vec![Quad { cull: 6, tile: 4, ..Default::default() }], boxes: vec![[0, 0, 0, 32, 32, -1]] };
+        let h = Header { min_section: -4, sections: 3, min_x: -4, min_z: 4, size_x: 3, size_z: 2, atlas_size: 32, atlas: vec![7; 4096], states: vec![state; 300], ..Default::default() };
+        let mut file = io::Cursor::new(Vec::new());
+        write(&mut file, h.clone(), std::slice::from_ref(&c)).unwrap();
+        file.set_position(0);
+        let r = read_header(&mut file).unwrap();
+        assert_eq!((r.min_section, r.atlas, r.states), (-4, h.atlas.clone(), h.states.clone()));
+        let h = Header { index: r.index, ..h };
+        let b = read_column(&mut file, &h, -3, 5).unwrap().unwrap();
+        assert_eq!(b.tints, c.tints);
+        for (a, b) in c.sections.iter().zip(&b.sections) {
+            assert_eq!(a.as_ref().map(|s| (&s.blocks, &s.light)), b.as_ref().map(|s| (&s.blocks, &s.light)));
+        }
+        assert!(read_column(&mut file, &h, -4, 4).unwrap().is_none());
+        assert!(read_column(&mut file, &h, 90, 4).unwrap().is_none());
+    }
+    #[test]
+    fn damage_is_an_error_not_a_crash() {
+        assert!(read_header(&mut &b"HVW1\x10\0\0\0abc"[..]).is_err());
+        assert!(decode_column(&[255; 40], 0, 0, 4, 1).is_err());
+    }
+}

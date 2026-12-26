@@ -1,0 +1,10 @@
+[package]
+name = "horizon-vita-core"
+description = "World format, mesher, culling and player physics of the Vita client; no platform code"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }

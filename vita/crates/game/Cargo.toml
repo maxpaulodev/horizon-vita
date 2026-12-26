@@ -1,0 +1,17 @@
+[package]
+name = "horizon-vita"
+description = "The Vita client: streams, meshes and draws a prepared world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+horizon-vita-core = { path = "../core" }
+
+[target.'cfg(target_os = "vita")'.dependencies]
+vita-newlib-shims = "0.3.1"
+vitasdk-sys = { version = "0.3.3", features = ["SceCtrl_stub", "SceDisplay_stub", "SceKernelThreadMgr_stub", "SceLibKernel_stub", "ScePower_stub", "SceProcessmgr_stub", "SceCommonDialog_stub"] }
+
+[target.'cfg(not(target_os = "vita"))'.dependencies]
+png = "0.18"

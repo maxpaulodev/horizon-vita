@@ -1,0 +1,13 @@
+// The overlay: pixels of the 960x544 screen to clip space.
+void main(
+	float2 aPosition,
+	float2 aTexcoord,
+	float4 aColor,
+	float2 out vTexcoord : TEXCOORD0,
+	float4 out vColor : TEXCOORD1,
+	float4 out gl_Position : POSITION
+) {
+	gl_Position = float4(aPosition.x / 480.0f - 1.0f, 1.0f - aPosition.y / 272.0f, 0.0f, 1.0f);
+	vTexcoord = aTexcoord;
+	vColor = aColor;
+}

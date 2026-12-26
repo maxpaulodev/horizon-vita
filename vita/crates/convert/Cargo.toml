@@ -1,0 +1,16 @@
+[package]
+name = "horizon-vita-convert"
+description = "Prepares world.hvw on a PC: from a Minecraft world and your own game jar, or the demo world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+horizon-vita-core = { path = "../core" }
+# Horizon's own region files, NBT, noise and random.
+horizon-core = { path = "../../../crates/horizon-core" }
+horizon-world = { path = "../../../crates/horizon-world" }
+horizon-assets = { path = "../../../crates/horizon-assets" }
+serde_json = "1"
+png = "0.18"
