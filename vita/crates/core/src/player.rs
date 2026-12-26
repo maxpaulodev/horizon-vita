@@ -21,6 +21,13 @@ pub trait Ground {
     /// Calls `each` with the collision boxes of a block, in blocks from its corner. Unloaded land must be solid.
     fn boxes(&self, x: i32, y: i32, z: i32, each: &mut dyn FnMut([f32; 6]));
     fn is_liquid(&self, x: i32, y: i32, z: i32) -> bool;
+    /// Ladders, vines.
+    fn climbs(&self, _x: i32, _y: i32, _z: i32) -> bool {
+        false
+    }
+    fn is_lava(&self, _x: i32, _y: i32, _z: i32) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -39,11 +46,14 @@ pub struct Player {
     pub landed: Option<f32>,
     /// Blocks walked, for footsteps and the swing of the view.
     pub walked: f32,
+    /// Jumped off the ground in this tick.
+    pub jumped: bool,
+    pub climbing: bool,
 }
 
 impl Player {
     pub fn new(pos: [f64; 3], yaw: f32) -> Self {
-        Self { pos, last: pos, velocity: [0.0; 3], yaw, pitch: 0.0, on_ground: false, flying: false, wet: false, fall: 0.0, landed: None, walked: 0.0 }
+        Self { pos, last: pos, velocity: [0.0; 3], yaw, pitch: 0.0, on_ground: false, flying: false, wet: false, fall: 0.0, landed: None, walked: 0.0, jumped: false, climbing: false }
     }
 
     /// The eye, `part` of the way from the last tick to this one.
@@ -60,6 +70,10 @@ impl Player {
         let wet = ground.is_liquid(x, y, z);
         self.wet = wet;
         self.landed = None;
+        let feet = at(&self.pos, 0.0);
+        self.climbing = !self.flying && ground.climbs(feet[0], feet[1], feet[2]);
+        self.jumped = false;
+        let lava = wet && ground.is_lava(x, y, z);
         let v = &mut self.velocity;
         let slip = if self.on_ground && !self.flying { 0.6 * 0.91 } else { 0.91 };
         let speed = if input.sprint { 1.3 } else if input.sneak && !self.flying { 0.3 } else { 1.0 };
@@ -86,6 +100,7 @@ impl Player {
             v[1] += if input.jump { 0.04 } else { 0.0 };
         } else if input.jump && self.on_ground {
             v[1] = 0.42;
+            self.jumped = true;
             if input.sprint {
                 v[0] -= sin * 0.2;
                 v[2] += cos * 0.2;
@@ -94,13 +109,23 @@ impl Player {
         if input.sneak && self.on_ground && !self.flying {
             self.hold_back(ground);
         }
+        if self.climbing {
+            // `LivingEntity.handleOnClimbable`: held by the rungs, and by sneaking altogether.
+            let v = &mut self.velocity;
+            (v[0], v[2]) = (v[0].clamp(-0.15, 0.15), v[2].clamp(-0.15, 0.15));
+            v[1] = v[1].max(if input.sneak { 0.0 } else { -0.15 });
+        }
+        let want = self.velocity;
         self.travel(ground);
+        if self.climbing && !wet && (input.jump || self.velocity[0] != want[0] || self.velocity[2] != want[2]) {
+            self.velocity[1] = 0.2;
+        }
         let down = (self.last[1] - self.pos[1]) as f32;
         if self.on_ground {
             self.landed = (self.fall > 0.0).then_some(self.fall + down.max(0.0));
             self.walked += ((self.pos[0] - self.last[0]).powi(2) + (self.pos[2] - self.last[2]).powi(2)).sqrt() as f32;
         }
-        self.fall = if self.on_ground || self.flying || wet { 0.0 } else { (self.fall + down).max(0.0) };
+        self.fall = if self.on_ground || self.flying || wet || self.climbing { 0.0 } else { (self.fall + down).max(0.0) };
         let v = &mut self.velocity;
         if self.flying {
             v[0] *= slip;
@@ -110,7 +135,7 @@ impl Player {
                 self.flying = false;
             }
         } else if wet {
-            v.iter_mut().for_each(|a| *a *= 0.8);
+            v.iter_mut().for_each(|a| *a *= if lava { 0.5 } else { 0.8 });
             v[1] -= 0.02;
         } else {
             v[0] *= slip;

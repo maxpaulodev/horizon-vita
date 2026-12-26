@@ -335,7 +335,7 @@ impl Goal for Tempt {
             self.calm -= 1;
             return false;
         }
-        cx.player.alive && cx.player.holds.is_some() && cx.player.holds == m.kind().food && distance2(m.at, cx.player.at) < 100.0
+        cx.player.alive && cx.player.holds.is_some_and(|t| m.eats(t)) && distance2(m.at, cx.player.at) < 100.0
     }
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
         m.stop();
@@ -730,13 +730,16 @@ impl Goal for FleeSun {
 
 /// Whether the player's food is for this mob, for the pointer's hint.
 pub fn wants(m: &Mob, held: Option<Thing>) -> bool {
-    held.is_some() && held == m.kind().food
+    held.is_some_and(|t| m.eats(t))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::blocks::tests::Field;
+    fn food(name: &str) -> Thing {
+        Thing::named(name).unwrap()
+    }
 
     struct Pen {
         w: Field,
@@ -828,11 +831,11 @@ mod tests {
     #[test]
     fn fed_cows_have_a_calf_and_food_leads_them() {
         let mut p = Pen::new(&[(Species::Cow, [0.5, 64.0, 0.5]), (Species::Cow, [5.5, 64.0, 0.5])]);
-        assert!(!p.mobs[0].feed(Thing::Carrot) && p.mobs[0].feed(Thing::Wheat) && p.mobs[1].feed(Thing::Wheat));
+        assert!(!p.mobs[0].feed(food("carrot")) && p.mobs[0].feed(food("wheat")) && p.mobs[1].feed(food("wheat")));
         p.run(300);
         assert_eq!(p.count(|e| matches!(e, Event::Baby { species: Species::Cow, .. })), 1);
         assert!(p.mobs.iter().all(|m| m.love == 0 && m.growth > 0), "both rest");
-        p.player.holds = Some(Thing::Wheat);
+        p.player.holds = Some(food("wheat"));
         p.stand([p.mobs[0].at[0] + 7.0, 64.0, p.mobs[0].at[2]]);
         p.run(200);
         assert!(distance2(p.mobs[0].at, p.player.at) < 9.0);

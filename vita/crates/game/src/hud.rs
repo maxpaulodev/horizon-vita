@@ -1,20 +1,19 @@
 //! What lies over the world: the bar, hearts, the bag, the menu and the numbers.
 use crate::app::{App, Entry, HINT, MENU, SCENES, Screen};
-use crate::platform::Pad;
 use crate::render::{HEIGHT, Renderer, Sheet, Stats, WIDTH};
 use horizon_vita_core::art::{self, Picture};
 use horizon_vita_core::blocks::Blocks;
-use horizon_vita_core::items::{self, BAR, SLOTS, Stack, Thing};
+use horizon_vita_core::items::{self, BAR, Stack, Thing};
 use horizon_vita_core::font;
 use horizon_vita_core::mesh::Models;
 use horizon_vita_core::pack::pack;
-use horizon_vita_core::sim::{AIR, Sim};
+use horizon_vita_core::sim::AIR;
 
 pub const WHITE: [u8; 4] = [255, 255, 255, 255];
 pub const YELLOW: [u8; 4] = [255, 214, 90, 255];
-const GREY: [u8; 4] = [180, 184, 192, 255];
+pub const GREY: [u8; 4] = [180, 184, 192, 255];
 const SHADE: [u8; 4] = [0, 0, 0, 130];
-const PANEL: [u8; 4] = [16, 18, 26, 225];
+pub const PANEL: [u8; 4] = [16, 18, 26, 225];
 const SLOT: f32 = 48.0;
 /// The game's own overlay pictures are drawn three pixels to one.
 const PIXEL: f32 = 3.0;
@@ -29,147 +28,25 @@ pub fn bar_slot([x, y]: [f32; 2]) -> Option<usize> {
     let (left, top, slot) = bar();
     (y >= top - 8.0 && (left..left + slot * BAR as f32).contains(&x)).then(|| ((x - left) / slot) as usize)
 }
-fn width(text: &str, scale: f32) -> f32 {
+pub fn width(text: &str, scale: f32) -> f32 {
     text.chars().map(|c| font::letter(c).1).sum::<f32>() * scale
 }
 
-/// The open bag: in creative mode every item there is, in survival what one has.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Bag {
-    at: usize,
-    scroll: usize,
-    /// In survival: what the pointer carries.
-    carried: Stack,
-    /// Until a held button steps again.
-    again: f32,
-}
-const COLUMNS: usize = 12;
-const ROWS: usize = 7;
-impl Bag {
-    fn grid(survival: bool) -> (usize, f32, f32) {
-        let columns = if survival { BAR } else { COLUMNS };
-        (columns, (WIDTH as f32 - columns as f32 * SLOT) / 2.0, if survival { 150.0 } else { 76.0 })
-    }
-    fn catalog(blocks: &Blocks) -> Vec<u16> {
-        Thing::all().map(Thing::id).chain(blocks.items.iter().copied()).collect()
-    }
-    /// Returns whether it stays open.
-    pub fn buttons(&mut self, pad: &Pad, was: &Pad, dt: f32, sim: &mut Sim, blocks: &Blocks) -> bool {
-        let hit = |f: fn(&Pad) -> bool| f(pad) && !f(was);
-        let survival = sim.survival;
-        let (columns, left, top) = Self::grid(survival);
-        let list = Self::catalog(blocks);
-        let count = if survival { SLOTS } else { list.len() };
-        // The stick moves the pointer too, as far as it is pushed.
-        self.again -= dt;
-        let way = |p: &Pad| [(p.right || p.walk[0] > 0.6) as i32 - (p.left || p.walk[0] < -0.6) as i32, (p.down || p.walk[1] > 0.6) as i32 - (p.up || p.walk[1] < -0.6) as i32];
-        let (now, before) = (way(pad), way(was));
-        if now != [0, 0] && (now != before || self.again <= 0.0) {
-            self.again = if now != before { 0.32 } else { 0.09 };
-            let (x, y) = ((self.at % columns) as i32 + now[0], (self.at / columns) as i32 + now[1]);
-            let rows = count.div_ceil(columns) as i32;
-            self.at = ((y.rem_euclid(rows) * columns as i32 + x.rem_euclid(columns as i32)) as usize).min(count - 1);
-        }
-        let mut press = hit(|p| p.cross);
-        if let (Some([x, y]), None) = (pad.touch, was.touch) {
-            if !survival && let Some(slot) = bar_slot([x, y]) {
-                sim.inventory.held = slot;
-            } else if x >= left && y >= top && x < left + columns as f32 * SLOT {
-                let i = ((y - top) / SLOT) as usize * columns + ((x - left) / SLOT) as usize + self.scroll * columns;
-                if i < count && (survival || y < top + ROWS as f32 * SLOT) {
-                    (self.at, press) = (i, true);
-                }
-            }
-        }
-        let row = self.at / columns;
-        self.scroll = self.scroll.clamp((row + 1).saturating_sub(ROWS), row);
-        if survival {
-            if press {
-                // The bar is drawn last, under the rows it goes with.
-                let s = &mut sim.inventory.slots[slot_at(self.at)];
-                if !s.empty() && s.item == self.carried.item && !self.carried.empty() && Thing::of(s.item).is_none_or(|t| t.most() > 1) {
-                    let n = self.carried.count.min(64 - s.count);
-                    s.count += n;
-                    self.carried.count -= n;
-                } else {
-                    std::mem::swap(s, &mut self.carried);
-                }
-            }
-        } else {
-            if press {
-                // Into the hand itself, so that the bar is laid out as one likes.
-                let item = list[self.at];
-                let most = Thing::of(item).map_or(64, Thing::most);
-                sim.inventory.slots[sim.inventory.held] = Stack::new(item, most);
-            }
-            if hit(|p| p.square) {
-                sim.inventory.slots[sim.inventory.held] = Stack::default();
-            }
-            if hit(|p| p.r) {
-                sim.inventory.held = (sim.inventory.held + 1) % BAR;
-            }
-            if hit(|p| p.l) {
-                sim.inventory.held = (sim.inventory.held + BAR - 1) % BAR;
-            }
-        }
-        if hit(|p| p.circle) || hit(|p| p.triangle) || hit(|p| p.start) {
-            if !self.carried.empty() {
-                let left = sim.inventory.add(self.carried.item, self.carried.count);
-                if left > 0 {
-                    let at = sim.eye();
-                    sim.drop(Stack::new(self.carried.item, left), at);
-                }
-            }
-            return false;
-        }
-        true
-    }
-    fn draw(&self, r: &mut Renderer, sim: &Sim, blocks: &Blocks, models: &Models) {
-        let (columns, left, top) = Self::grid(sim.survival);
-        let list = Self::catalog(blocks);
-        let rows = if sim.survival { 4 } else { ROWS };
-        r.rect(left - 14.0, top - 44.0, columns as f32 * SLOT + 28.0, rows as f32 * SLOT + 92.0, PANEL);
-        let count = if sim.survival { SLOTS } else { list.len() };
-        let stack = |i: usize| if sim.survival { sim.inventory.slots[slot_at(i)] } else { Stack::new(list[i], 1) };
-        let title = if stack(self.at).empty() { String::new() } else { title(blocks, stack(self.at).item) };
-        r.text(left, top - 32.0, 2.0, if sim.survival { "Inventory" } else { "All items" }, YELLOW);
-        r.text(left + columns as f32 * SLOT - width(&title, 2.0), top - 32.0, 2.0, &title, WHITE);
-        for i in self.scroll * columns..count.min((self.scroll + rows) * columns) {
-            let (x, y) = (left + (i % columns) as f32 * SLOT, top + (i / columns - self.scroll) as f32 * SLOT);
-            // The bar's own row stands apart.
-            let y = if sim.survival && i / columns == 3 { y + 8.0 } else { y };
-            slot(r, x, y, stack(i), i == self.at, blocks, models);
-            if i == self.at && !self.carried.empty() {
-                item(r, x + 14.0, y - 10.0, 38.0, self.carried, blocks, models);
-            }
-        }
-        let hint = if sim.survival { "X take or put   Circle close" } else { "X to hand   L / R slot   Square empty   Circle close" };
-        r.text(left, top + rows as f32 * SLOT + 22.0, 1.5, hint, GREY);
-    }
-}
-/// The bag shows its rows first and the bar last; the slots are kept the other way round.
-fn slot_at(i: usize) -> usize {
-    (i + BAR) % SLOTS
-}
-
-fn title(blocks: &Blocks, item: u16) -> String {
-    let name = match (Thing::of(item), pack()) {
-        (Some(t), Some(p)) => p.items[(t.id() - items::THINGS) as usize].0.clone(),
-        _ => items::name(blocks, item),
-    };
+pub fn title(blocks: &Blocks, item: u16) -> String {
+    let name = items::name(blocks, item);
     let words = name.split('_').map(|w| w[..w.len().min(1)].to_uppercase() + w.get(1..).unwrap_or(""));
     words.collect::<Vec<_>>().join(" ")
 }
 
-fn slot(r: &mut Renderer, x: f32, y: f32, s: Stack, on: bool, blocks: &Blocks, models: &Models) {
+/// A place of the lists: its ground. What lies in it is drawn by [`item`] after all of them.
+pub fn slot(r: &mut Renderer, x: f32, y: f32, on: bool) {
     if on {
         r.rect(x, y, SLOT, SLOT, WHITE);
     }
     r.rect(x + 2.0, y + 2.0, SLOT - 4.0, SLOT - 4.0, if on { [74, 80, 100, 255] } else { [12, 14, 20, 150] });
-    // Two pixels to one of a picture's sixteen.
-    item(r, x + 8.0, y + 8.0, SLOT - 16.0, s, blocks, models);
 }
-fn item(r: &mut Renderer, x: f32, y: f32, size: f32, s: Stack, blocks: &Blocks, models: &Models) {
+/// Pictures and numbers are held back: the renderer has to `settle` after a row of these.
+pub fn item(r: &mut Renderer, x: f32, y: f32, size: f32, s: Stack, blocks: &Blocks, models: &Models) {
     if s.empty() {
         return;
     }
@@ -178,20 +55,33 @@ fn item(r: &mut Renderer, x: f32, y: f32, size: f32, s: Stack, blocks: &Blocks, 
         None => art::flat(&blocks.get(s.item).block),
     };
     match flat {
-        Some(p) => r.picture(x, y, size, size, p),
-        None => block(r, x, y, size, s.item, blocks, models),
+        Some(p) => r.picture_late(x, y, size, size, p),
+        None => block(r, x, y, size, blocks.shown(s.item), models),
     }
-    if s.count > 1 {
-        let n = s.count.to_string();
-        // Beyond the picture by a pixel to the right, as the game has it.
-        let k = if size > 40.0 { 3.0 } else { 2.0 };
-        let (x, y) = (x + size + k - width(&n, k), y + size - 7.0 * k);
-        r.text(x + k, y + k, k, &n, [62, 62, 62, 255]);
-        r.text(x, y, k, &n, WHITE);
+    let worn = Thing::of(s.item).filter(|t| s.worn > 0 && t.item().lasts > 0);
+    if worn.is_none() && s.count < 2 {
+        return;
     }
+    r.over(|r| {
+        // How much is left of a tool, as a bar under it.
+        if let Some(t) = worn {
+            let left = 1.0 - s.worn as f32 / t.item().lasts as f32;
+            let k = size / 16.0;
+            r.rect(x + 2.0 * k, y + 13.0 * k, 13.0 * k, 2.0 * k, [0, 0, 0, 255]);
+            r.rect(x + 2.0 * k, y + 13.0 * k, (13.0 * left).round() * k, k, [(255.0 * (2.0 - 2.0 * left).min(1.0)) as u8, (255.0 * (2.0 * left).min(1.0)) as u8, 0, 255]);
+        }
+        if s.count > 1 {
+            let n = s.count.to_string();
+            // Beyond the picture by a pixel to the right, as the game has it.
+            let k = if size > 40.0 { 3.0 } else { 2.0 };
+            let (x, y) = (x + size + k - width(&n, k), y + size - 7.0 * k);
+            r.text(x + k, y + k, k, &n, [62, 62, 62, 255]);
+            r.text(x, y, k, &n, WHITE);
+        }
+    });
 }
 /// A block seen from above one corner; plants and torches flat.
-fn block(r: &mut Renderer, x: f32, y: f32, size: f32, id: u16, blocks: &Blocks, models: &Models) {
+fn block(r: &mut Renderer, x: f32, y: f32, size: f32, id: u16, models: &Models) {
     const TINTS: [[f32; 3]; 4] = [[1.0; 3], [0.49, 0.74, 0.4], [0.36, 0.66, 0.26], [0.25, 0.46, 0.89]];
     let state = &models.states[id as usize];
     let uv = |tile: u16, uv: [u8; 2]| models.uv(tile, uv).map(|v| v as f32 / 65535.0);
@@ -199,7 +89,7 @@ fn block(r: &mut Renderer, x: f32, y: f32, size: f32, id: u16, blocks: &Blocks, 
         let c = TINTS[t as usize].map(|v| (v * k * 255.0) as u8);
         [c[0], c[1], c[2], 255]
     };
-    if blocks.get(id).boxes.is_empty() {
+    if state.quads.iter().all(|q| q.dir == 6) {
         if let Some(q) = state.quads.get(2) {
             let c = |a: u8, b: u8| ([x + a as f32 / 128.0 * size, y + b as f32 / 128.0 * size], uv(q.tile, [a, b]));
             r.quad(Sheet::Atlas, [c(0, 0), c(0, 128), c(128, 128), c(128, 0)], color(q.tint, 1.0));
@@ -254,7 +144,21 @@ pub fn draw(app: &mut App, s: &Stats) {
     if sim.hurt > 6 && sim.survival {
         r.rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, [200, 20, 20, 60]);
     }
+    if sim.slept > 0 {
+        r.rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, [0, 0, 0, (sim.slept * 255 / 20).min(255) as u8]);
+    }
+    if let Screen::Window(hands) = &app.screen {
+        hands.draw(r, sim, blocks, models);
+        r.overlay();
+        return;
+    }
     let (cx, cy) = (WIDTH as f32 / 2.0, HEIGHT as f32 / 2.0);
+    // How far the next full blow is, for those that need long.
+    let ready = sim.ready();
+    if app.screen == Screen::Play && !sim.dead() && ready < 1.0 {
+        r.rect(cx - 16.0, cy + 22.0, 32.0, 4.0, [0, 0, 0, 120]);
+        r.rect(cx - 16.0, cy + 22.0, 32.0 * ready, 4.0, [230, 230, 230, 230]);
+    }
     if app.screen == Screen::Play && !sim.dead() && pack().is_some() {
         r.picture(cx - 15.0, cy - 15.0, 30.0, 30.0, art::picture(Picture::Crosshair));
     } else if app.screen == Screen::Play && !sim.dead() {
@@ -267,7 +171,10 @@ pub fn draw(app: &mut App, s: &Stats) {
         let own = pack().is_none();
         if own {
             for i in 0..BAR {
-                slot(r, left + i as f32 * SLOT, top, sim.inventory.slots[i], i == sim.inventory.held, blocks, models);
+                slot(r, left + i as f32 * SLOT, top, i == sim.inventory.held);
+            }
+            for (i, s) in sim.inventory.slots[..BAR].iter().enumerate() {
+                item(r, left + i as f32 * SLOT + 8.0, top + 8.0, SLOT - 16.0, *s, blocks, models);
             }
         } else {
             r.picture(left - PIXEL, top - PIXEL, 182.0 * PIXEL, 22.0 * PIXEL, art::picture(Picture::Bar));
@@ -276,6 +183,7 @@ pub fn draw(app: &mut App, s: &Stats) {
                 item(r, left + i as f32 * wide + 2.0 * PIXEL, top + 2.0 * PIXEL, 16.0 * PIXEL, *s, blocks, models);
             }
         }
+        r.settle();
         let (size, step) = if own { (20.0, 19.0) } else { (9.0 * PIXEL, 8.0 * PIXEL) };
         let row = top - size - 5.0;
         if sim.survival {
@@ -287,7 +195,26 @@ pub fn draw(app: &mut App, s: &Stats) {
                     r.picture(x, row, size, size, art::picture(if have >= 2.0 { Picture::Heart } else { Picture::HalfHeart }));
                 }
             }
+            let right = left + wide * BAR as f32 - size;
+            let of = |have: i32, i: i32, all: [Picture; 3]| all[if have >= i * 2 + 2 { 0 } else if have == i * 2 + 1 { 1 } else { 2 }];
+            if own {
+                r.rect(right + size - 190.0, row + 6.0, 190.0, 8.0, [40, 30, 20, 200]);
+                r.rect(right + size - sim.needs.food as f32 * 9.5, row + 6.0, sim.needs.food as f32 * 9.5, 8.0, [200, 130, 60, 255]);
+            } else {
+                for i in 0..10 {
+                    let (x, p) = (right - i as f32 * step, of(sim.needs.food, i, [Picture::Food, Picture::HalfFood, Picture::NoFood]));
+                    r.picture(x, row, size, size, art::picture(Picture::NoFood));
+                    if p != Picture::NoFood {
+                        r.picture(x, row, size, size, art::picture(p));
+                    }
+                }
+                let guard = sim.inventory.guard().0 as i32;
+                for i in 0..if guard > 0 { 10 } else { 0 } {
+                    r.picture(left + i as f32 * step, row - size - 3.0, size, size, art::picture(of(guard, i, [Picture::Armor, Picture::HalfArmor, Picture::NoArmor])));
+                }
+            }
             if sim.air < AIR {
+                let row = row - size - 3.0;
                 for i in 0..(sim.air.max(0) * 10 + AIR - 1) / AIR {
                     let x = left + wide * BAR as f32 - size - i as f32 * step;
                     if own {
@@ -299,9 +226,11 @@ pub fn draw(app: &mut App, s: &Stats) {
                 }
             }
         }
-        if app.named > 0.0 && app.screen == Screen::Play && !sim.inventory.hand().empty() {
+        if let Some((text, left)) = app.notice.filter(|_| app.screen == Screen::Play) {
+            middle(r, row - 62.0, 2.0, text, [255, 255, 255, (left * 255.0).min(255.0) as u8]);
+        } else if app.named > 0.0 && app.screen == Screen::Play && !sim.inventory.hand().empty() {
             let a = (app.named * 255.0).min(255.0) as u8;
-            middle(r, row - 26.0, 2.0, &title(blocks, sim.inventory.hand().item), [255, 255, 255, a]);
+            middle(r, row - 58.0, 2.0, &title(blocks, sim.inventory.hand().item), [255, 255, 255, a]);
         }
     }
     match &app.screen {
@@ -315,7 +244,8 @@ pub fn draw(app: &mut App, s: &Stats) {
                 middle(r, 40.0, 2.0, HINT.0, HINT.1);
             }
         }
-        Screen::Bag(bag) => bag.draw(r, sim, blocks, models),
+        Screen::Catalog(c) => c.draw(r, blocks, models),
+        Screen::Window(_) => {}
         Screen::Menu(at) => {
             r.rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, [0, 0, 0, 110]);
             r.rect(230.0, 56.0, 500.0, 432.0, PANEL);
@@ -323,13 +253,14 @@ pub fn draw(app: &mut App, s: &Stats) {
             r.text(620.0, 82.0, 1.5, concat!("V", env!("CARGO_PKG_VERSION")), GREY);
             let on = |b: bool| if b { "On" } else { "Off" }.to_string();
             for (i, e) in MENU.iter().enumerate() {
-                let y = 118.0 + i as f32 * 33.0;
+                let y = 116.0 + i as f32 * 31.0;
                 if i == *at {
-                    r.rect(244.0, y - 7.0, 472.0, 31.0, [80, 88, 116, 255]);
+                    r.rect(244.0, y - 7.0, 472.0, 29.0, [80, 88, 116, 255]);
                 }
                 let (name, value) = match e {
                     Entry::Resume => ("Back to the game", String::new()),
                     Entry::Mode => ("Game mode", if sim.survival { "Survival" } else { "Creative" }.into()),
+                    Entry::Fresh => ("New survival, empty hands", if app.sure { "X again" } else { "" }.into()),
                     Entry::Distance => ("Render distance", format!("{} chunks", app.radius)),
                     Entry::Hour => ("Time of day", format!("{:02}:00", (sim.time / 1000 + 6) % 24)),
                     Entry::Clock => ("Day and night pass", on(sim.clock_runs)),
@@ -352,24 +283,24 @@ pub fn draw(app: &mut App, s: &Stats) {
                 ("Left stick", "Walk, twice forward to run"),
                 ("Right stick", "Look"),
                 ("R", "Break, hit"),
-                ("L", "Place, use, feed, eat"),
+                ("L", "Place, use, open, feed; hold to eat or draw a bow"),
                 ("X", "Jump, twice to fly (creative)"),
                 ("Circle", "Sneak, fly down"),
-                ("Triangle", "Items"),
+                ("Triangle", "Inventory and crafting, or all items (creative)"),
                 ("Square", "Take the block looked at (creative)"),
                 ("Left / right", "Choose from the bar, or touch it"),
+                ("Down", "Inventory and crafting in creative too"),
                 ("Up", "Run on or off"),
                 ("Start", "Menu"),
                 ("Select", "FPS and other numbers"),
-                ("", ""),
-                ("", "Wheat: cows, sheep   Carrot: pigs   Seeds: chickens"),
+                ("In a window", "X take or put, Square half or one, Triangle send"),
             ];
             r.rect(110.0, 60.0, 740.0, 424.0, PANEL);
             r.text(140.0, 78.0, 3.0, "Controls", YELLOW);
             for (i, (a, b)) in LINES.iter().enumerate() {
                 let y = 122.0 + i as f32 * 24.0;
                 r.text(140.0, y, 2.0, a, YELLOW);
-                r.text(if a.is_empty() { 140.0 } else { 320.0 }, y, if a.is_empty() { 1.75 } else { 2.0 }, b, WHITE);
+                r.text(320.0, y + 1.0, 1.75, b, WHITE);
             }
             r.text(140.0, 462.0, 1.5, "Circle closes", GREY);
         }

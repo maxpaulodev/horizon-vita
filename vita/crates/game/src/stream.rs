@@ -322,6 +322,19 @@ impl World for Stream {
             _ => 0,
         })
     }
+    fn probe(&self, places: &[[i32; 3]], each: &mut dyn FnMut([i32; 3], u16)) {
+        let Some(c) = places.first().and_then(|p| self.column(p[0] >> 4, p[2] >> 4)) else { return };
+        let floor = self.shared.header.min_section * 16;
+        for &p in places.iter().filter(|p| p[1] >= floor) {
+            let y = (p[1] - floor) as usize;
+            if let Some(Some(s)) = c.sections.get(y / S) {
+                let id = s.blocks[index((p[0] & 15) as usize, y % S, (p[2] & 15) as usize)];
+                if id != 0 {
+                    each(p, id);
+                }
+            }
+        }
+    }
     fn light(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
         let Some(c) = self.column(x >> 4, z >> 4) else { return (0, 0) };
         let y = y - self.shared.header.min_section * 16;

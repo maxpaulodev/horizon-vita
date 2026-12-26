@@ -8,6 +8,7 @@ mod platform;
 mod render;
 mod store;
 mod stream;
+mod windows;
 
 fn main() {
     platform::run();

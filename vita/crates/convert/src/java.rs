@@ -8,12 +8,12 @@ use horizon_assets::resolve::ModelLibrary;
 use horizon_assets::zip::Zip;
 use horizon_core::nbt::{Limits, Tag};
 use horizon_core::position::ChunkPos;
-use horizon_vita_core::blocks::split;
+use horizon_vita_core::blocks::{Kind, kind, plain, split};
 use horizon_vita_core::edit::light;
 use horizon_vita_core::format::*;
 use horizon_vita_core::mesh::box_quads;
 use horizon_world::region::RegionFile;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const MIN_SECTION: i32 = -4;
@@ -146,24 +146,16 @@ impl Blocks {
         Ok(id)
     }
 
-    /// Adds what a player builds with and what water needs to run, whether or not the land holds any. `full` gives the
-    /// states all the properties the game's own worlds have.
-    fn more(&mut self, full: bool) -> Result<(), String> {
-        let add = |b: &mut Self, name: &str, p: &[(&str, &str)]| b.id((format!("minecraft:{name}"), p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()));
-        for (name, mut p) in building(&self.jar, &Order::read(&self.jar)) {
-            if full {
-                p.extend(match name.as_str() {
-                    n if n.ends_with("_slab") => vec![("waterlogged", "false")],
-                    n if n.ends_with("_stairs") => vec![("shape", "straight"), ("waterlogged", "false")],
-                    n if n.ends_with("_leaves") => vec![("distance", "7"), ("persistent", "true"), ("waterlogged", "false")],
-                    "grass_block" | "podzol" | "mycelium" => vec![("snowy", "false")],
-                    _ => vec![],
-                });
+    /// Adds what a player builds with and what water and lava need to run, whether or not the land holds any.
+    fn more(&mut self) -> Result<(), String> {
+        let mut known: HashSet<String> = self.states.iter().map(|s| plain(&s.name)).collect();
+        let levels = ["water", "lava"].into_iter().flat_map(|f| (0..9).map(move |l| (f.to_string(), vec![("level", l.to_string())])));
+        for (name, p) in building(&self.jar, &Order::read(&self.jar)).into_iter().chain(levels) {
+            let p: Properties = p.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            let list: Vec<String> = p.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            if known.insert(plain(&if list.is_empty() { name.clone() } else { format!("{name}[{}]", list.join(",")) })) {
+                self.id((format!("minecraft:{name}"), p))?;
             }
-            add(self, &name, &p)?;
-        }
-        for level in ["0", "1", "2", "3", "4", "5", "6", "7", "8"] {
-            add(self, "water", &[("level", level)])?;
         }
         Ok(())
     }
@@ -205,22 +197,17 @@ impl Blocks {
         }
         let (mut quads, mut boxes) = self.model(name, properties);
         if quads.is_empty() && name.contains("chest") {
-            // Chests are drawn by code in the game, not by a model.
-            let t = self.texture("minecraft:block/oak_planks", None);
-            quads = box_quads([2, 0, 2, 30, 28, 30], [t; 6], [0; 6]);
+            quads = self.chest(name, properties.get("facing").map_or("north", |f| f));
             boxes = vec![[2, 0, 2, 30, 28, 30]];
         }
         if quads.is_empty() && !matches!(name, "water" | "bubble_column") && !self.unknown.iter().any(|u| u == name) {
             self.unknown.push(name.into());
         }
         let full = (0..6u8).all(|d| quads.iter().any(|q| q.cull == d && q.dir == d && covers(q)));
-        if passable(name) && !full || quads.iter().all(|q| q.dir == 6) {
+        if passable(name) && !name.ends_with("campfire") && !full || quads.iter().all(|q| q.dir == 6) {
             boxes.clear();
-        } else if name.ends_with("_fence") || name.ends_with("_wall") || name.ends_with("fence_gate") {
-            if properties.get("open").is_some_and(|v| v == "true") {
-                boxes.clear();
-            }
-            boxes.iter_mut().for_each(|b| b[4] = 48);
+        } else if let Some(own) = touched(name, properties) {
+            boxes = own;
         }
         if wet {
             let level = if name == "water" { properties.get("level").and_then(|l| l.parse().ok()).unwrap_or(0) } else { 0 };
@@ -253,7 +240,7 @@ impl Blocks {
         let Some(definition) = definition else { return Default::default() };
         // What a name leaves out is as it is when a block is put down.
         let mut all = properties.clone();
-        for (k, v) in [("axis", "y"), ("shape", "straight"), ("waterlogged", "false"), ("snowy", "false"), ("lit", "false"), ("stage", "0")] {
+        for (k, v) in [("axis", "y"), ("shape", "straight"), ("waterlogged", "false"), ("snowy", "false"), ("lit", "false"), ("stage", "0"), ("powered", "false"), ("in_wall", "false"), ("open", "false"), ("up", "false"), ("north", "false"), ("east", "false"), ("south", "false"), ("west", "false")] {
             all.entry(k.into()).or_insert_with(|| v.into());
         }
         let chosen: Vec<Variant> = select(definition, &all);
@@ -285,6 +272,44 @@ impl Blocks {
             boxes = vec![all];
         }
         (quads, boxes)
+    }
+
+    /// Chests are drawn by code in the game, from a skin of their own: its box's net, upside down, cut to tiles here.
+    fn chest(&mut self, name: &str, facing: &str) -> Vec<Quad> {
+        let skin = match name {
+            "trapped_chest" => "trapped",
+            "ender_chest" => "ender",
+            _ => "normal",
+        };
+        let Some((w, _, px)) = self.jar.read(&format!("assets/minecraft/textures/entity/chest/{skin}.png")).ok().and_then(|b| picture(&b)).filter(|p| p.0 == 64 && p.1 == 64) else {
+            let t = self.texture("minecraft:block/oak_planks", None);
+            return box_quads([2, 0, 2, 30, 28, 30], [t; 6], [0; 6]);
+        };
+        let at = |x: usize, y: usize| px[y * w + x];
+        // The lid from 9 to 14 over the box from 0 to 10, as it is seen from outside.
+        let side = |u: usize| -> Texture {
+            std::array::from_fn(|i| {
+                let (x, y) = ((i % 16).clamp(1, 14) - 1, (15 - i / 16).min(13));
+                if y > 9 { at(u + x, 14 + y - 9) } else { at(u + x, 33 + y) }
+            })
+        };
+        let flat = |u: usize, v: usize| -> Texture { std::array::from_fn(|i| at(u + (i % 16).clamp(1, 14) - 1, v + (i / 16).clamp(1, 14) - 1)) };
+        let lock: Texture = std::array::from_fn(|i| at(4 + (i % 16 > 7) as usize, 1 + (10usize.saturating_sub(15 - i / 16)).min(3)));
+        let mut tile = |part: &str, t: Texture| self.atlas.tile(&format!("chest/{skin}/{part}"), || t);
+        let (front, back, left, right) = (tile("front", side(42)), tile("back", side(14)), tile("left", side(0)), tile("right", side(28)));
+        let (bottom, top, lock) = (tile("bottom", flat(14, 19)), tile("top", flat(28, 0)), tile("lock", lock));
+        let mut quads = box_quads([2, 0, 2, 30, 28, 30], [bottom, top, back, front, left, right], [0; 6]);
+        quads.extend(box_quads([14, 14, 30, 18, 22, 32], [lock; 6], [0; 6]));
+        // Made looking south.
+        let turns = ["south", "west", "north", "east"].iter().position(|f| *f == facing).unwrap_or(0);
+        for _ in 0..turns {
+            for q in &mut quads {
+                q.pos = q.pos.map(|[x, y, z]| [32 - z, y, x]);
+                let turned = |d: u8| [0, 1, 5, 4, 2, 3, 6][d as usize];
+                (q.dir, q.cull) = (turned(q.dir), turned(q.cull));
+            }
+        }
+        quads
     }
 
     fn quad(&mut self, name: &str, properties: &Properties, q: &ModelQuad) -> Quad {
@@ -324,37 +349,104 @@ impl Order {
         dyed.unwrap_or((self.0.len(), 0))
     }
 }
-/// Every block one can build with so far, with the properties that matter: whole blocks, logs, slabs, stairs, plants
-/// and what turns its front. Left out are those that do nothing without rules this client does not have yet (doors,
-/// fences, chests), and the game's inner ones.
-pub fn building(jar: &Zip, order: &Order) -> Vec<(String, Vec<(&'static str, &'static str)>)> {
-    const OUT: [&str; 47] = ["air", "infested_", "potted_", "wall_", "_banner", "shulker_box", "chest", "_head", "_skull", "fan", "test_", "structure_void", "command", "portal", "gateway", "kelp", "seagrass", "bubble_column", "lava", "water", "cauldron", "golem", "waxed_", "piston", "frogspawn", "vines", "spawner", "conduit", "pot", "heavy_core", "barrier", "lily_pad", "spore_blossom", "hanging_roots", "powder_snow", "chain", "bamboo_sapling", "petrified", "suspicious", "creaking", "end_rod", "candle", "sulfur_spike", "light", "jigsaw", "budding", "reinforced"];
+type State1 = (String, Vec<(&'static str, String)>);
+/// Every block one can build with so far, in all the states it can take. Left out are those that do nothing without
+/// rules this client does not have yet (redstone, signs, pots), and the game's inner ones.
+pub fn building(jar: &Zip, order: &Order) -> Vec<State1> {
+    const OUT: [&str; 45] = ["air", "infested_", "potted_", "wall_", "_banner", "shulker_box", "chest", "_head", "_skull", "fan", "test_", "structure_void", "command", "portal", "gateway", "kelp", "seagrass", "bubble_column", "lava", "water", "cauldron", "golem", "waxed_", "piston", "frogspawn", "vines", "spawner", "conduit", "pot", "heavy_core", "barrier", "lily_pad", "spore_blossom", "hanging_roots", "powder_snow", "bamboo_sapling", "petrified", "suspicious", "creaking", "end_rod", "candle", "sulfur_spike", "light", "jigsaw", "budding"];
     const SIDES: [&str; 4] = ["north", "east", "south", "west"];
+    const NO: [&str; 2] = ["false", "true"];
     let mut names: Vec<String> = jar.names().filter_map(|n| n.strip_prefix("assets/minecraft/blockstates/")?.strip_suffix(".json").map(Into::into)).collect();
     names.retain(|n| {
-        let kept = n.starts_with("light_") || n.ends_with("_lightning_rod");
-        !OUT.iter().any(|o| *o != "light" && n.contains(o) || n == o) || kept && !OUT.iter().any(|o| *o != "light" && n.contains(o)) || n == "potent_sulfur"
+        let barred = |n: &str| OUT.iter().any(|o| !matches!(*o, "light" | "air") && n.contains(o) || n == *o);
+        let kept = matches!(n.as_str(), "potent_sulfur" | "chest" | "trapped_chest" | "reinforced_deepslate") || n.ends_with("wall_torch") && !n.contains("redstone") || kind(n) == Kind::Crop;
+        kept || !barred(n)
     });
     names.sort_by_cached_key(|n| (order.of(n), n.clone()));
+    // Every choice of each property.
+    let all = |of: &[(&'static str, &[&str])]| -> Vec<Vec<(&'static str, String)>> {
+        of.iter().fold(vec![vec![]], |made, (k, values)| made.iter().flat_map(|m| values.iter().map(|v| m.iter().cloned().chain([(*k, v.to_string())]).collect())).collect())
+    };
+    let ages = |n: usize| -> Vec<Vec<(&'static str, String)>> { (0..n).map(|a| vec![("age", a.to_string())]).collect() };
     let mut out = Vec::new();
     for name in names {
         let Some(json) = jar.read(&format!("assets/minecraft/blockstates/{name}.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { continue };
-        let Some(variants) = json["variants"].as_object() else { continue };
-        let mut keys: Vec<&str> = variants.keys().flat_map(|k| k.split(',')).filter_map(|p| p.split_once('=')).map(|p| p.0).collect();
+        let mut keys: Vec<&str> = json["variants"].as_object().iter().flat_map(|v| v.keys()).flat_map(|k| k.split(',')).filter_map(|p| p.split_once('=')).map(|p| p.0).collect();
         keys.sort_unstable();
         keys.dedup();
-        let turns = name.ends_with("glazed_terracotta") || matches!(name.as_str(), "carved_pumpkin" | "jack_o_lantern" | "loom" | "furnace" | "blast_furnace" | "smoker" | "stonecutter");
-        match keys[..] {
-            [] | ["snowy"] => out.push((name, vec![])),
-            ["axis"] => out.extend(["y", "x", "z"].map(|a| (name.clone(), vec![("axis", a)]))),
-            ["type"] if name.ends_with("_slab") => out.extend(["bottom", "top"].map(|t| (name.clone(), vec![("type", t)]))),
-            ["facing", "half", "shape"] => out.extend(["bottom", "top"].iter().flat_map(|h| SIDES.map(|f| (name.clone(), vec![("facing", f), ("half", *h)])))),
-            ["facing"] if turns => out.extend(SIDES.map(|f| (name.clone(), vec![("facing", f)]))),
-            ["facing", "lit"] if turns => out.extend(SIDES.map(|f| (name.clone(), vec![("facing", f), ("lit", "false")]))),
-            _ => {}
-        }
+        let states = match kind(&name) {
+            Kind::Slab => all(&[("type", &["bottom", "top", "double"])]),
+            Kind::Stairs => all(&[("facing", &SIDES), ("half", &["bottom", "top"]), ("shape", &["straight", "inner_left", "inner_right", "outer_left", "outer_right"])]),
+            Kind::Fence(_) | Kind::Pane => all(&[("north", &NO), ("east", &NO), ("south", &NO), ("west", &NO)]),
+            Kind::Wall => {
+                let mut made = all(&[("up", &["true", "false"]), ("north", &["none", "low"]), ("east", &["none", "low"]), ("south", &["none", "low"]), ("west", &["none", "low"])]);
+                // Without a post only a straight run.
+                made.retain(|s| s[0].1 == "true" || s[1].1 == s[3].1 && s[2].1 == s[4].1 && s[1].1 != s[2].1);
+                made
+            }
+            Kind::Gate => all(&[("facing", &SIDES), ("open", &NO)]),
+            Kind::Door => all(&[("facing", &SIDES), ("half", &["lower", "upper"]), ("hinge", &["left", "right"]), ("open", &NO)]),
+            Kind::Trapdoor => all(&[("facing", &SIDES), ("half", &["bottom", "top"]), ("open", &NO)]),
+            Kind::Bed => all(&[("facing", &SIDES), ("part", &["head", "foot"])]),
+            Kind::Tall => all(&[("half", &["lower", "upper"])]),
+            Kind::WallTorch | Kind::Ladder | Kind::Cutter => all(&[("facing", &SIDES)]),
+            Kind::Chest => all(&[("facing", &SIDES)]),
+            Kind::Lantern => all(&[("hanging", &NO)]),
+            Kind::Furnace(_) => all(&[("facing", &SIDES), ("lit", &NO)]),
+            Kind::Crop => ages(if name == "beetroots" { 4 } else { 8 }),
+            Kind::Stem => ages(8),
+            Kind::Berry => ages(4),
+            Kind::Farmland => all(&[("moisture", &["0", "7"])]),
+            Kind::Cake => (0..7).map(|b| vec![("bites", b.to_string())]).collect(),
+            Kind::Torch if name.contains("redstone") => continue,
+            Kind::Fire => vec![vec![]],
+            _ if name == "snow" => vec![vec![("layers", "1".into())]],
+            _ => {
+                let turns = name.ends_with("glazed_terracotta") || matches!(name.as_str(), "carved_pumpkin" | "jack_o_lantern" | "loom");
+                match keys[..] {
+                    [] | ["snowy"] if json["variants"].is_object() => vec![vec![]],
+                    ["axis"] => all(&[("axis", &["y", "x", "z"])]),
+                    ["facing"] if turns => all(&[("facing", &SIDES)]),
+                    ["facing", "lit"] if name.ends_with("campfire") => all(&[("facing", &SIDES), ("lit", &["true"])]),
+                    _ => continue,
+                }
+            }
+        };
+        out.extend(states.into_iter().map(|s| {
+            // Straight stairs go without saying, as in the worlds this project makes.
+            (name.clone(), s.into_iter().filter(|p| p.1 != "straight").collect())
+        }));
     }
     out
+}
+
+/// What one bumps into, where that is not simply the model's boxes.
+fn touched(name: &str, p: &Properties) -> Option<Vec<[i16; 6]>> {
+    let is = |k: &str, v: &str| p.get(k).is_some_and(|x| x == v);
+    let arms = |from: i16, to: i16, high: i16| -> Vec<[i16; 6]> {
+        let there = |k: &str| p.get(k).is_some_and(|v| v != "false" && v != "none");
+        let all = [("north", [from, 0, 0, to, high, from]), ("south", [from, 0, to, to, high, 32]), ("west", [0, 0, from, from, high, to]), ("east", [to, 0, from, 32, high, to])];
+        all.iter().filter(|a| there(a.0)).map(|a| a.1).collect()
+    };
+    Some(match kind(name) {
+        Kind::Fence(_) => [vec![[12, 0, 12, 20, 48, 20]], arms(12, 20, 48)].concat(),
+        Kind::Pane => [vec![[14, 0, 14, 18, 32, 18]], arms(14, 18, 32)].concat(),
+        Kind::Wall => [if is("up", "false") { vec![] } else { vec![[8, 0, 8, 24, 48, 24]] }, if is("up", "false") { arms(10, 22, 48).into_iter().map(|b| if b[0] == 10 && b[3] == 22 { [10, 0, b[2].min(16), 22, 48, b[5].max(16)] } else { [b[0].min(16), 0, 10, b[3].max(16), 48, 22] }).collect() } else { arms(10, 22, 48) }].concat(),
+        Kind::Gate if is("open", "true") => vec![],
+        Kind::Gate => vec![if is("facing", "east") || is("facing", "west") { [12, 0, 0, 20, 48, 32] } else { [0, 0, 12, 32, 48, 20] }],
+        Kind::Ladder => vec![match p.get("facing").map(String::as_str) {
+            Some("south") => [0, 0, 0, 32, 32, 6],
+            Some("west") => [26, 0, 0, 32, 32, 32],
+            Some("east") => [0, 0, 0, 6, 32, 32],
+            _ => [0, 0, 26, 32, 32, 32],
+        }],
+        Kind::Bed => vec![[0, 0, 0, 32, 18, 32]],
+        Kind::Cactus => vec![[2, 0, 2, 30, 30, 30]],
+        Kind::Farmland => vec![[0, 0, 0, 32, 30, 32]],
+        Kind::Crop | Kind::Stem | Kind::Berry | Kind::Fire => vec![],
+        _ if name.ends_with("campfire") => vec![[0, 0, 0, 32, 14, 32]],
+        _ => return None,
+    })
 }
 
 /// Gives the states of a world made without the game its looks, names and order staying as they are, and adds
@@ -369,7 +461,7 @@ pub fn dress(jar: &Path, states: &[State], turf: [u8; 3]) -> Result<(Vec<State>,
             return Err(format!("{} twice", s.name));
         }
     }
-    b.more(false)?;
+    b.more()?;
     if !b.unknown.is_empty() {
         eprintln!("no model, so not drawn: {}", b.unknown.join(", "));
     }
@@ -419,18 +511,29 @@ fn tint(name: &str, properties: &Properties) -> (u8, Option<[u8; 3]>) {
             (0, Some([(76 + p * 11).min(255) as u8, 0, 0]))
         }
         "attached_melon_stem" | "attached_pumpkin_stem" => (0, Some([0xe0, 0xc7, 0x1c])),
-        "melon_stem" | "pumpkin_stem" => (0, Some([0x60, 0xb0, 0x20])),
+        // `StemBlock`: from green to yellow as it ages.
+        "melon_stem" | "pumpkin_stem" => {
+            let age = properties.get("age").and_then(|p| p.parse::<u32>().ok()).unwrap_or(7);
+            (0, Some([(age * 32) as u8, (255 - age * 8) as u8, (age * 4) as u8]))
+        }
         "water_cauldron" => (3, None),
         _ if name.ends_with("leaves") || name == "vine" => (2, None),
-        _ => (1, None),
+        "grass_block" | "short_grass" | "tall_grass" | "fern" | "large_fern" | "potted_fern" | "bush" | "sugar_cane" | "pink_petals" | "wildflowers" => (1, None),
+        // Others have a tint in their model that the game leaves white.
+        _ => (0, None),
     }
 }
-/// Only used to light worlds saved without light.
+/// The light a block gives.
 fn glow(name: &str, properties: &Properties) -> u8 {
     match name {
-        "lava" | "glowstone" | "sea_lantern" | "lantern" | "jack_o_lantern" | "shroomlight" | "fire" | "campfire" | "beacon" => 15,
-        "torch" | "wall_torch" | "end_rod" => 14,
-        "soul_torch" | "soul_wall_torch" | "soul_lantern" | "soul_fire" => 10,
+        "lava" | "glowstone" | "sea_lantern" | "jack_o_lantern" | "shroomlight" | "fire" | "campfire" | "beacon" | "ochre_froglight" | "verdant_froglight" | "pearlescent_froglight" => 15,
+        "torch" | "wall_torch" | "copper_torch" | "copper_wall_torch" | "end_rod" => 14,
+        "furnace" | "smoker" | "blast_furnace" if properties.get("lit").is_some_and(|v| v == "true") => 13,
+        "soul_torch" | "soul_wall_torch" | "soul_lantern" | "soul_fire" | "soul_campfire" | "crying_obsidian" => 10,
+        n if n.ends_with("lantern") => 15,
+        "enchanting_table" => 7,
+        "sculk_catalyst" => 6,
+        "brown_mushroom" => 1,
         "redstone_lamp" if properties.get("lit").is_some_and(|v| v == "true") => 15,
         "magma_block" => 3,
         _ => 0,
@@ -526,7 +629,7 @@ pub fn build(o: &Options) -> Result<(Header, Vec<Column>), String> {
     if columns.is_empty() {
         return Err(format!("no finished chunks around {} {}; choose another --center", center.0, center.1));
     }
-    blocks.more(true)?;
+    blocks.more()?;
     if dark > 0 {
         eprintln!("{dark} chunks were saved without light; lighting the whole area anew");
         light(&mut columns, &blocks.states.iter().map(|s| (s.opacity, s.glow)).collect::<Vec<_>>());

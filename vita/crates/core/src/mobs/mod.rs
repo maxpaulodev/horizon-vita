@@ -36,7 +36,7 @@ pub struct Kind {
     pub hostile: bool,
     /// How far it notices a player.
     pub range: f32,
-    pub food: Option<Thing>,
+    pub food: &'static [&'static str],
 }
 
 impl Species {
@@ -48,17 +48,17 @@ impl Species {
         Self::ALL.into_iter().find(|s| s.name() == n)
     }
     pub fn kind(self) -> &'static Kind {
-        const fn tame(width: f32, height: f32, eye: f32, health: f32, speed: f32, food: Thing) -> Kind {
-            Kind { width, height, eye, health, speed, damage: 0.0, hostile: false, range: 16.0, food: Some(food) }
+        const fn tame(width: f32, height: f32, eye: f32, health: f32, speed: f32, food: &'static [&'static str]) -> Kind {
+            Kind { width, height, eye, health, speed, damage: 0.0, hostile: false, range: 16.0, food }
         }
         const fn wild(width: f32, height: f32, eye: f32, health: f32, speed: f32, damage: f32, range: f32) -> Kind {
-            Kind { width, height, eye, health, speed, damage, hostile: true, range, food: None }
+            Kind { width, height, eye, health, speed, damage, hostile: true, range, food: &[] }
         }
         static KINDS: [Kind; 8] = [
-            tame(0.9, 0.9, 0.77, 10.0, 0.25, Thing::Carrot),
-            tame(0.9, 1.4, 1.3, 10.0, 0.2, Thing::Wheat),
-            tame(0.9, 1.3, 1.23, 8.0, 0.23, Thing::Wheat),
-            tame(0.4, 0.7, 0.64, 4.0, 0.25, Thing::Seeds),
+            tame(0.9, 0.9, 0.77, 10.0, 0.25, &["carrot", "potato", "beetroot"]),
+            tame(0.9, 1.4, 1.3, 10.0, 0.2, &["wheat"]),
+            tame(0.9, 1.3, 1.23, 8.0, 0.23, &["wheat"]),
+            tame(0.4, 0.7, 0.64, 4.0, 0.25, &["wheat_seeds", "beetroot_seeds", "melon_seeds", "pumpkin_seeds", "torchflower_seeds", "pitcher_pod"]),
             wild(0.6, 1.95, 1.74, 20.0, 0.23, 3.0, 35.0),
             wild(0.6, 1.99, 1.74, 20.0, 0.25, 2.0, 16.0),
             wild(1.4, 0.9, 0.65, 16.0, 0.3, 2.0, 16.0),
@@ -377,14 +377,17 @@ impl Mob {
         true
     }
     /// `LivingEntity.knockback`.
-    fn knock(&mut self, power: f32, x: f64, z: f64) {
+    pub fn knock(&mut self, power: f32, x: f64, z: f64) {
         let l = (x * x + z * z).sqrt().max(1e-4);
         let v = &mut self.velocity;
         *v = [v[0] / 2.0 - (x / l) as f32 * power, if self.on_ground { (v[1] / 2.0 + power).min(0.4) } else { v[1] }, v[2] / 2.0 - (z / l) as f32 * power];
     }
+    pub fn eats(&self, food: Thing) -> bool {
+        self.kind().food.contains(&food.name())
+    }
     /// Offers food: grown animals fall in love, young ones grow. Returns whether it was taken.
     pub fn feed(&mut self, food: Thing) -> bool {
-        if self.kind().food != Some(food) || !self.alive() {
+        if !self.eats(food) || !self.alive() {
             return false;
         }
         if self.baby() {
@@ -452,8 +455,12 @@ impl Mob {
         self.hurt = (self.hurt - 1).max(0);
         self.swing = (self.swing - 1).max(0);
         if !self.alive() {
+            // It falls where it was hit; its legs are still.
+            (self.ahead, self.side, self.limb_speed) = (0.0, 0.0, 0.0);
             self.dying += 1;
+            let limb = self.limb;
             self.travel(cx.w);
+            (self.limb, self.limb_speed) = (limb, 0.0);
             return;
         }
         self.growth -= self.growth.signum();

@@ -197,6 +197,69 @@ pub fn fields(jar: &Zip, class: &str) -> Vec<String> {
     jar.read(&format!("{class}.class")).ok().and_then(|b| Class::parse(&b).ok()).map_or(Vec::new(), |c| c.fields)
 }
 
+/// What matters of an instruction to someone who only reads along.
+pub enum Step {
+    Float(f32),
+    /// Class and field.
+    Get(String, String),
+    Put(String),
+    /// Class, method and descriptor.
+    Call(String, String, String),
+}
+/// The code of each method of a class, read from top to bottom.
+pub fn steps(jar: &Zip, class: &str) -> Res<HashMap<(String, String), Vec<Step>>> {
+    let c = Class::parse(&jar.read(&format!("{class}.class")).map_err(|e| format!("{class}: {e}"))?)?;
+    let mut out = HashMap::new();
+    for (key, (code, _)) in &c.methods {
+        let (mut at, mut list) = (0, Vec::new());
+        while at < code.len() {
+            let op = code[at];
+            let short = |i: usize| -> Res<u16> { Ok(u16::from_be_bytes([*code.get(at + i).ok_or("cut short")?, *code.get(at + i + 1).ok_or("cut short")?])) };
+            let word = |i: usize| -> Res<i32> { Ok(((short(i)? as u32) << 16 | short(i + 2)? as u32) as i32) };
+            let long = match op {
+                0x0b..=0x0d => {
+                    list.push(Step::Float((op - 0x0b) as f32));
+                    1
+                }
+                0x12 | 0x13 => {
+                    let i = if op == 0x12 { *code.get(at + 1).ok_or("cut short")? as u16 } else { short(1)? };
+                    if let Some(Constant::Float(v)) = c.pool.get(i as usize) {
+                        list.push(Step::Float(*v));
+                    }
+                    2 + (op == 0x13) as usize
+                }
+                0xb2 => {
+                    let m = c.member(short(1)?)?;
+                    list.push(Step::Get(m.0, m.1));
+                    3
+                }
+                0xb3 => {
+                    list.push(Step::Put(c.member(short(1)?)?.1));
+                    3
+                }
+                0xb6..=0xb9 => {
+                    let m = c.member(short(1)?)?;
+                    list.push(Step::Call(m.0, m.1, m.2));
+                    if op == 0xb9 { 5 } else { 3 }
+                }
+                0xaa | 0xab => {
+                    let from = 4 - at % 4;
+                    if op == 0xaa { from + 12 + 4 * (word(from + 8)? - word(from + 4)? + 1).max(0) as usize } else { from + 8 + 8 * word(from + 4)?.max(0) as usize }
+                }
+                0xc4 => if code.get(at + 1) == Some(&0x84) { 6 } else { 4 },
+                0x10 | 0x15..=0x19 | 0x36..=0x3a | 0xa9 | 0xbc => 2,
+                0x11 | 0x14 | 0x84 | 0x99..=0xa8 | 0xb4 | 0xb5 | 0xbb | 0xbd | 0xc0 | 0xc1 | 0xc6 | 0xc7 => 3,
+                0xc5 => 4,
+                0xba | 0xc8 | 0xc9 => 5,
+                _ => 1,
+            };
+            at += long;
+        }
+        out.insert(key.clone(), list);
+    }
+    Ok(out)
+}
+
 /// The kinds of a descriptor's arguments, a letter each; `L` is any object.
 fn arguments(descriptor: &str) -> Vec<char> {
     let mut out = Vec::new();

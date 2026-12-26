@@ -50,15 +50,17 @@ pub fn crack(progress: f32) -> Patch {
     }
 }
 fn own_icon(t: Thing) -> Patch {
-    let i = t.id() - crate::items::THINGS;
+    let i = t.index() as u16;
     square(i % 16 * 16, 128 + i / 16 * 16)
 }
 pub fn icon(t: Thing) -> Patch {
-    pack().map_or_else(|| own_icon(t), |p| p.items[(t.id() - crate::items::THINGS) as usize].1)
+    pack().map_or_else(|| own_icon(t), |p| p.items[t.index()].1)
 }
 /// The flat picture a block is held and shown as, if it is one of those and the game's own pictures are there.
 pub fn flat(block: &str) -> Option<Patch> {
-    pack()?.flat.iter().find(|f| f.0 == block).map(|f| f.1)
+    // Asked for every slot of every frame.
+    static PLACES: std::sync::OnceLock<std::collections::HashMap<&str, Patch>> = std::sync::OnceLock::new();
+    PLACES.get_or_init(|| pack().map_or_else(Default::default, |p| p.flat.iter().map(|f| (f.0.as_str(), f.1)).collect())).get(block).copied()
 }
 /// Whether there is anything at a pixel of a 16×16 picture of the sheet.
 pub fn solid(p: Patch, x: i32, y: i32) -> bool {
@@ -314,8 +316,8 @@ fn thing(t: Thing, x: i32, y: i32) -> Option<Color> {
     let handle = |from: i32, to: i32| ((from..=to).contains(&along) && across.abs() <= 1).then(|| lit([130, 90, 50], if across == 0 { 14 } else { -16 }));
     let iron = |edge: bool| if edge { [112, 116, 128, 255] } else { lit([206, 210, 220], (x - y) * 2) };
     let round = |cx: i32, cy: i32, r: i32| (2 * x - cx).pow(2) + (2 * y - cy).pow(2) < r * r * 4;
-    match t {
-        Thing::Sword => {
+    match t.name() {
+        "iron_sword" => {
             if (12..=28).contains(&along) && across.abs() <= 1 {
                 return Some(iron(across != 0));
             }
@@ -324,45 +326,45 @@ fn thing(t: Thing, x: i32, y: i32) -> Option<Color> {
             }
             handle(3, 8)
         }
-        Thing::Pickaxe => {
+        "iron_pickaxe" => {
             let r = (x - 2).pow(2) + (13 - y).pow(2);
             if (118..=176).contains(&r) && x > 2 && y < 14 { return Some(iron(r < 130 || r > 164)); }
             handle(2, 22)
         }
-        Thing::Axe => {
+        "iron_axe" => {
             // A blade to one side of the handle's end, wider at its edge.
             let blade = (-10..=-2).contains(&across) && (along - 21).abs() <= 2 + (-across) / 3;
             if blade { return Some(iron(across <= -9 || (along - 21).abs() == 2 + (-across) / 3)); }
             handle(2, 26)
         }
-        Thing::Shovel => {
+        "iron_shovel" => {
             if (20..=28).contains(&along) && across.abs() <= 4 && (along < 26 || across.abs() < 3) { return Some(iron(across.abs() == 4 || along == 28)); }
             handle(2, 19)
         }
-        Thing::Shears => {
+        "shears" => {
             let blade = (x - y).abs() <= 1 && x > 6 && x < 15 || (x + y - 15).abs() <= 1 && y < 9 && x > 6;
             let ring = [(6, 20), (18, 26)].iter().any(|&(a, b)| { let d = (2 * x - a).pow(2) + (2 * y - b).pow(2); (18..64).contains(&d) });
             if blade { Some(iron((x + y) % 5 == 0)) } else if ring { Some([150, 60, 50, 255]) } else { None }
         }
-        Thing::Wheat => {
+        "wheat" => {
             let stalk = [-3, 0, 3].iter().any(|o| across == *o);
             if along < 14 && along > 1 && stalk { Some([176, 146, 60, 255]) } else if (13..=28).contains(&along) && [-4, -3, 0, 1, 4, 5].contains(&across) && (along / 2 + across) % 3 != 0 { Some(lit([224, 188, 84], (along % 4) * 8)) } else { None }
         }
-        Thing::Carrot => {
+        "carrot" => {
             if (22..=29).contains(&along) && [-3, 0, 3].contains(&across) { return Some([86, 156, 62, 255]); }
             ((3..=22).contains(&along) && across.abs() <= (along + 4) / 6).then(|| lit([236, 134, 40], if along % 5 == 0 { -26 } else { 0 }))
         }
-        Thing::Seeds => [(5, 6), (10, 5), (7, 10), (12, 10), (4, 13)].iter().any(|&(a, b)| (x - a).abs() + (y - b).abs() * 2 < 3).then(|| lit([150, 178, 92], (x * 7 + y * 5) % 30)),
-        Thing::Meat => {
+        "wheat_seeds" => [(5, 6), (10, 5), (7, 10), (12, 10), (4, 13)].iter().any(|&(a, b)| (x - a).abs() + (y - b).abs() * 2 < 3).then(|| lit([150, 178, 92], (x * 7 + y * 5) % 30)),
+        "cooked_beef" => {
             let bone = round(6, 24, 3) || round(8, 26, 3) || (x + y == 15 || x + y == 16) && x < 7 && y > 8;
             if round(18, 12, 6) { Some(if round(16, 12, 3) { [226, 142, 110, 255] } else { lit([172, 82, 56], (hash(x, y, 9) % 24) as i32) }) } else if bone { Some([236, 228, 206, 255]) } else { None }
         }
-        Thing::Apple => {
+        "apple" => {
             if (7..=8).contains(&x) && (1..4).contains(&y) { return Some([104, 72, 40, 255]); }
             if (9..=11).contains(&x) && (2..4).contains(&y) { return Some([92, 160, 66, 255]); }
             (round(11, 18, 5) || round(19, 18, 5) || round(15, 20, 5)).then(|| if (4..6).contains(&x) && (7..9).contains(&y) { [250, 190, 180, 255] } else { lit([204, 44, 48], -(x + y)) })
         }
-        Thing::Water => {
+        "water_bucket" => {
             // A pail, narrower at the foot, full to the brim.
             let half = 6 - (y - 5) / 4;
             let inside = (2 * x - 15).abs() < half * 2 + 1;
@@ -372,7 +374,8 @@ fn thing(t: Thing, x: i32, y: i32) -> Option<Color> {
             }
             (y < 6 && (30..46).contains(&hoop)).then_some([112, 116, 128, 255])
         }
-        Thing::Egg(s) => {
+        _ => {
+            let s = t.egg()?;
             let (base, spots) = [([226, 172, 154], [150, 104, 84]), ([166, 92, 48], [236, 226, 206]), ([232, 230, 224], [66, 58, 58]), ([186, 108, 58], [206, 48, 44]), ([140, 148, 156], [172, 118, 58]), ([226, 218, 198], [90, 84, 78]), ([72, 58, 54], [255, 190, 70]), ([202, 96, 52], [246, 222, 176])][s as usize];
             let d = (2 * x - 15).pow(2) * 14 / 10 + if y < 9 { (2 * y - 18).pow(2) * 7 / 10 } else { (2 * y - 18).pow(2) * 14 / 10 };
             (d < 170).then(|| if d > 128 { lit(base, -50) } else if hash(x / 2, y / 2, 40 + s as u32) % 4 == 0 { lit(spots, 0) } else { lit(base, 12 - y * 2) })

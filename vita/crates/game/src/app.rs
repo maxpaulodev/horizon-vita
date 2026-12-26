@@ -1,14 +1,15 @@
 //! The game around the rules: buttons, screens, the camera, what is drawn of all that moves, saving and the benchmark.
 //! The same on the console and in the PC preview.
-use crate::hud::{self, Bag, YELLOW};
+use crate::hud::{self, YELLOW};
 use crate::platform::{self, Pad};
 use crate::render::{Renderer, Scene, Stats};
 use crate::store::Store;
 use crate::stream::Stream;
+use crate::windows::{Catalog, Hands};
 use horizon_vita_core::art::{self, Picture};
 use horizon_vita_core::blocks::{Blocks, World};
 use horizon_vita_core::clock;
-use horizon_vita_core::format::{self, Header};
+use horizon_vita_core::format::{self, Header, State};
 use horizon_vita_core::hand::{self, Sway};
 use horizon_vita_core::items::{BAR, Thing};
 use horizon_vita_core::math::{self, Vec3};
@@ -17,8 +18,10 @@ use horizon_vita_core::mobs::Species;
 use horizon_vita_core::models::{self, Frame};
 use horizon_vita_core::pack::{self, Pack};
 use horizon_vita_core::player::{Input, TICK};
+use horizon_vita_core::recipes::Recipes;
 use horizon_vita_core::sim::{Act, Sim, Speck};
 use horizon_vita_core::sound::{Mixer, Sound};
+use horizon_vita_core::window::{self, Window};
 use std::sync::{Arc, Mutex};
 
 pub const MIN_RADIUS: i32 = 2;
@@ -32,7 +35,10 @@ const SETTINGS: &str = "settings.txt";
 pub enum Screen {
     Play,
     Menu(usize),
-    Bag(Bag),
+    /// Everything there is, in creative mode.
+    Catalog(Catalog),
+    /// The simulation's open window.
+    Window(Hands),
     Help,
     /// What a benchmark found.
     Report,
@@ -41,6 +47,8 @@ pub enum Screen {
 pub enum Entry {
     Resume,
     Mode,
+    /// Survival from the first day, with nothing in the bag.
+    Fresh,
     Distance,
     Hour,
     Clock,
@@ -50,7 +58,7 @@ pub enum Entry {
     Help,
     Bench,
 }
-pub const MENU: [Entry; 10] = [Entry::Resume, Entry::Mode, Entry::Distance, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Volume, Entry::Numbers, Entry::Help, Entry::Bench];
+pub const MENU: [Entry; 11] = [Entry::Resume, Entry::Mode, Entry::Fresh, Entry::Distance, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Volume, Entry::Numbers, Entry::Help, Entry::Bench];
 
 pub struct App {
     pub header: Arc<Header>,
@@ -67,6 +75,10 @@ pub struct App {
     pub hint: f32,
     /// How long the held item's name still shows.
     pub named: f32,
+    /// Whether starting anew was asked for once already.
+    pub sure: bool,
+    /// What the game has to say, and how long that still shows.
+    pub notice: Option<(&'static str, f32)>,
     last: Pad,
     act: Act,
     since_jump: f32,
@@ -131,23 +143,29 @@ fn glow((sky, block): (u8, u8), daylight: f32) -> Vec3 {
 impl App {
     pub fn new() -> Result<Self, String> {
         // First of all: whatever is drawn asks whether the game's own looks are there.
+        let mut notice = None;
         if let Some(path) = platform::pack() {
             match std::fs::read(&path).and_then(|b| Pack::decode(&b)) {
                 Ok(p) => {
                     platform::log(&format!("looks {path}: {} items, {} flat blocks", p.items.len(), p.flat.len()));
                     pack::use_pack(p);
                 }
-                Err(e) => platform::log(&format!("looks {path} not used: {e}")),
+                Err(e) => {
+                    platform::log(&format!("looks {path} not used: {e}"));
+                    notice = Some(("game.hvp is not of this version: copy the new one", 20.0));
+                }
             }
         }
         let path = platform::world().ok_or("world.hvw not found")?;
         let header = std::fs::File::open(&path).map_err(|e| e.to_string()).and_then(|f| format::read_header(&mut std::io::BufReader::new(f)).map_err(|e| e.to_string())).map_err(|e| format!("{path}: {e}"))?;
         let render = Renderer::new(&header)?;
-        let header = Arc::new(Header { atlas: Vec::new(), ..header });
-        let models = Arc::new(Models::new(header.states.clone(), header.atlas_size as usize));
+        // The states' shapes are kept once, with the models; everyone else goes by their names.
         let blocks = Arc::new(Blocks::new(&header.states));
+        let names = header.states.iter().map(|s| State { name: s.name.clone(), ..Default::default() }).collect();
+        let models = Arc::new(Models::new(header.states, header.atlas_size as usize));
+        let header = Arc::new(Header { atlas: Vec::new(), states: names, ..header });
         // Without a place to save one can still play.
-        let store = Store::open(&platform::folder(), &header).map_err(|e| platform::log(&format!("no saving: {e}"))).ok();
+        let store = Store::open(&platform::folder(), &header, blocks.clone()).map_err(|e| platform::log(&format!("no saving: {e}"))).ok();
         let stream = Stream::new(&path, header.clone(), models.clone(), blocks.clone(), store).map_err(|e| e.to_string())?;
         let mut sim = Sim::new(header.spawn.map(f64::from), header.yaw);
         if stream.saved_games().iter().any(|t| sim.load(&blocks, t).is_some()) {
@@ -155,7 +173,8 @@ impl App {
         } else {
             sim.outfit(&blocks);
         }
-        platform::log(&format!("world {path}: {}x{} columns, {} states, {} items", header.size_x, header.size_z, header.states.len(), blocks.items.len()));
+        sim.book = Recipes::new(&blocks);
+        platform::log(&format!("world {path}: {}x{} columns, {} states, {} items, {} recipes", header.size_x, header.size_z, header.states.len(), blocks.items.len(), sim.book.craft.len()));
         let mixer = Arc::new(Mutex::new(Mixer::default()));
         platform::sound(mixer.clone());
         let mut app = Self {
@@ -172,6 +191,8 @@ impl App {
             screen: Screen::Play,
             hint: 14.0,
             named: 0.0,
+            sure: false,
+            notice,
             last: Pad::default(),
             act: Act::default(),
             since_jump: 9.0,
@@ -268,6 +289,7 @@ impl App {
         }
         self.hint = (self.hint - step).max(0.0);
         self.named = (self.named - step).max(0.0);
+        self.notice = self.notice.map(|n| (n.0, n.1 - step)).filter(|n| n.1 > 0.0);
         hud::draw(self, &stats);
         stats
     }
@@ -311,8 +333,10 @@ impl App {
                 if hit(|p| p.start) || hit(|p| p.circle) {
                     self.screen = Screen::Play;
                 } else if hit(|p| p.down) {
+                    self.sure = false;
                     self.screen = Screen::Menu((at + 1) % MENU.len());
                 } else if hit(|p| p.up) {
+                    self.sure = false;
                     self.screen = Screen::Menu((at + MENU.len() - 1) % MENU.len());
                 } else if hit(|p| p.cross) || hit(|p| p.right) {
                     self.choose(MENU[at], 1, hit(|p| p.cross));
@@ -320,10 +344,14 @@ impl App {
                     self.choose(MENU[at], -1, false);
                 }
             }
-            Screen::Bag(mut bag) => {
-                let open = bag.buttons(pad, &was, dt, &mut self.sim, &self.blocks);
+            Screen::Catalog(mut c) => {
+                let open = c.buttons(pad, &was, dt, &mut self.sim, &self.blocks);
                 self.named = 2.0;
-                self.screen = if open { Screen::Bag(bag) } else { Screen::Play };
+                self.screen = if open { Screen::Catalog(c) } else { Screen::Play };
+            }
+            Screen::Window(mut hands) => {
+                let open = hands.buttons(pad, &was, dt, &mut self.sim, &self.blocks);
+                self.screen = if open { Screen::Window(hands) } else { Screen::Play };
             }
             Screen::Help | Screen::Report => {
                 if hit(|p| p.start) || hit(|p| p.circle) || hit(|p| p.cross) {
@@ -354,7 +382,11 @@ impl App {
             return;
         }
         if hit(|p| p.triangle) {
-            self.screen = Screen::Bag(Bag::default());
+            if self.sim.survival { self.open_bag() } else { self.screen = Screen::Catalog(Catalog::new(&self.blocks)) }
+            return;
+        }
+        if hit(|p| p.down) && !self.sim.survival {
+            self.open_bag();
             return;
         }
         let held = &mut self.sim.inventory.held;
@@ -408,13 +440,25 @@ impl App {
         self.act.use_ = pad.l;
     }
 
+    fn open_bag(&mut self) {
+        self.sim.window = Some(Window::new(window::Kind::Bag));
+        self.screen = Screen::Window(Hands::new(&self.sim));
+    }
+
     fn choose(&mut self, e: Entry, step: i32, press: bool) {
+        let sure = self.sure;
+        self.sure = e == Entry::Fresh && press && !sure;
         let s = &mut self.sim;
         match e {
             Entry::Resume if press => self.screen = Screen::Play,
             Entry::Mode => {
                 s.survival = !s.survival;
                 s.player.flying = false;
+            }
+            Entry::Fresh if press && sure => {
+                s.start_over(self.header.spawn.map(f64::from));
+                self.screen = Screen::Play;
+                self.lag = 0.0;
             }
             Entry::Distance => self.radius = if press && self.radius == MAX_RADIUS { MIN_RADIUS } else { (self.radius + step).clamp(MIN_RADIUS, MAX_RADIUS) },
             Entry::Hour => s.time = (s.time as i32 + step * 1000).rem_euclid(clock::DAY as i32) as u32 / 1000 * 1000,
@@ -451,7 +495,10 @@ impl App {
             return;
         }
         self.lag += dt;
-        let input = if playing { Input { walk: [pad.walk[0], -pad.walk[1]], jump: pad.cross, sneak: pad.circle, sprint: self.sprint && !pad.circle && self.sim.eating == 0 } } else { Input::default() };
+        // One walks slowly while eating or with a bow drawn.
+        let busy = self.sim.eating > 0 || self.sim.drawing > 0;
+        let slow = if busy { 0.2 } else { 1.0 };
+        let input = if playing { Input { walk: [pad.walk[0] * slow, -pad.walk[1] * slow], jump: pad.cross, sneak: pad.circle, sprint: self.sprint && !pad.circle && !busy } } else { Input::default() };
         while self.lag >= TICK {
             self.lag -= TICK;
             let act = self.act;
@@ -462,6 +509,18 @@ impl App {
             let went = ((p.pos[0] - p.last[0]).powi(2) + (p.pos[2] - p.last[2]).powi(2)).sqrt() as f32;
             self.sway.tick(went, p.on_ground, p.pitch.to_degrees(), p.yaw.to_degrees(), if held.empty() { 0 } else { held.item });
             self.ticking += start.elapsed().as_secs_f32();
+        }
+        if let Some(n) = self.sim.notice.take() {
+            self.notice = Some((n, 4.0));
+        }
+        // A block was used that has a window; or what was open is gone.
+        match (&self.screen, self.sim.window.is_some()) {
+            (Screen::Play, true) => {
+                self.screen = Screen::Window(Hands::new(&self.sim));
+                self.act = Act::default();
+            }
+            (Screen::Window(_), false) => self.screen = Screen::Play,
+            _ => {}
         }
     }
 
@@ -491,8 +550,11 @@ impl App {
         let (w, sim, look) = (&self.stream, &self.sim, &self.models);
         let from_eye = |last: [f64; 3], at: [f64; 3]| -> Vec3 { std::array::from_fn(|i| (last[i] + (at[i] - last[i]) * part as f64 - eye[i]) as f32) };
         let light = |at: [f64; 3]| {
-            let b = at.map(|v| v.floor() as i32);
-            glow(w.light(b[0], b[1], b[2]), daylight)
+            // A little up: what lies on a slab, a path or a field would be in the dark of that block.
+            let b = [at[0], at[1] + 0.2, at[2]].map(|v| v.floor() as i32);
+            let there = w.light(b[0], b[1], b[2]);
+            let l = if w.info(b[0], b[1], b[2]).is_some_and(|i| i.opaque || !i.boxes.is_empty()) { let up = w.light(b[0], b[1] + 1, b[2]); (there.0.max(up.0), there.1.max(up.1)) } else { there };
+            glow(l, daylight)
         };
         let ahead = math::forward(sim.player.yaw, sim.player.pitch);
         // Behind one's back, or lost in the haze.
@@ -535,13 +597,23 @@ impl App {
                     let c = models::facing(at, sim.player.yaw, 0.0, 0.5);
                     models::card(&mut mv.art, c, p, models::tinted(l, 1.0, 255));
                 }
-                None => models::block(&mut mv.atlas, &look.states[d.stack.item as usize].quads, uv, tints(d.at), &f(0.25), l),
+                None => models::block(&mut mv.atlas, &look.states[self.blocks.shown(d.stack.item) as usize].quads, uv, tints(d.at), &f(0.25), l),
             }
         }
         for f in &sim.falling {
             let mut at = from_eye(f.last, f.at);
             at[1] += 0.5;
-            models::block(&mut mv.atlas, &look.states[f.id as usize].quads, uv, tints(f.at), &Frame::EYE.at(at, [0.0; 3], 0.98), light(f.at));
+            let mut l = light(f.at);
+            // `TntRenderer`: it blinks, and swells at the last.
+            let mut size = 0.98;
+            if let Some(fuse) = f.fuse {
+                let left = fuse as f32 - part + 1.0;
+                size += (1.0 - left / 10.0).clamp(0.0, 1.0).powi(4) * 0.3;
+                if fuse / 5 % 2 == 0 {
+                    l = [2.5; 3];
+                }
+            }
+            models::block(&mut mv.atlas, &look.states[f.id as usize].quads, uv, tints(f.at), &Frame::EYE.at(at, [0.0; 3], size), l);
         }
         for a in &sim.arrows {
             let at = from_eye(a.last, a.at);
@@ -576,6 +648,8 @@ impl App {
                 }
                 Speck::Smoke => models::card(&mut mv.art, c, art::picture(Picture::Smoke), models::tinted(l, 0.55, 255)),
                 Speck::Flame => models::card(&mut mv.art, c, art::picture(Picture::Flame), if pack::pack().is_some() { [255; 4] } else { [255, (190.0 - age * 120.0) as u8, 50, 255] }),
+                Speck::Spark => models::card(&mut mv.art, c, art::picture(Picture::White), [255, 244, 190, 255]),
+                Speck::Growth => models::card(&mut mv.art, c, art::picture(Picture::White), [120, 230, 110, 255]),
                 Speck::Heart => models::card(&mut mv.art, c, art::picture(Picture::Love), [255; 4]),
             }
         }
@@ -612,16 +686,25 @@ impl App {
             let ticks = hand::MEAL - sim.eating as f32 - part + 1.0;
             (ticks / hand::MEAL, ticks)
         });
-        let hold = math::mul(&hand, &hand::item(swing, lowered, eaten));
+        let hold = math::mul(&hand, &if sim.drawing > 0 { hand::drawn(lowered, sim.drawing as f32 + part) } else { hand::item(swing, lowered, eaten) });
         let flat = match Thing::of(held) {
             Some(t) => Some(art::icon(t)),
             None => art::flat(&self.blocks.get(held).block),
+        };
+        // The string goes back in three pictures.
+        let flat = match sim.drawing {
+            1.. if pack::pack().is_some() => Some(art::picture(match sim.drawing {
+                ..13 => Picture::Drawn,
+                13..18 => Picture::Further,
+                _ => Picture::Furthest,
+            })),
+            _ => flat,
         };
         if let Some(p) = flat {
             models::extruded(&mut mv.hand_art, p, &Frame::EYE.then(&math::mul(&hold, &hand::shown(false))), &math::view(sim.player.yaw, sim.player.pitch), l);
         } else {
             let f = Frame::EYE.then(&math::mul(&hold, &hand::shown(true)));
-            models::block(&mut mv.hand_atlas, &look.states[held as usize].quads, uv, tints(eye), &f, l);
+            models::block(&mut mv.hand_atlas, &look.states[self.blocks.shown(held) as usize].quads, uv, tints(eye), &f, l);
             models::far_first(&mut mv.hand_atlas);
         }
     }

@@ -1,0 +1,379 @@
+//! The screens with slots: the player's own, the crafting table, chests, furnaces and the stonecutter. What a press on
+//! a slot does is `AbstractContainerMenu.clicked`; places are the game's own, in pixels of its pictures.
+use crate::blocks::Blocks;
+use crate::items::{self, ARMOR, BAR, Inventory, SLOTS, Stack, Thing, most};
+use crate::recipes::{Recipes, left_over};
+use std::collections::BTreeMap;
+
+pub type At = [i32; 3];
+
+/// What a chest or a furnace holds. A furnace: what is cooked, what burns, what is done.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Store {
+    pub furnace: bool,
+    pub items: Vec<Stack>,
+    /// Ticks the fire still burns, and burned from the start.
+    pub burn: i32,
+    pub burns: i32,
+    pub cook: i32,
+    pub cooks: i32,
+}
+impl Store {
+    pub fn new(furnace: bool, size: usize) -> Self {
+        Self { furnace, items: vec![Stack::default(); size], ..Default::default() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Bag,
+    Table,
+    Chest(At),
+    /// And which of the three furnaces it is.
+    Furnace(At, u8),
+    Cutter,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Bag(usize),
+    Armor(usize),
+    Grid(usize),
+    Made,
+    Store(usize),
+    /// One of the shapes the stonecutter offers.
+    Shape(usize),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Press {
+    /// Takes or puts all.
+    Whole,
+    /// Takes half, puts one.
+    Part,
+    /// Sends it to the other side.
+    Quick,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Window {
+    pub kind: Kind,
+    /// The crafting grid; the stonecutter uses its first place.
+    pub grid: [Stack; 9],
+    pub made: Stack,
+    pub carried: Stack,
+    /// What the stonecutter's stone can become, and which of it is chosen.
+    pub shapes: Vec<Stack>,
+    pub chosen: Option<usize>,
+    /// The first row of shapes in sight; there is room for three.
+    pub top: usize,
+}
+
+impl Window {
+    pub fn new(kind: Kind) -> Self {
+        Self { kind, grid: [Stack::default(); 9], made: Stack::default(), carried: Stack::default(), shapes: Vec::new(), chosen: None, top: 0 }
+    }
+    /// How wide its crafting grid is.
+    pub fn side(&self) -> usize {
+        match self.kind {
+            Kind::Bag => 2,
+            Kind::Table => 3,
+            Kind::Cutter => 1,
+            _ => 0,
+        }
+    }
+    /// The picture's height; all are 176 wide.
+    pub fn high(&self) -> i32 {
+        if matches!(self.kind, Kind::Chest(_)) { 167 } else { 166 }
+    }
+    /// Every slot and where its picture is.
+    pub fn slots(&self) -> Vec<(Slot, [i32; 2])> {
+        let mut out = Vec::new();
+        let cell = |i: usize, wide: usize, x: i32, y: i32| [x + (i % wide) as i32 * 18, y + (i / wide) as i32 * 18];
+        match self.kind {
+            Kind::Bag => {
+                out.extend((0..ARMOR).map(|i| (Slot::Armor(i), [8, 8 + i as i32 * 18])));
+                out.extend((0..4).map(|i| (Slot::Grid(i), cell(i, 2, 98, 18))));
+                out.push((Slot::Made, [154, 28]));
+            }
+            Kind::Table => {
+                out.extend((0..9).map(|i| (Slot::Grid(i), cell(i, 3, 30, 17))));
+                out.push((Slot::Made, [124, 35]));
+            }
+            Kind::Chest(_) => out.extend((0..27).map(|i| (Slot::Store(i), cell(i, 9, 8, 18)))),
+            Kind::Furnace(..) => out.extend([[56, 17], [56, 53], [116, 35]].iter().enumerate().map(|(i, p)| (Slot::Store(i), *p))),
+            Kind::Cutter => {
+                out.push((Slot::Grid(0), [20, 33]));
+                out.extend((self.top * 4..self.shapes.len().min(self.top * 4 + 12)).map(|i| (Slot::Shape(i), [52 + (i % 4) as i32 * 16, 15 + (i / 4 - self.top) as i32 * 18])));
+                out.push((Slot::Made, [143, 33]));
+            }
+        }
+        let top = self.high() - 82;
+        out.extend((BAR..SLOTS).map(|i| (Slot::Bag(i), cell(i - BAR, 9, 8, top))));
+        out.extend((0..BAR).map(|i| (Slot::Bag(i), cell(i, 9, 8, top + 58))));
+        out
+    }
+    fn place<'a>(&'a mut self, s: Slot, bag: &'a mut Inventory, stores: &'a mut BTreeMap<At, Store>) -> Option<&'a mut Stack> {
+        match s {
+            Slot::Bag(i) => bag.slots.get_mut(i),
+            Slot::Armor(i) => bag.armor.get_mut(i),
+            Slot::Grid(i) => self.grid.get_mut(i),
+            Slot::Store(i) => match self.kind {
+                Kind::Chest(p) | Kind::Furnace(p, _) => stores.get_mut(&p)?.items.get_mut(i),
+                _ => None,
+            },
+            Slot::Made | Slot::Shape(_) => None,
+        }
+    }
+    /// What lies in a slot.
+    pub fn at(&self, s: Slot, bag: &Inventory, stores: &BTreeMap<At, Store>) -> Stack {
+        match s {
+            Slot::Bag(i) => bag.slots[i],
+            Slot::Armor(i) => bag.armor[i],
+            Slot::Grid(i) => self.grid[i],
+            Slot::Made => self.made,
+            Slot::Shape(i) => self.shapes.get(i).copied().unwrap_or_default(),
+            Slot::Store(i) => match self.kind {
+                Kind::Chest(p) | Kind::Furnace(p, _) => stores.get(&p).and_then(|s| s.items.get(i)).copied().unwrap_or_default(),
+                _ => Stack::default(),
+            },
+        }
+    }
+    /// Whether a slot takes such a thing.
+    fn takes(&self, s: Slot, what: &Stack, book: &Recipes, blocks: &Blocks) -> bool {
+        match (s, self.kind) {
+            (Slot::Armor(i), _) => what.thing().and_then(|t| t.item().armor).is_some_and(|a| a.0 == i),
+            (Slot::Made | Slot::Shape(_), _) | (Slot::Store(2), Kind::Furnace(..)) => false,
+            (Slot::Store(1), Kind::Furnace(..)) => items::fuel(&items::name(blocks, what.item)) > 0 || what.name() == "bucket",
+            (Slot::Store(0), Kind::Furnace(_, k)) => book.cook[k as usize].contains_key(&what.item),
+            _ => true,
+        }
+    }
+    /// Works out anew what the grid makes.
+    pub fn refresh(&mut self, book: &Recipes) {
+        if self.kind == Kind::Cutter {
+            let stone = self.grid[0];
+            let shapes: Vec<Stack> = if stone.empty() { Vec::new() } else { book.cut.iter().filter(|c| c.0 == stone.item).map(|c| c.1).collect() };
+            if shapes != self.shapes {
+                (self.shapes, self.chosen, self.top) = (shapes, None, 0);
+            }
+            self.made = self.chosen.and_then(|i| self.shapes.get(i)).copied().unwrap_or_default();
+        } else if self.side() > 0 {
+            let side = self.side();
+            self.made = book.made(&self.grid[..side * side], side).unwrap_or_default();
+        }
+    }
+    /// Takes one of each from the grid.
+    fn consume(&mut self, blocks: &Blocks, bag: &mut Inventory) {
+        for s in self.grid.iter_mut().filter(|s| !s.empty()) {
+            let back = left_over(blocks, s.item);
+            s.take(1);
+            if let Some(back) = back {
+                if s.empty() {
+                    *s = back;
+                } else {
+                    bag.give(back);
+                }
+            }
+        }
+    }
+    /// A press on a slot.
+    pub fn press(&mut self, s: Slot, how: Press, bag: &mut Inventory, stores: &mut BTreeMap<At, Store>, book: &Recipes, blocks: &Blocks) {
+        match (s, how) {
+            (Slot::Shape(i), _) => self.chosen = Some(i),
+            (Slot::Made, Press::Quick) => {
+                // As many as the grid and the bag allow.
+                let what = self.made;
+                for _ in 0..64 {
+                    if self.made.empty() || self.made.item != what.item || !room(bag, &self.made) {
+                        break;
+                    }
+                    bag.give(self.made);
+                    self.consume(blocks, bag);
+                    self.refresh(book);
+                }
+            }
+            (Slot::Made, _) => {
+                if !self.made.empty() && Recipes::room(&self.carried, &self.made) {
+                    self.carried = Stack { count: self.carried.count + self.made.count, ..self.made };
+                    self.consume(blocks, bag);
+                }
+            }
+            (_, Press::Quick) => {
+                let mut what = self.at(s, bag, stores);
+                if what.empty() {
+                    return;
+                }
+                for to in self.other_side(s, &what, book, blocks) {
+                    if let Some(t) = self.place(to, bag, stores) {
+                        // Armour goes on one at a time by itself: it does not stack.
+                        t.put(&mut what);
+                    }
+                }
+                if let Some(t) = self.place(s, bag, stores) {
+                    *t = if what.empty() { Stack::default() } else { what };
+                }
+            }
+            _ => {
+                let takes = self.carried.empty() || self.takes(s, &self.carried, book, blocks);
+                let mut hand = self.carried;
+                let Some(t) = self.place(s, bag, stores) else { return };
+                if hand.empty() {
+                    let n = if how == Press::Part { t.count.div_ceil(2) } else { t.count };
+                    hand = t.take(n);
+                } else if !takes {
+                    // What a furnace has made can still be added to what one carries.
+                    if hand.like(t) && hand.count + t.count <= most(t.item) {
+                        hand.count += t.take(64).count;
+                    }
+                } else if t.empty() || t.like(&hand) {
+                    if how == Press::Part {
+                        let mut one = hand.take(1);
+                        t.put(&mut one);
+                        hand = if hand.empty() { one } else { Stack { count: hand.count + one.count, ..hand } };
+                    } else {
+                        t.put(&mut hand);
+                    }
+                } else {
+                    std::mem::swap(t, &mut hand);
+                }
+                self.carried = if hand.empty() { Stack::default() } else { hand };
+            }
+        }
+        self.refresh(book);
+    }
+    /// Where a quick move from `s` goes, likes first.
+    fn other_side(&self, s: Slot, what: &Stack, book: &Recipes, blocks: &Blocks) -> Vec<Slot> {
+        let bag: Vec<Slot> = (BAR..SLOTS).chain(0..BAR).map(Slot::Bag).collect();
+        let Slot::Bag(from) = s else { return bag };
+        let mut to: Vec<Slot> = match self.kind {
+            Kind::Chest(_) => (0..27).map(Slot::Store).collect(),
+            Kind::Furnace(..) => (0..2).map(Slot::Store).filter(|&t| self.takes(t, what, book, blocks)).collect(),
+            Kind::Bag => (0..ARMOR).map(Slot::Armor).filter(|&t| self.takes(t, what, book, blocks)).collect(),
+            Kind::Cutter if book.cut.iter().any(|c| c.0 == what.item) => vec![Slot::Grid(0)],
+            _ => Vec::new(),
+        };
+        if to.is_empty() || self.kind == Kind::Bag {
+            to.extend(if from < BAR { BAR..SLOTS } else { 0..BAR }.map(Slot::Bag));
+        }
+        to
+    }
+    /// Takes back what lies about in it; returns what the bag has no room for.
+    pub fn close(&mut self, bag: &mut Inventory) -> Vec<Stack> {
+        let mut out = Vec::new();
+        for s in self.grid.iter_mut().chain([&mut self.carried]) {
+            let left = bag.give(std::mem::take(s));
+            if !left.empty() {
+                out.push(left);
+            }
+        }
+        self.made = Stack::default();
+        out
+    }
+}
+fn room(bag: &Inventory, s: &Stack) -> bool {
+    bag.clone().give(*s).empty()
+}
+
+/// `AbstractFurnaceBlockEntity.serverTick`. Returns whether it burns.
+pub fn burn(s: &mut Store, kind: u8, book: &Recipes, blocks: &Blocks) -> bool {
+    let recipe = if s.items[0].empty() { None } else { book.cook[kind as usize].get(&s.items[0].item) }.filter(|r| Recipes::room(&s.items[2], &r.0));
+    s.burn = (s.burn - 1).max(0);
+    if s.burn == 0 && recipe.is_some() && !s.items[1].empty() {
+        let fuel = items::fuel(&items::name(blocks, s.items[1].item)) / if kind == 0 { 1 } else { 2 };
+        if fuel > 0 {
+            (s.burn, s.burns) = (fuel, fuel);
+            let back = (s.items[1].name() == "lava_bucket").then(|| Thing::named("bucket")).flatten();
+            s.items[1].take(1);
+            if let Some(b) = back {
+                s.items[1] = Stack::new(b.id(), 1);
+            }
+        }
+    }
+    match recipe {
+        Some((made, ticks)) if s.burn > 0 => {
+            (s.cook, s.cooks) = (s.cook + 1, *ticks as i32);
+            if s.cook >= s.cooks {
+                s.cook = 0;
+                s.items[0].take(1);
+                s.items[2] = Stack { count: s.items[2].count + made.count, ..*made };
+            }
+        }
+        Some(_) => s.cook = (s.cook - 2).max(0),
+        None => s.cook = 0,
+    }
+    s.burn > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recipes::Recipe;
+
+    /// Planks make a table; cobblestone smelts to stone; stone is cut to slabs.
+    fn book(b: &Blocks) -> Recipes {
+        let id = |n: &str| b.item(n).unwrap();
+        let mut r = Recipes { sets: vec![vec![id("oak_planks")]], ..Default::default() };
+        r.craft.push(Recipe { wide: 2, high: 2, cells: vec![0; 4], makes: Stack::new(id("crafting_table"), 1) });
+        r.cook[0].insert(id("cobblestone"), (Stack::new(id("stone"), 1), 200));
+        r.cut.push((id("stone"), Stack::new(id("oak_slab"), 2)));
+        r
+    }
+    #[test]
+    fn planks_laid_on_the_grid_become_a_table() {
+        let b = Blocks::new(&crate::blocks::tests::states());
+        let (book, planks) = (book(&b), b.item("oak_planks").unwrap());
+        let (mut bag, mut none, mut w) = (Inventory::default(), BTreeMap::new(), Window::new(Kind::Bag));
+        bag.slots[0] = Stack::new(planks, 9);
+        let mut press = |w: &mut Window, bag: &mut Inventory, s, how| w.press(s, how, bag, &mut none, &book, &b);
+        // Half, and one on each place, then one more on each.
+        press(&mut w, &mut bag, Slot::Bag(0), Press::Part);
+        assert_eq!((w.carried.count, bag.slots[0].count), (5, 4));
+        for i in 0..4 {
+            press(&mut w, &mut bag, Slot::Grid(i), Press::Part);
+        }
+        assert_eq!((w.carried.count, w.made.count, b.get(w.made.item).block.as_str()), (1, 1, "crafting_table"));
+        // Not while something else is in hand.
+        press(&mut w, &mut bag, Slot::Made, Press::Whole);
+        assert_eq!(w.carried.item, planks);
+        press(&mut w, &mut bag, Slot::Bag(0), Press::Whole);
+        press(&mut w, &mut bag, Slot::Made, Press::Whole);
+        assert_eq!((w.carried.item, w.made.empty(), w.grid[0].empty()), (b.item("crafting_table").unwrap(), true, true));
+        assert!(w.close(&mut bag).is_empty());
+        assert_eq!((bag.count(planks), bag.count(b.item("crafting_table").unwrap())), (5, 1));
+    }
+    #[test]
+    fn a_furnace_cooks_as_long_as_its_fuel_lasts() {
+        let b = Blocks::new(&crate::blocks::tests::states());
+        let book = book(&b);
+        let at = [0, 64, 0];
+        let mut stores = BTreeMap::from([(at, Store::new(true, 3))]);
+        let (mut bag, mut w) = (Inventory::default(), Window::new(Kind::Furnace(at, 0)));
+        bag.slots[0] = Stack::new(b.item("cobblestone").unwrap(), 10);
+        bag.slots[1] = Stack::new(b.item("oak_planks").unwrap(), 1);
+        // Each finds its own place.
+        for i in [0, 1] {
+            w.press(Slot::Bag(i), Press::Quick, &mut bag, &mut stores, &book, &b);
+        }
+        let s = stores.get_mut(&at).unwrap();
+        assert_eq!((s.items[0].count, s.items[1].count), (10, 1));
+        // A plank burns 300 ticks: one and a half stones.
+        let lit = (0..1000).filter(|_| burn(s, 0, &book, &b)).count();
+        assert_eq!((lit, s.items[0].count, s.items[2].count, s.items[1].empty(), s.cook), (300, 9, 1, true, 0));
+        w.press(Slot::Store(2), Press::Whole, &mut bag, &mut stores, &book, &b);
+        assert_eq!(w.carried, Stack::new(b.item("stone").unwrap(), 1));
+        // Nothing can be put where the result comes.
+        w.press(Slot::Store(2), Press::Whole, &mut bag, &mut stores, &book, &b);
+        assert!(stores[&at].items[2].empty() && w.carried.count == 1);
+    }
+    #[test]
+    fn the_stonecutter_offers_and_cuts() {
+        let b = Blocks::new(&crate::blocks::tests::states());
+        let book = book(&b);
+        let (mut bag, mut none, mut w) = (Inventory::default(), BTreeMap::new(), Window::new(Kind::Cutter));
+        bag.slots[3] = Stack::new(b.item("stone").unwrap(), 5);
+        w.press(Slot::Bag(3), Press::Quick, &mut bag, &mut none, &book, &b);
+        assert!(w.shapes.len() == 1 && w.made.empty());
+        w.press(Slot::Shape(0), Press::Whole, &mut bag, &mut none, &book, &b);
+        w.press(Slot::Made, Press::Quick, &mut bag, &mut none, &book, &b);
+        assert_eq!((bag.count(b.item("oak_slab").unwrap()), w.grid[0].empty()), (10, true));
+    }
+}

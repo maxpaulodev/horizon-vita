@@ -1,6 +1,8 @@
 //! What the player changed, kept beside the world it belongs to: a file for each changed column and one for the rest.
 use horizon_vita_core::format::{self, Column, Header};
+use horizon_vita_core::blocks::{Blocks, split};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -14,14 +16,14 @@ pub struct Store {
     folder: PathBuf,
     /// Tells apart lists of block states: a new version of the world file may number its blocks anew.
     table: u64,
-    names: HashMap<String, u16>,
+    blocks: Arc<Blocks>,
 }
 
 /// Old numbers to new ones, for a table other than this world's.
 pub type Tables = HashMap<u64, Option<Vec<u16>>>;
 
 impl Store {
-    pub fn open(root: &str, h: &Header) -> io::Result<Self> {
+    pub fn open(root: &str, h: &Header, blocks: Arc<Blocks>) -> io::Result<Self> {
         let mut place = Vec::new();
         for v in [h.min_section, h.sections as i32, h.min_x, h.min_z, h.size_x as i32, h.size_z as i32] {
             place.extend(v.to_le_bytes());
@@ -43,8 +45,7 @@ impl Store {
         if read(&file).is_none() {
             write(&file, &sealed(list.as_bytes()))?;
         }
-        let names = h.states.iter().enumerate().rev().map(|(i, s)| (s.name.clone(), i as u16)).collect();
-        Ok(Self { folder, table, names })
+        Ok(Self { folder, table, blocks })
     }
     fn column(&self, x: i32, z: i32) -> PathBuf {
         self.folder.join(format!("c.{x}.{z}"))
@@ -64,7 +65,9 @@ impl Store {
         }
         let map = tables.entry(table).or_insert_with(|| {
             let list = read(&self.folder.join(format!("blocks-{table:016x}.txt")))?;
-            Some(String::from_utf8_lossy(&list).split('\n').map(|n| self.names.get(n).copied().unwrap_or(0)).collect())
+            // A state this world does not have becomes the block's most ordinary one.
+            let find = |n: &str| self.blocks.state(n).or_else(|| self.blocks.item(split(n).0)).unwrap_or(0);
+            Some(String::from_utf8_lossy(&list).split('\n').map(find).collect())
         });
         let map = map.as_ref()?;
         let mut c = format::decode_column(packed, x, z, h.sections as usize, map.len()).ok()?;
@@ -127,14 +130,15 @@ mod tests {
         let root = std::env::temp_dir().join(format!("hvw-store-{}", std::process::id()));
         let root = root.to_str().unwrap();
         let old = header(&["air", "stone", "dirt", "sand"]);
-        let store = Store::open(root, &old).unwrap();
+        let blocks = |h: &Header| Arc::new(Blocks::new(&h.states));
+        let store = Store::open(root, &old, blocks(&old)).unwrap();
         store.save(&column()).unwrap();
         let mut tables = Tables::new();
         assert!(store.load(0, 0, &old, &mut tables).is_none());
         assert_eq!(store.load(1, 2, &old, &mut tables).unwrap().sections[0].as_ref().unwrap().blocks[..4], [1, 2, 3, 0]);
         // The next version has no sand, and stone last.
         let new = header(&["air", "dirt", "glass", "stone"]);
-        let next = Store::open(root, &new).unwrap();
+        let next = Store::open(root, &new, blocks(&new)).unwrap();
         assert_eq!(next.load(1, 2, &new, &mut Tables::new()).unwrap().sections[0].as_ref().unwrap().blocks[..4], [3, 1, 0, 0]);
         // Power lost between taking away the old file and naming the new one.
         let path = store.column(1, 2);

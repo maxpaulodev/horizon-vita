@@ -4,6 +4,7 @@ use crate::atlas::{Atlas, Texture, fast_leaves};
 use horizon_core::noise::PerlinNoise;
 use horizon_core::random::LegacyRandom;
 use horizon_vita_core::edit::light;
+use horizon_vita_core::blocks::Blocks;
 use horizon_vita_core::DIRS;
 use horizon_vita_core::format::*;
 use horizon_vita_core::mesh::box_quads;
@@ -402,16 +403,20 @@ pub fn build(size: i32, jar: Option<&std::path::Path>) -> Result<(Header, Vec<Co
     }
     build_house(&mut w, &height, [cobble, planks, oak, glass, slab, torch, lantern, brick, dirt]);
 
-    let mut columns = w.columns;
-    let optics: Vec<(u8, u8)> = k.states.iter().map(|s| (s.opacity, s.glow)).collect();
-    light(&mut columns, &optics);
     let (states, atlas, atlas_size) = match jar {
-        Some(jar) => crate::java::dress(jar, &k.states, [133, 190, 90])?,
+        Some(jar) => {
+            let made = crate::java::dress(jar, &k.states, [133, 190, 90])?;
+            enrich(&mut w, &made.0, &height)?;
+            made
+        }
         None => {
             let (atlas, size) = k.atlas.image()?;
             (k.states, atlas, size)
         }
     };
+    let mut columns = w.columns;
+    let optics: Vec<(u8, u8)> = states.iter().map(|s| (s.opacity, s.glow)).collect();
+    light(&mut columns, &optics);
     let header = Header {
         min_section: MIN_SECTION,
         sections: SECTIONS as u32,
@@ -427,6 +432,101 @@ pub fn build(size: i32, jar: Option<&std::path::Path>) -> Result<(Header, Vec<Co
         index: Vec::new(),
     };
     Ok((header, columns))
+}
+
+/// What only the game's own blocks can show: everything one digs for, lava in the depths, more that grows, and a
+/// house one can live in.
+fn enrich(w: &mut Land, states: &[State], height: &impl Fn(i32, i32) -> i32) -> Result<(), String> {
+    let blocks = Blocks::new(states);
+    let find = |n: &str| blocks.state(n).ok_or_else(|| format!("this game has no {n}"));
+    let all = |list: &[&str]| -> Result<Vec<u16>, String> { list.iter().map(|n| find(n)).collect() };
+    let (stone, deepslate, grass, sand, lava) = (find("stone")?, find("deepslate")?, find("grass_block")?, find("sand")?, find("lava[level=0]")?);
+    let water = find("water[level=0]")?;
+    let ores = ["coal", "iron", "gold", "copper", "redstone", "lapis", "diamond", "emerald"];
+    let light_ores: Vec<u16> = ores.iter().map(|o| find(&format!("{o}_ore"))).collect::<Result<_, _>>()?;
+    let deep_ores: Vec<u16> = ores.iter().map(|o| find(&format!("deepslate_{o}_ore"))).collect::<Result<_, _>>()?;
+    let rocks = all(&["granite", "diorite", "andesite", "tuff", "gravel", "dirt"])?;
+    let plants = all(&["dandelion", "azure_bluet", "allium", "red_tulip", "fern", "sweet_berry_bush[age=3]", "pumpkin", "melon"])?;
+    let (cane, clay) = (find("sugar_cane")?, find("clay")?);
+    let tall = [find("tall_grass[half=lower]")?, find("tall_grass[half=upper]")?];
+    let from = -w.half * 16;
+    let to = (w.size - w.half) * 16;
+    for z in from..to {
+        for x in from..to {
+            let h = height(x, z);
+            for y in -63..=h {
+                let id = w.get(x, y, z);
+                if id == 0 {
+                    if y < -54 {
+                        w.set(x, y, z, lava);
+                    }
+                    continue;
+                }
+                if let (Some(i), true) = (light_ores.iter().position(|o| *o == id), y < 3) {
+                    w.set(x, y, z, deep_ores[i]);
+                }
+                if id != stone && id != deepslate {
+                    continue;
+                }
+                let vein = hash(x >> 1, y >> 1, z >> 1, 60) % 2000;
+                let ore = match vein {
+                    0..=13 if (-16..100).contains(&y) => Some(3),
+                    14..=25 if y < 16 => Some(4),
+                    26..=29 if y < 64 => Some(5),
+                    30..=33 if y < 16 => Some(6),
+                    34..=37 if y < -30 => Some(6),
+                    38..=40 if y > 84 => Some(7),
+                    _ => None,
+                };
+                // Not every cell of a vein is ore.
+                if let Some(i) = ore.filter(|_| !hash(x, y, z, 61).is_multiple_of(4)) {
+                    w.set(x, y, z, if id == deepslate { deep_ores[i] } else { light_ores[i] });
+                    continue;
+                }
+                // Balls of other rock, one in some cells of sixteen.
+                let cell = [x >> 4, y >> 4, z >> 4];
+                let r = hash(cell[0], cell[1], cell[2], 62);
+                let rock = rocks[(r % 6) as usize];
+                let middle = [x & 15, y & 15, z & 15].iter().enumerate().map(|(i, v)| (v - 5 - (r >> (8 + i * 4) & 7) as i32).pow(2)).sum::<i32>();
+                if r / 7 % 3 == 0 && middle < 12 + (r / 11 % 14) as i32 && (id == stone) == (rock != rocks[3]) {
+                    w.set(x, y, z, rock);
+                }
+            }
+            let (top, above) = (w.get(x, h, z), w.get(x, h + 1, z));
+            let r = hash(x, 0, z, 63) % 1000;
+            let near = |w: &Land, id: u16, y: i32| [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(a, b)| w.get(x + a, y, z + b) == id);
+            if above == 0 && (top == sand || top == grass) && near(w, water, h) && hash(x >> 2, 0, z >> 2, 64) % 3 == 0 && r < 600 {
+                (1..=1 + (r % 3) as i32).for_each(|y| w.set(x, h + y, z, cane));
+            } else if above == 0 && top == grass {
+                match r {
+                    0..=11 => w.set(x, h + 1, z, plants[(r % 5) as usize]),
+                    12..=13 => w.set(x, h + 1, z, plants[5]),
+                    14 if hash(x, 1, z, 63) % 3 == 0 => w.set(x, h + 1, z, plants[6 + (x & 1) as usize]),
+                    20..=29 if w.get(x, h + 2, z) == 0 => {
+                        w.set(x, h + 1, z, tall[0]);
+                        w.set(x, h + 2, z, tall[1]);
+                    }
+                    _ => {}
+                }
+            } else if above == water && hash(x >> 3, 0, z >> 3, 65) % 9 == 0 && ((x & 7) - 3).pow(2) + ((z & 7) - 3).pow(2) < 11 {
+                (0..3).for_each(|y| w.set(x, h - y, z, clay));
+            }
+        }
+    }
+    let floor = height(-4, 14);
+    for (x, y, z, n) in [
+        (-5, 1, 13, "oak_door[facing=west,half=lower,hinge=left,open=false]"),
+        (-5, 2, 13, "oak_door[facing=west,half=upper,hinge=left,open=false]"),
+        (-10, 1, 11, "crafting_table"),
+        (-9, 1, 11, "furnace[facing=south,lit=false]"),
+        (-7, 1, 11, "chest[facing=south]"),
+        (-10, 1, 16, "red_bed[facing=south,part=foot]"),
+        (-10, 1, 17, "red_bed[facing=south,part=head]"),
+        (-6, 3, 11, "wall_torch[facing=south]"),
+    ] {
+        w.set(x, floor + y, z, find(n)?);
+    }
+    Ok(())
 }
 
 fn put(c: &mut Column, x: i32, y: i32, z: i32, id: u16) {

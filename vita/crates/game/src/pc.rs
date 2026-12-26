@@ -5,7 +5,9 @@
 use crate::app::App;
 use crate::gl;
 use crate::render::{HEIGHT, WIDTH};
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -28,6 +30,23 @@ pub struct Pad {
     /// Where a finger is on the screen.
     pub touch: Option<[f32; 2]>,
 }
+
+/// Counts what the game itself holds: the console gives it 128 MB.
+struct Counted;
+static HELD: AtomicUsize = AtomicUsize::new(0);
+static MOST: AtomicUsize = AtomicUsize::new(0);
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        MOST.fetch_max(HELD.fetch_add(l.size(), Relaxed) + l.size(), Relaxed);
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        HELD.fetch_sub(l.size(), Relaxed);
+        unsafe { System.dealloc(p, l) }
+    }
+}
+#[global_allocator]
+static MEMORY: Counted = Counted;
 
 pub fn pin_worker(_: usize) {}
 pub fn vsync(_: bool) {}
@@ -117,7 +136,7 @@ fn pad(name: &str) -> Pad {
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("horizon-vita <world.hvw> <out.png> [--at X Y Z] [--look YAW PITCH] [--radius N] [--time TICKS] [--survival] [--mobs [ONE]] [--young] [--hold ITEM] [--bench [FROM]] [--press BUTTONS[:SECONDS],...]");
+        eprintln!("horizon-vita <world.hvw> <out.png> [--at X Y Z] [--look YAW PITCH] [--radius N] [--time TICKS] [--survival] [--mobs [ONE]] [--young] [--hold ITEM] [--give ITEM COUNT]... [--put X Y Z STATE]... [--drop ITEM]... [--bench [FROM]] [--press BUTTONS[:SECONDS],...] [--down]");
         eprintln!("  --press x,r:0.5,walk+x:1   buttons one after the other, each held a moment or as long as said");
         std::process::exit(2);
     }
@@ -130,7 +149,7 @@ pub fn run() {
     if let (Some(x), Some(y), Some(z)) = (after("--at", 1), after("--at", 2), after("--at", 3)) {
         app.sim.player.pos = [x, y, z];
         app.sim.player.last = app.sim.player.pos;
-        app.sim.player.flying = true;
+        app.sim.player.flying = !has("--survival");
     }
     if let (Some(yaw), Some(pitch)) = (after("--look", 1), after("--look", 2)) {
         (app.sim.player.yaw, app.sim.player.pitch) = ((yaw as f32).to_radians(), (pitch as f32).to_radians());
@@ -153,6 +172,25 @@ pub fn run() {
         let item = horizon_vita_core::items::by_name(&app.blocks, item).expect("no such item");
         app.sim.inventory.pick(item);
     }
+    // Whatever is asked for more than once.
+    let all = |name: &str, n: usize| -> Vec<&[String]> { (0..args.len()).filter(|&i| args[i] == name).filter_map(|i| args.get(i + 1..=i + n)).collect() };
+    for (i, g) in all("--give", 2).into_iter().enumerate() {
+        let item = horizon_vita_core::items::by_name(&app.blocks, &g[0]).unwrap_or_else(|| panic!("no item {}", g[0]));
+        app.sim.inventory.slots[i] = horizon_vita_core::items::Stack::new(item, g[1].parse().expect("a count"));
+    }
+    for p in all("--put", 4) {
+        let at: Vec<i32> = p[..3].iter().map(|v| v.parse().expect("a place")).collect();
+        let id = app.blocks.state(&p[3]).unwrap_or_else(|| panic!("no block {}", p[3]));
+        horizon_vita_core::blocks::Land::set(&mut app.stream, at[0], at[1], at[2], id);
+    }
+    for (i, d) in all("--drop", 1).into_iter().enumerate() {
+        // In rows on the ground ahead.
+        let item = horizon_vita_core::items::by_name(&app.blocks, &d[0]).unwrap_or_else(|| panic!("no item {}", d[0]));
+        let f = horizon_vita_core::math::forward(app.sim.player.yaw, 0.0).map(f64::from);
+        let (a, b, p) = (2.5 + (i / 7) as f64, (i % 7) as f64 * 0.7 - 2.1, app.sim.player.pos);
+        app.sim.drop(horizon_vita_core::items::Stack::new(item, 1), [p[0] + f[0] * a - f[2] * b, p[1] + 0.5, p[2] + f[2] * a + f[0] * b]);
+        app.sim.drops.last_mut().expect("just dropped").velocity = [0.0; 3];
+    }
     if has("--mobs") {
         // One of each in a row, seen from the player.
         let f = horizon_vita_core::math::forward(app.sim.player.yaw, 0.0).map(f64::from);
@@ -172,6 +210,8 @@ pub fn run() {
     let mut frame = |app: &mut App, p: &Pad| {
         let start = Instant::now();
         app.frame(p, step, slowest);
+        // Nothing is ever shown, so nothing else would make the driver let go of a frame's memory.
+        unsafe { gl::glFinish() };
         slowest = start.elapsed().as_secs_f32();
         ticks.push(app.ticking * 1000.0);
         // The workers get the time they would have had.
@@ -187,23 +227,32 @@ pub fn run() {
             frame(&mut app, &Pad::default());
         }
     }
+    let mut last = Pad::default();
     for press in text("--press").iter().flat_map(|p| p.split(',')) {
         let (name, seconds) = press.split_once(':').unwrap_or((press, "0.05"));
         let p = pad(name);
         for _ in 0..(seconds.parse::<f32>().expect("seconds") * 60.0).ceil() as usize {
             frame(&mut app, &p);
         }
-        frame(&mut app, &Pad::default());
+        // With `--down` the picture is taken while the last buttons are.
+        if !has("--down") {
+            frame(&mut app, &Pad::default());
+        }
+        last = p;
+    }
+    if !has("--down") {
+        last = Pad::default();
     }
     for _ in 0..3 {
-        frame(&mut app, &Pad::default());
+        frame(&mut app, &last);
     }
     ticks.retain(|t| *t > 0.0);
     ticks.sort_by(f32::total_cmp);
     if let Some(most) = ticks.last() {
         eprintln!("ticks: mean {:.3} ms, longest {most:.3} ms", ticks.iter().sum::<f32>() / ticks.len() as f32);
     }
-    let stats = app.frame(&Pad::default(), step, 0.0);
+    eprintln!("memory: {:.1} MB, at most {:.1}", HELD.load(Relaxed) as f32 / 1e6, MOST.load(Relaxed) as f32 / 1e6);
+    let stats = app.frame(&last, step, 0.0);
     picture(&args[2]);
     let p = &app.sim.player;
     eprintln!("{stats:?} at {:?} health {} mobs {} drops {} hit {:?}", p.pos, app.sim.health, app.sim.mobs.len(), app.sim.drops.len(), app.sim.hit.map(|h| h.at));

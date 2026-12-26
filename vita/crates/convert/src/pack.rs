@@ -1,9 +1,10 @@
 //! Makes `game.hvp` from the player's own game jar: the mobs' shapes and skins, items, hearts, font and the rest of
 //! what is no block. The file is the player's alone, as the jar is.
 use crate::classfile::Models;
+use crate::facts::{Data, bare, cookbook, facts, spoils};
 use crate::java::{Order, building, picture};
 use horizon_assets::zip::Zip;
-use horizon_vita_core::items::Thing;
+use horizon_vita_core::blocks::{Kind, kind};
 use horizon_vita_core::mobs::Species;
 use horizon_vita_core::pack::{Cube, Layer, PICTURES, Pack, Part, Patch};
 use std::collections::HashMap;
@@ -19,13 +20,19 @@ impl Image {
     fn cut(&self, x: usize, y: usize, w: usize, h: usize) -> Image {
         Image { w, h, px: (0..w * h).map(|i| self.px[(y + i / w) * self.w + x + i % w]).collect() }
     }
+    /// Lays another picture on this one.
+    fn lay(&mut self, o: &Image, x: usize, y: usize) {
+        for (i, p) in o.px.iter().enumerate().filter(|(_, p)| p[3] > 127) {
+            self.px[(y + i / o.w) * self.w + x + i % o.w] = *p;
+        }
+    }
     fn map(mut self, f: impl Fn(Pixel) -> Pixel) -> Image {
         self.px.iter_mut().for_each(|p| *p = f(*p));
         self
     }
 }
 
-const SIDE: usize = 512;
+const SIDE: usize = 1024;
 /// The sheet, filled shelf by shelf.
 struct Sheet {
     px: Vec<u8>,
@@ -56,17 +63,6 @@ fn added(p: Pixel) -> Pixel {
 /// A crack multiplies what is under it by twice its grey; laid over, that is black of the right clearness.
 fn crack(p: Pixel) -> Pixel {
     [0, 0, 0, if p[3] < 26 { 0 } else { 255u32.saturating_sub(p[0] as u32 * 2) as u8 }]
-}
-
-fn item_picture(t: Thing) -> String {
-    match t {
-        Thing::Sword | Thing::Pickaxe | Thing::Axe | Thing::Shovel => format!("iron_{}", t.name()),
-        Thing::Seeds => "wheat_seeds".into(),
-        Thing::Meat => "cooked_beef".into(),
-        Thing::Egg(Species::Puffer) => "creeper_spawn_egg".into(),
-        Thing::Egg(s) => format!("{}_spawn_egg", s.name()),
-        t => t.name(),
-    }
 }
 
 /// Where a layer comes from: class, method, texture, and whether it is wool.
@@ -122,12 +118,18 @@ pub fn build(jar: &Path) -> Result<Pack, String> {
     for i in 0..10 {
         pack.cracks.push(sheet.put(&read(&format!("block/destroy_stage_{i}"))?.map(crack))?);
     }
-    for t in Thing::all() {
-        let name = item_picture(t);
-        let at = sheet.put(&read(&format!("item/{name}"))?)?;
-        pack.items.push((name, at));
-    }
     let white = Image { w: 4, h: 4, px: vec![[255; 4]; 16] };
+    // A chest's screen is two parts of one for six rows.
+    let rows = read("gui/container/generic_54")?;
+    let mut chest = Image { w: 176, h: 167, px: vec![[0; 4]; 176 * 167] };
+    chest.lay(&rows.cut(0, 0, 176, 71), 0, 0);
+    chest.lay(&rows.cut(0, 126, 176, 96), 0, 71);
+    let skin = read("entity/player/wide/steve")?;
+    let mut me = Image { w: 16, h: 32, px: vec![[0; 4]; 16 * 32] };
+    for ([u, v, w, h], x, y) in [([8, 8, 8, 8], 4, 0), ([20, 20, 8, 12], 4, 8), ([44, 20, 4, 12], 0, 8), ([36, 52, 4, 12], 12, 8), ([4, 20, 4, 12], 4, 20), ([20, 52, 4, 12], 8, 20), ([40, 8, 8, 8], 4, 0)] {
+        me.lay(&skin.cut(u, v, w, h), x, y);
+    }
+    let screen = |name: &str| read(&format!("gui/container/{name}")).map(|i| i.cut(0, 0, 176, 166));
     let pictures: [Image; PICTURES] = [
         read("environment/celestial/sun")?.map(added),
         read("environment/celestial/moon/full_moon")?.map(added),
@@ -145,34 +147,61 @@ pub fn build(jar: &Path) -> Result<Pack, String> {
         read("gui/sprites/hud/hotbar_selection")?,
         read("entity/player/wide/steve")?.cut(40, 16, 16, 16),
         read("item/bow")?,
+        read("gui/sprites/hud/food_full")?,
+        read("gui/sprites/hud/food_half")?,
+        read("gui/sprites/hud/food_empty")?,
+        read("gui/sprites/hud/armor_full")?,
+        read("gui/sprites/hud/armor_half")?,
+        read("gui/sprites/hud/armor_empty")?,
+        screen("inventory")?,
+        screen("crafting_table")?,
+        chest,
+        screen("furnace")?,
+        screen("stonecutter")?,
+        read("gui/sprites/container/furnace/lit_progress")?,
+        read("gui/sprites/container/furnace/burn_progress")?,
+        me,
+        read("gui/sprites/container/slot/helmet")?,
+        read("gui/sprites/container/slot/chestplate")?,
+        read("gui/sprites/container/slot/leggings")?,
+        read("gui/sprites/container/slot/boots")?,
+        read("item/bow_pulling_0")?,
+        read("item/bow_pulling_1")?,
+        read("item/bow_pulling_2")?,
     ];
     for p in &pictures {
         pack.pictures.push(sheet.put(p)?);
     }
 
-    // Blocks that are held as a flat picture: plants, torches and such.
-    let json = |path: &str| -> serde_json::Value { zip.read(&format!("assets/minecraft/{path}.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() };
-    let bare = |s: &str| s.trim_start_matches("minecraft:").to_string();
+    let data = Data(&zip);
     let grass = read("colormap/grass")?;
-    let mut names: Vec<String> = building(&zip, &Order::read(&zip)).into_iter().map(|b| b.0).collect();
-    names.dedup();
-    for name in names {
-        let item = json(&format!("items/{name}"));
-        let Some(model) = item["model"]["model"].as_str().map(|m| json(&format!("models/{}", bare(m)))) else { continue };
-        let (Some("item/generated"), Some(texture)) = (model["parent"].as_str().map(|p| p.trim_start_matches("minecraft:")), model["textures"]["layer0"].as_str()) else { continue };
-        let tint = &item["model"]["tints"][0];
-        let tint = if let Some(v) = tint["value"].as_i64() {
-            [(v >> 16) as u8, (v >> 8) as u8, v as u8]
-        } else if let (Some(heat), Some(rain)) = (tint["temperature"].as_f64(), tint["downfall"].as_f64()) {
-            let p = grass.px[((1.0 - rain * heat) * 255.0) as usize * 256 + ((1.0 - heat) * 255.0) as usize];
-            [p[0], p[1], p[2]]
-        } else {
-            [255; 3]
-        };
-        let Ok(picture) = read(&bare(texture)) else { continue };
-        let picture = picture.cut(0, 0, 16, 16).map(|p| [0, 1, 2, 3].map(|c| if c == 3 { p[3] } else { (p[c] as u32 * tint[c] as u32 / 255) as u8 }));
-        pack.flat.push((name, sheet.put(&picture)?));
+    let look = Look { data: &data, read: &read, grass: &grass };
+    let mut blocks: Vec<String> = building(&zip, &Order::read(&zip)).into_iter().map(|b| b.0).collect();
+    blocks.dedup();
+    // Blocks that are held as a flat picture: plants, torches, doors.
+    for name in &blocks {
+        if let Some(picture) = look.flat(name) {
+            pack.flat.push((name.clone(), sheet.put(&picture)?));
+        }
     }
+    // Everything that is no block one can build with, in the order the game lists it.
+    let order = crate::classfile::fields(&zip, "net/minecraft/world/item/Items");
+    let place = |n: &str| order.iter().position(|f| f.eq_ignore_ascii_case(n)).unwrap_or(order.len());
+    let mut items: Vec<&str> = zip.names().filter_map(|n| n.strip_prefix("assets/minecraft/items/")?.strip_suffix(".json")).filter(|n| kind(n) == Kind::Crop || !blocks.iter().any(|b| b == n)).collect();
+    // Those that would put down a block this client cannot have yet come last; the game's own tools not at all.
+    items.retain(|n| !matches!(*n, "barrier" | "light" | "structure_void" | "debug_stick" | "knowledge_book"));
+    let later = |n: &str| zip.names().any(|f| f.strip_prefix("assets/minecraft/blockstates/").is_some_and(|f| f.strip_suffix(".json") == Some(n)));
+    items.sort_by_cached_key(|n| (later(n), place(n), *n));
+    for name in items {
+        if let Some(picture) = look.flat(name) {
+            pack.items.push((name.into(), sheet.put(&picture)?));
+        }
+    }
+    pack.facts = facts(&data, &blocks)?;
+    let known: Vec<String> = blocks.iter().cloned().chain(pack.items.iter().map(|i| i.0.clone())).collect();
+    let book = cookbook(&data, &known);
+    (pack.sets, pack.recipes, pack.cooking) = (book.sets, book.recipes, book.cooking);
+    pack.spoils = Species::ALL.iter().map(|s| spoils(&data, if *s == Species::Puffer { "creeper" } else { s.name() })).collect();
 
     let font = read("font/ascii")?;
     if (font.w, font.h) != (128, 128) {
@@ -186,6 +215,61 @@ pub fn build(jar: &Path) -> Result<Pack, String> {
     pack.font = font.px.into_iter().flatten().collect();
     pack.sheet = sheet.px;
     Ok(pack)
+}
+
+type Read<'a> = &'a dyn Fn(&str) -> Result<Image, String>;
+struct Look<'a> {
+    data: &'a Data<'a>,
+    read: Read<'a>,
+    grass: &'a Image,
+}
+impl Look<'_> {
+    /// An item's picture, where it is a flat one: its layers in their colours, one on the other.
+    fn flat(&self, name: &str) -> Option<Image> {
+        let item = self.data.json(&format!("assets/minecraft/items/{name}.json"));
+        let plain = plain_model(&item["model"])?;
+        let first = self.data.json(&format!("assets/minecraft/models/{}.json", bare(plain["model"].as_str()?)));
+        let mut layers: Vec<Option<String>> = vec![None; 4];
+        let mut model = first;
+        loop {
+            for (i, l) in layers.iter_mut().enumerate() {
+                if l.is_none() {
+                    *l = model["textures"][format!("layer{i}")].as_str().map(|t| bare(t).to_string());
+                }
+            }
+            match bare(model["parent"].as_str()?) {
+                "item/generated" | "builtin/generated" => break,
+                parent => model = self.data.json(&format!("assets/minecraft/models/{parent}.json")),
+            }
+        }
+        let mut out = Image { w: 16, h: 16, px: vec![[0; 4]; 256] };
+        for (i, texture) in layers.iter().enumerate() {
+            let Some(p) = texture.as_ref().and_then(|t| (self.read)(t).ok()).filter(|p| p.w == 16 && p.h >= 16) else { continue };
+            let tint = self.tint(&plain["tints"][i]);
+            out.lay(&p.cut(0, 0, 16, 16).map(|p| [0, 1, 2, 3].map(|c| if c == 3 { p[3] } else { (p[c] as u32 * tint[c] as u32 / 255) as u8 })), 0, 0);
+        }
+        out.px.iter().any(|p| p[3] > 0).then_some(out)
+    }
+    fn tint(&self, tint: &serde_json::Value) -> [u8; 3] {
+        if let Some(v) = tint["value"].as_i64().or_else(|| tint["default"].as_i64()) {
+            [(v >> 16) as u8, (v >> 8) as u8, v as u8]
+        } else if let (Some(heat), Some(rain)) = (tint["temperature"].as_f64(), tint["downfall"].as_f64()) {
+            let p = self.grass.px[((1.0 - rain * heat) * 255.0) as usize * 256 + ((1.0 - heat) * 255.0) as usize];
+            [p[0], p[1], p[2]]
+        } else {
+            [255; 3]
+        }
+    }
+}
+/// The model an item has when nothing is special about it.
+fn plain_model(v: &serde_json::Value) -> Option<&serde_json::Value> {
+    if v.is_null() {
+        return None;
+    }
+    if v["model"].is_string() && v["type"].as_str().is_none_or(|t| bare(t) == "model") {
+        return Some(v);
+    }
+    ["fallback", "on_false"].iter().find_map(|k| plain_model(&v[*k])).or_else(|| plain_model(&v["entries"][0]["model"])).or_else(|| plain_model(&v["cases"][0]["model"])).or_else(|| plain_model(&v["models"][0]))
 }
 
 /// The game's parts in this client's space: y up, the front toward +z, the feet at 0.

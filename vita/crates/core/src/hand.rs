@@ -23,6 +23,22 @@ pub fn item(swing: f32, lowered: f32, eaten: Option<(f32, f32)>) -> Mat4 {
         turned(1, -45.0),
     ])
 }
+/// A bow drawn for `ticks`.
+pub fn drawn(lowered: f32, ticks: f32) -> Mat4 {
+    let t = ticks / 20.0;
+    let power = ((t * t + t * 2.0) / 3.0).min(1.0);
+    let shake = if power > 0.1 { ((ticks - 0.1) * 1.3).sin() * (power - 0.1) * 0.004 } else { 0.0 };
+    chain(&[
+        moved([0.56, -0.52 - lowered * 0.6, -0.72]),
+        moved([-0.278_568_2, 0.183_443_87, 0.157_315_31]),
+        turned(0, -13.935),
+        turned(1, 35.3),
+        turned(2, -9.785),
+        moved([0.0, shake, power * 0.04]),
+        sized([1.0, 1.0, 1.0 + power * 0.2]),
+        turned(1, -45.0),
+    ])
+}
 /// The model's own place in that: `display.firstperson_righthand` of `item/handheld`, `item/generated` and
 /// `block/block`. The model is a block wide around the origin.
 pub fn shown(block: bool) -> Mat4 {

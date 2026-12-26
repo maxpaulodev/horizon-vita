@@ -113,6 +113,8 @@ pub struct Renderer {
     text: Vec<HudVertex>,
     /// Which sheet the overlay's corners from here on use.
     runs: Vec<(Sheet, usize)>,
+    /// Pictures, and what lies on them, until the next settling.
+    late: [Vec<HudVertex>; 2],
     columns: Map<Meshed>,
     uploads: VecDeque<(At, usize, Mesh)>,
     culler: Culler,
@@ -223,7 +225,7 @@ impl Renderer {
             glGenBuffers(1, &mut hud_buffer);
             glGenBuffers(6, moving_buffers.as_mut_ptr());
         }
-        Ok(Self { passes, hud, models, models_at, atlas, font, art, moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), min_section: h.min_section, sections: h.sections as i32 })
+        Ok(Self { passes, hud, models, models_at, atlas, font, art, moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), late: Default::default(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), min_section: h.min_section, sections: h.sections as i32 })
     }
 
     pub fn add(&mut self, at: At, meshes: Vec<Mesh>) {
@@ -475,9 +477,35 @@ impl Renderer {
         }
         self.text.extend(corners.map(|(pos, uv)| HudVertex { pos, uv, color }));
     }
+    /// A picture and a word that wait for [`Self::settle`], so that many slots do not each change sheets.
+    pub fn picture_late(&mut self, x: f32, y: f32, w: f32, h: f32, p: art::Patch) {
+        let corner = |a: f32, b: f32| HudVertex { pos: [x + a * w, y + b * h], uv: p.uv(a, b), color: [255; 4] };
+        self.late[0].extend([corner(0.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0), corner(1.0, 0.0)]);
+    }
+    /// What `draw` lays on the font's sheet waits likewise, above the pictures.
+    pub fn over(&mut self, draw: impl FnOnce(&mut Self)) {
+        let (text, runs) = (std::mem::take(&mut self.text), std::mem::take(&mut self.runs));
+        draw(self);
+        let made = std::mem::replace(&mut self.text, text);
+        self.runs = runs;
+        self.late[1].extend(made);
+    }
+    pub fn settle(&mut self) {
+        for (i, sheet) in [Sheet::Art, Sheet::Font].into_iter().enumerate() {
+            if !self.late[i].is_empty() {
+                self.runs.push((sheet, self.text.len()));
+                self.text.append(&mut self.late[i]);
+            }
+        }
+    }
     /// A picture of the art sheet.
     pub fn picture(&mut self, x: f32, y: f32, w: f32, h: f32, p: art::Patch) {
         let corner = |a: f32, b: f32| ([x + a * w, y + b * h], p.uv(a, b));
+        self.quad(Sheet::Art, [corner(0.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0), corner(1.0, 0.0)], [255; 4]);
+    }
+    /// A part of one: its left, top, right and bottom, 0..1.
+    pub fn part(&mut self, x: f32, y: f32, w: f32, h: f32, p: art::Patch, of: [f32; 4]) {
+        let corner = |a: f32, b: f32| ([x + a * w, y + b * h], p.uv(of[0] + (of[2] - of[0]) * a, of[1] + (of[3] - of[1]) * b));
         self.quad(Sheet::Art, [corner(0.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0), corner(1.0, 0.0)], [255; 4]);
     }
     pub fn text(&mut self, x: f32, y: f32, scale: f32, text: &str, color: [u8; 4]) {

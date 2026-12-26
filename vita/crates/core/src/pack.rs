@@ -1,10 +1,11 @@
 //! `game.hvp`: looks taken from the player's own copy of the game by the converter. The console draws from it when it
 //! is there, and from this project's own pictures when it is not.
 use crate::format::{In, Out, bad};
+use crate::loot::{self, Pool};
 use std::io;
 use std::sync::OnceLock;
 
-pub const MAGIC: [u8; 4] = *b"HVG1";
+pub const MAGIC: [u8; 4] = *b"HVG2";
 
 /// A rectangle on the sheet: left, top, width and height in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -39,6 +40,43 @@ pub struct Layer {
     pub parts: Vec<Part>,
 }
 
+/// What the game says of a block, by its name.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Fact {
+    pub name: String,
+    /// Below zero: it cannot be broken.
+    pub hardness: f32,
+    pub needs_tool: bool,
+    /// Which tool digs it, as `blocks::Tool`, and how good that must be.
+    pub tool: u8,
+    pub tier: u8,
+    pub loot: Vec<Pool>,
+}
+/// A recipe as it is written: the cells are places in `Pack::sets`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Written {
+    pub wide: u8,
+    pub high: u8,
+    pub cells: Vec<u16>,
+    pub makes: String,
+    pub count: u8,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cook {
+    Furnace,
+    Blast,
+    Smoker,
+    Stonecutter,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cooking {
+    pub kind: Cook,
+    pub from: u16,
+    pub makes: String,
+    pub count: u8,
+    pub ticks: u16,
+}
+
 /// Pictures besides those of items, in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Picture {
@@ -59,8 +97,34 @@ pub enum Picture {
     /// The player's right arm, as its skin's net.
     Arm,
     Bow,
+    Food,
+    HalfFood,
+    NoFood,
+    Armor,
+    HalfArmor,
+    NoArmor,
+    /// The screens of the inventory, the crafting table, a chest, the furnace and the stonecutter.
+    Bag,
+    Table,
+    Chest,
+    Furnace,
+    Cutter,
+    /// The furnace's flame and arrow.
+    Lit,
+    Done,
+    /// The player's front, 16 by 32.
+    Me,
+    /// Empty armour places, from head to feet.
+    Helmet,
+    Chestplate,
+    Leggings,
+    Boots,
+    /// The bow as it is drawn, further and further.
+    Drawn,
+    Further,
+    Furthest,
 }
-pub const PICTURES: usize = 16;
+pub const PICTURES: usize = 37;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Pack {
@@ -69,12 +133,19 @@ pub struct Pack {
     pub sheet: Vec<u8>,
     pub pictures: Vec<Patch>,
     pub cracks: Vec<Patch>,
-    /// The item's name and picture, in the order of `items::Thing::all`.
+    /// Everything that is no block: name and picture.
     pub items: Vec<(String, Patch)>,
     /// Blocks that are held and shown as a flat picture, by name.
     pub flat: Vec<(String, Patch)>,
     /// For each species the layers of a grown one, then of a young one.
     pub mobs: Vec<[Vec<Layer>; 2]>,
+    pub facts: Vec<Fact>,
+    /// Items that will do for one another.
+    pub sets: Vec<Vec<String>>,
+    pub recipes: Vec<Written>,
+    pub cooking: Vec<Cooking>,
+    /// What each species leaves.
+    pub spoils: Vec<Vec<Pool>>,
     /// The font: 16×16 characters of 8×8 pixels, RGBA, and how far each moves the pen.
     pub font: Vec<u8>,
     pub widths: Vec<u8>,
@@ -126,6 +197,34 @@ impl Pack {
                 }
             }
         }
+        o.u16(self.facts.len() as u16);
+        for f in &self.facts {
+            o.text(&f.name);
+            o.f32(f.hardness);
+            [f.needs_tool as u8, f.tool, f.tier].iter().for_each(|&v| o.u8(v));
+            loot::write(&f.loot, &mut o);
+        }
+        o.u16(self.sets.len() as u16);
+        for s in &self.sets {
+            o.u16(s.len() as u16);
+            s.iter().for_each(|n| o.text(n));
+        }
+        o.u16(self.recipes.len() as u16);
+        for r in &self.recipes {
+            [r.wide, r.high, r.cells.len() as u8, r.count].iter().for_each(|&v| o.u8(v));
+            r.cells.iter().for_each(|&c| o.u16(c));
+            o.text(&r.makes);
+        }
+        o.u16(self.cooking.len() as u16);
+        for c in &self.cooking {
+            o.u8(c.kind as u8);
+            o.u8(c.count);
+            o.u16(c.from);
+            o.u16(c.ticks);
+            o.text(&c.makes);
+        }
+        o.u8(self.spoils.len() as u8);
+        self.spoils.iter().for_each(|s| loot::write(s, &mut o));
         o.0.extend(&self.widths);
         o.0.extend(&self.font);
         o.0.extend(&self.sheet);
@@ -183,10 +282,31 @@ impl Pack {
             }
             p.mobs.push(both);
         }
+        for _ in 0..i.u16()? {
+            p.facts.push(Fact { name: i.text()?, hardness: i.f32()?, needs_tool: i.u8()? != 0, tool: i.u8()?, tier: i.u8()?, loot: loot::read(&mut i)? });
+        }
+        for _ in 0..i.u16()? {
+            p.sets.push((0..i.u16()?).map(|_| i.text()).collect::<io::Result<_>>()?);
+        }
+        for _ in 0..i.u16()? {
+            let [wide, high, n, count] = [i.u8()?, i.u8()?, i.u8()?, i.u8()?];
+            let cells = (0..n).map(|_| i.u16()).collect::<io::Result<Vec<_>>>()?;
+            if high != 0 && wide as usize * high as usize != cells.len() || cells.is_empty() {
+                return Err(bad("bad recipe"));
+            }
+            p.recipes.push(Written { wide, high, cells, makes: i.text()?, count });
+        }
+        for _ in 0..i.u16()? {
+            let kind = *[Cook::Furnace, Cook::Blast, Cook::Smoker, Cook::Stonecutter].get(i.u8()? as usize).ok_or_else(|| bad("bad recipe"))?;
+            p.cooking.push(Cooking { kind, count: i.u8()?, from: i.u16()?, ticks: i.u16()?.max(1), makes: i.text()? });
+        }
+        for _ in 0..i.u8()? {
+            p.spoils.push(loot::read(&mut i)?);
+        }
         p.widths = i.take(256)?.to_vec();
         p.font = i.take(128 * 128 * 4)?.to_vec();
         p.sheet = i.take(size as usize * size as usize * 4)?.to_vec();
-        let whole = p.pictures.len() == PICTURES && !p.cracks.is_empty() && p.items.len() == crate::items::Thing::all().count() && p.mobs.len() == crate::mobs::Species::ALL.len();
+        let whole = p.pictures.len() == PICTURES && !p.cracks.is_empty() && !p.items.is_empty() && p.mobs.len() == crate::mobs::Species::ALL.len() && p.spoils.len() == p.mobs.len();
         if whole { Ok(p) } else { Err(bad("made for another version of Horizon Vita; prepare it again")) }
     }
 }
@@ -203,7 +323,12 @@ mod tests {
             sheet: vec![9; 64 * 64 * 4],
             pictures: vec![Patch(1, 2, 3, 4); PICTURES],
             cracks: vec![Patch(0, 0, 16, 16); 10],
-            items: crate::items::Thing::all().map(|t| (t.name(), Patch(0, 0, 16, 16))).collect(),
+            items: vec![("stick".into(), Patch(0, 0, 16, 16))],
+            facts: vec![Fact { name: "stone".into(), hardness: 1.5, needs_tool: true, tool: 1, tier: 0, loot: vec![] }],
+            sets: vec![vec!["stick".into(), "bone".into()]],
+            recipes: vec![Written { wide: 1, high: 2, cells: vec![0, 0xffff], makes: "stone".into(), count: 3 }],
+            cooking: vec![Cooking { kind: Cook::Smoker, from: 0, makes: "stone".into(), count: 1, ticks: 100 }],
+            spoils: vec![vec![]; crate::mobs::Species::ALL.len()],
             flat: vec![("torch".into(), Patch(16, 0, 16, 16))],
             mobs: vec![[vec![layer.clone()], vec![layer.clone(), layer]]; crate::mobs::Species::ALL.len()],
             font: vec![3; 128 * 128 * 4],

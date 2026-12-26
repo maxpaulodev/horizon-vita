@@ -84,6 +84,8 @@ unsafe extern "C" {
     #[cfg(target_os = "vita")]
     fn glTexSubImage2D(target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, data: *const c_void);
     #[cfg(not(target_os = "vita"))]
+    pub fn glFinish();
+    #[cfg(not(target_os = "vita"))]
     pub fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, out: *mut c_void);
 }
 
