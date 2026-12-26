@@ -6,37 +6,73 @@ use crate::mobs::Species;
 pub const SIZE: usize = 256;
 pub type Color = [u8; 4];
 
-/// A square on the sheet: left, top, side in pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Patch(pub u16, pub u16, pub u16);
+pub use crate::pack::{Patch, Picture};
+use crate::pack::pack;
+
+/// The side of the sheet in use.
+pub fn size() -> usize {
+    pack().map_or(SIZE, |p| p.size as usize)
+}
 impl Patch {
     /// The sheet coordinates of a point of the patch, 0..1 each way.
     pub fn uv(self, u: f32, v: f32) -> [f32; 2] {
         // A hair inside, so that rounding never takes the neighbour's edge.
-        let k = |at: u16, t: f32| (at as f32 + 0.02 + t * (self.2 as f32 - 0.04)) / SIZE as f32;
-        [k(self.0, u), k(self.1, v)]
+        let k = |at: u16, side: u16, t: f32| (at as f32 + 0.02 + t * (side as f32 - 0.04)) / size() as f32;
+        [k(self.0, self.2, u), k(self.1, self.3, v)]
     }
 }
-pub const CRACKS: usize = 8;
-pub fn crack(stage: usize) -> Patch {
-    Patch(stage.min(CRACKS - 1) as u16 * 16, 176, 16)
+const CRACKS: usize = 8;
+const fn square(x: u16, y: u16) -> Patch {
+    Patch(x, y, 16, 16)
 }
-pub const SUN: Patch = Patch(128, 176, 16);
-pub const MOON: Patch = Patch(144, 176, 16);
-pub const HEART: Patch = Patch(160, 176, 16);
-pub const HALF_HEART: Patch = Patch(176, 176, 16);
-pub const NO_HEART: Patch = Patch(192, 176, 16);
-/// Plain white, for coloured shapes.
-pub const WHITE: Patch = Patch(214, 182, 4);
-pub const PUFF: Patch = Patch(224, 176, 16);
-pub const ARROW: Patch = Patch(240, 176, 16);
-pub fn icon(t: Thing) -> Patch {
+/// This project's own pictures; the overlay has a plainer look where there is none.
+fn own(p: Picture) -> Patch {
+    match p {
+        Picture::Sun => square(128, 176),
+        Picture::Moon => square(144, 176),
+        Picture::Heart | Picture::Love => square(160, 176),
+        Picture::HalfHeart => square(176, 176),
+        Picture::NoHeart => square(192, 176),
+        Picture::Smoke | Picture::Flame => square(224, 176),
+        Picture::Arrow => square(240, 176),
+        _ => Patch(214, 182, 4, 4),
+    }
+}
+pub fn picture(p: Picture) -> Patch {
+    pack().map_or_else(|| own(p), |k| k.pictures[p as usize])
+}
+/// How cracked a block looks `progress` of the way, 0..1.
+pub fn crack(progress: f32) -> Patch {
+    let stage = |n: usize| ((progress * n as f32) as usize).min(n - 1);
+    match pack() {
+        Some(p) => p.cracks[stage(p.cracks.len())],
+        None => square(stage(CRACKS) as u16 * 16, 176),
+    }
+}
+fn own_icon(t: Thing) -> Patch {
     let i = t.id() - crate::items::THINGS;
-    Patch(i % 16 * 16, 128 + i / 16 * 16, 16)
+    square(i % 16 * 16, 128 + i / 16 * 16)
+}
+pub fn icon(t: Thing) -> Patch {
+    pack().map_or_else(|| own_icon(t), |p| p.items[(t.id() - crate::items::THINGS) as usize].1)
+}
+/// The flat picture a block is held and shown as, if it is one of those and the game's own pictures are there.
+pub fn flat(block: &str) -> Option<Patch> {
+    pack()?.flat.iter().find(|f| f.0 == block).map(|f| f.1)
+}
+/// Whether there is anything at a pixel of a 16×16 picture of the sheet.
+pub fn solid(p: Patch, x: i32, y: i32) -> bool {
+    static OWN: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let px = pack().map_or_else(|| OWN.get_or_init(own_sheet), |p| &p.sheet);
+    (0..16).contains(&x) && (0..16).contains(&y) && px[((p.1 as usize + y as usize) * size() + p.0 as usize + x as usize) * 4 + 3] > 25
+}
+/// The sheet to draw from.
+pub fn sheet() -> Vec<u8> {
+    pack().map_or_else(own_sheet, |p| p.sheet.clone())
 }
 /// Each mob's skin is a 64×64 part of the sheet.
-pub fn skin(s: Species) -> [usize; 2] {
-    [s as usize % 4 * 64, s as usize / 4 * 64]
+pub fn skin(s: Species) -> [u16; 2] {
+    [s as u16 % 4 * 64, s as u16 / 4 * 64]
 }
 
 pub fn hash(x: i32, y: i32, salt: u32) -> u32 {
@@ -72,25 +108,25 @@ impl Canvas {
     }
 }
 
-pub fn sheet() -> Vec<u8> {
+fn own_sheet() -> Vec<u8> {
     let mut c = Canvas(vec![0; SIZE * SIZE * 4]);
     for s in Species::ALL {
         let [sx, sy] = skin(s);
-        for (i, b) in crate::models::model(s).boxes.iter().enumerate() {
-            let [w, h, d] = b.size.map(|v| v as i32);
+        for (i, (b, look)) in crate::models::own(s).cubes().enumerate() {
+            let size = b.size.map(|v| v as i32);
             for face in 0..6 {
-                let ([fx, fy], [fw, fh]) = crate::models::net(face, [w, h, d]);
+                let ([fx, fy], [fw, fh]) = crate::models::net(face, size);
                 for y in 0..fh {
                     for x in 0..fw {
-                        let to = [sx as i32 + b.skin[0] as i32 + fx + x, sy as i32 + b.skin[1] as i32 + fy + y];
-                        c.dot(to[0], to[1], paint(s, b.look, face, x, y, [fw, fh], i as u32));
+                        let to = [sx as i32 + b.uv[0] as i32 + fx + x, sy as i32 + b.uv[1] as i32 + fy + y];
+                        c.dot(to[0], to[1], paint(s, look, face, x, y, [fw, fh], i as u32));
                     }
                 }
             }
         }
     }
     for t in Thing::all() {
-        c.patch(icon(t), |x, y| thing(t, x, y));
+        c.patch(own_icon(t), |x, y| thing(t, x, y));
     }
     for stage in 0..CRACKS {
         // Four cracks wander out from the middle, longer at each stage.
@@ -103,19 +139,19 @@ pub fn sheet() -> Vec<u8> {
                 let go = if r == 0 { side } else if r == 1 { [-side[0], -side[1]] } else { out };
                 (x, y) = (x + go[0], y + go[1]);
                 if (0..16).contains(&x) && (0..16).contains(&y) {
-                    let p = crack(stage);
+                    let p = square(stage as u16 * 16, 176);
                     c.dot(p.0 as i32 + x, p.1 as i32 + y, [16, 14, 12, 190]);
                 }
             }
         }
     }
     let round = |x: i32, y: i32| (2 * x - 15).pow(2) + (2 * y - 15).pow(2);
-    c.patch(SUN, |x, y| (round(x, y) < 230).then(|| if round(x, y) < 130 { [255, 250, 214, 255] } else { [255, 226, 140, 200] }));
-    c.patch(MOON, |x, y| {
+    c.patch(own(Picture::Sun), |x, y| (round(x, y) < 230).then(|| if round(x, y) < 130 { [255, 250, 214, 255] } else { [255, 226, 140, 200] }));
+    c.patch(own(Picture::Moon), |x, y| {
         let crater = [(5, 6, 5), (10, 9, 7), (8, 4, 2), (6, 11, 3)].iter().any(|&(a, b, r)| (x - a).pow(2) + (y - b).pow(2) < r);
         (round(x, y) < 150).then_some(if crater { [178, 184, 204, 255] } else { [226, 230, 242, 255] })
     });
-    for (p, part) in [(HEART, 2), (HALF_HEART, 1), (NO_HEART, 0)] {
+    for (p, part) in [(own(Picture::Heart), 2), (own(Picture::HalfHeart), 1), (own(Picture::NoHeart), 0)] {
         const ROWS: [u16; 13] = [0b0011100011100, 0b0111110111110, 0b1111111111111, 0b1111111111111, 0b1111111111111, 0b1111111111111, 0b0111111111110, 0b0011111111100, 0b0001111111000, 0b0000111110000, 0b0000011100000, 0b0000001000000, 0];
         let on = |x: i32, y: i32| (0..13).contains(&x) && (0..13).contains(&y) && ROWS[y as usize] >> x & 1 != 0;
         c.patch(p, |x, y| {
@@ -131,9 +167,9 @@ pub fn sheet() -> Vec<u8> {
             })
         });
     }
-    c.patch(Patch(208, 176, 16), |_, _| Some([255; 4]));
-    c.patch(PUFF, |x, y| (round(x, y) < 160 && hash(x, y, 5) % 5 != 0).then(|| lit([225, 225, 225], (hash(x, y, 6) % 30) as i32)));
-    c.patch(ARROW, |x, y| match (x, y) {
+    c.patch(square(208, 176), |_, _| Some([255; 4]));
+    c.patch(own(Picture::Smoke), |x, y| (round(x, y) < 160 && hash(x, y, 5) % 5 != 0).then(|| lit([225, 225, 225], (hash(x, y, 6) % 30) as i32)));
+    c.patch(own(Picture::Arrow), |x, y| match (x, y) {
         (0..=2, 6 | 9) | (1..=3, 7..=8) => Some([226, 226, 220, 255]),
         (4..=12, 7..=8) => Some(lit([128, 92, 54], (x % 3) * 6)),
         (13, 6..=9) | (14, 7..=8) => Some([168, 168, 176, 255]),
@@ -272,7 +308,7 @@ impl MapRgb for Color {
 }
 
 /// One pixel of an item's 16×16 picture.
-pub fn thing(t: Thing, x: i32, y: i32) -> Option<Color> {
+fn thing(t: Thing, x: i32, y: i32) -> Option<Color> {
     // Along the diagonal from the lower left, and across it.
     let (along, across) = (x + 15 - y, x - (15 - y));
     let handle = |from: i32, to: i32| ((from..=to).contains(&along) && across.abs() <= 1).then(|| lit([130, 90, 50], if across == 0 { 14 } else { -16 }));
@@ -350,11 +386,11 @@ mod tests {
     #[test]
     fn every_picture_is_there_and_in_its_place() {
         let px = sheet();
-        let filled = |p: Patch| (0..p.2 as usize * p.2 as usize).filter(|i| px[((p.1 as usize + i / p.2 as usize) * SIZE + p.0 as usize + i % p.2 as usize) * 4 + 3] > 0).count();
+        let filled = |p: Patch| (0..p.2 as usize * p.3 as usize).filter(|i| px[((p.1 as usize + i / p.2 as usize) * SIZE + p.0 as usize + i % p.2 as usize) * 4 + 3] > 0).count();
         for t in Thing::all() {
             assert!((20..240).contains(&filled(icon(t))), "{t:?}: {}", filled(icon(t)));
         }
-        assert!((1..CRACKS).all(|i| filled(crack(i)) > filled(crack(i - 1))));
-        assert!([SUN, MOON, HEART, HALF_HEART, NO_HEART, WHITE, PUFF, ARROW].iter().all(|p| filled(*p) > 10));
+        assert!((1..CRACKS).all(|i| filled(square(i as u16 * 16, 176)) > filled(square(i as u16 * 16 - 16, 176))));
+        assert!([Picture::Sun, Picture::Moon, Picture::Heart, Picture::HalfHeart, Picture::NoHeart, Picture::White, Picture::Smoke, Picture::Arrow].iter().all(|p| filled(picture(*p)) > 10));
     }
 }

@@ -40,3 +40,23 @@ pub fn view(yaw: f32, pitch: f32) -> Mat4 {
     let u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
     [r[0], u[0], -f[0], 0.0, r[1], u[1], -f[1], 0.0, r[2], u[2], -f[2], 0.0, 0.0, 0.0, 0.0, 1.0]
 }
+
+/// A move, turns by degrees and a size as matrices, for poses given as a chain of them.
+pub fn moved(v: Vec3) -> Mat4 {
+    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, v[0], v[1], v[2], 1.0]
+}
+pub fn sized(v: Vec3) -> Mat4 {
+    [v[0], 0.0, 0.0, 0.0, 0.0, v[1], 0.0, 0.0, 0.0, 0.0, v[2], 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+/// Counter-clockwise about the x, y or z axis (0, 1, 2).
+pub fn turned(axis: usize, degrees: f32) -> Mat4 {
+    let (s, c) = degrees.to_radians().sin_cos();
+    let mut m = moved([0.0; 3]);
+    let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
+    (m[a * 4 + a], m[a * 4 + b], m[b * 4 + a], m[b * 4 + b]) = (c, s, -s, c);
+    m
+}
+/// The product of a chain, applied from the last to the first.
+pub fn chain(all: &[Mat4]) -> Mat4 {
+    all.iter().fold(moved([0.0; 3]), |a, b| mul(&a, b))
+}

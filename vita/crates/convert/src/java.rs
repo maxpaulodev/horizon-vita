@@ -8,6 +8,7 @@ use horizon_assets::resolve::ModelLibrary;
 use horizon_assets::zip::Zip;
 use horizon_core::nbt::{Limits, Tag};
 use horizon_core::position::ChunkPos;
+use horizon_vita_core::blocks::split;
 use horizon_vita_core::edit::light;
 use horizon_vita_core::format::*;
 use horizon_vita_core::mesh::box_quads;
@@ -80,6 +81,8 @@ fn unpack(data: Option<&Tag>, palette: usize, entries: usize, min_bits: usize) -
 
 struct Blocks {
     jar: Zip,
+    /// The green baked into the sides of grass blocks: a second layer there would cost every hillside its speed.
+    turf: [u8; 3],
     models: ModelLibrary,
     atlas: Atlas,
     states: Vec<State>,
@@ -112,6 +115,7 @@ impl Blocks {
         }
         Ok(Self {
             jar,
+            turf: [145, 189, 89],
             models: ModelLibrary::new(models).map_err(|e| e.to_string())?,
             atlas: Atlas::default(),
             states: vec![State { name: "air".into(), ..Default::default() }],
@@ -142,32 +146,21 @@ impl Blocks {
         Ok(id)
     }
 
-    /// Adds what a player builds with and what water needs to run, whether or not the area holds any.
-    fn more(&mut self) -> Result<(), String> {
-        const BUILDING: &str = "stone cobblestone dirt grass_block sand gravel oak_planks spruce_planks birch_planks dark_oak_planks glass bricks stone_bricks smooth_stone sandstone bookshelf obsidian glowstone sea_lantern torch iron_block gold_block diamond_block white_wool light_gray_wool gray_wool black_wool brown_wool red_wool orange_wool yellow_wool green_wool lime_wool light_blue_wool blue_wool purple_wool pink_wool poppy dandelion";
-        let known = |b: &Self, name: &str| b.jar.read(&format!("assets/minecraft/blockstates/{name}.json")).is_ok();
-        let add = |b: &mut Self, name: &str, p: &[(&str, &str)]| -> Result<(), String> {
-            if known(b, name) {
-                b.id((format!("minecraft:{name}"), p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()))?;
+    /// Adds what a player builds with and what water needs to run, whether or not the land holds any. `full` gives the
+    /// states all the properties the game's own worlds have.
+    fn more(&mut self, full: bool) -> Result<(), String> {
+        let add = |b: &mut Self, name: &str, p: &[(&str, &str)]| b.id((format!("minecraft:{name}"), p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()));
+        for (name, mut p) in building(&self.jar, &Order::read(&self.jar)) {
+            if full {
+                p.extend(match name.as_str() {
+                    n if n.ends_with("_slab") => vec![("waterlogged", "false")],
+                    n if n.ends_with("_stairs") => vec![("shape", "straight"), ("waterlogged", "false")],
+                    n if n.ends_with("_leaves") => vec![("distance", "7"), ("persistent", "true"), ("waterlogged", "false")],
+                    "grass_block" | "podzol" | "mycelium" => vec![("snowy", "false")],
+                    _ => vec![],
+                });
             }
-            Ok(())
-        };
-        for name in BUILDING.split(' ') {
-            let snowy: &[_] = if name == "grass_block" { &[("snowy", "false")] } else { &[] };
-            add(self, name, snowy)?;
-        }
-        for log in ["oak_log", "spruce_log", "birch_log"] {
-            for axis in ["x", "y", "z"] {
-                add(self, log, &[("axis", axis)])?;
-            }
-        }
-        for kind in ["oak", "cobblestone", "stone_brick"] {
-            for half in ["bottom", "top"] {
-                add(self, &format!("{kind}_slab"), &[("type", half), ("waterlogged", "false")])?;
-                for facing in ["north", "east", "south", "west"] {
-                    add(self, &format!("{kind}_stairs"), &[("facing", facing), ("half", half), ("shape", "straight"), ("waterlogged", "false")])?;
-                }
-            }
+            add(self, &name, &p)?;
         }
         for level in ["0", "1", "2", "3", "4", "5", "6", "7", "8"] {
             add(self, "water", &[("level", level)])?;
@@ -177,13 +170,20 @@ impl Blocks {
 
     fn texture(&mut self, sprite: &str, tint: Option<[u8; 3]>) -> u16 {
         let key = format!("{sprite}{tint:?}");
-        let jar = &self.jar;
+        let (jar, turf) = (&self.jar, self.turf);
         self.atlas.tile(&key, || {
             let (space, path) = sprite.split_once(':').unwrap_or(("minecraft", sprite));
             let bytes = jar.read(&format!("assets/{space}/textures/{path}.png")).unwrap_or_default();
             let mut t = first_frame(&bytes).unwrap_or_else(|| std::array::from_fn(|i| if (i % 16 / 8 + i / 128) % 2 == 0 { [248, 0, 248, 255] } else { [0, 0, 0, 255] }));
             if let Some(c) = tint {
                 t.iter_mut().for_each(|p| (0..3).for_each(|i| p[i] = (p[i] as u32 * c[i] as u32 / 255) as u8));
+            }
+            if path == "block/grass_block_side"
+                && let Some(over) = jar.read("assets/minecraft/textures/block/grass_block_side_overlay.png").ok().and_then(|b| first_frame(&b))
+            {
+                for (p, o) in t.iter_mut().zip(over).filter(|(_, o)| o[3] > 127) {
+                    (0..3).for_each(|i| p[i] = (o[i] as u32 * turf[i] as u32 / 255) as u8);
+                }
             }
             if path.ends_with("leaves") { fast_leaves(t) } else { t }
         })
@@ -213,7 +213,8 @@ impl Blocks {
         if quads.is_empty() && !matches!(name, "water" | "bubble_column") && !self.unknown.iter().any(|u| u == name) {
             self.unknown.push(name.into());
         }
-        if passable(name) || quads.iter().all(|q| q.dir == 6) {
+        let full = (0..6u8).all(|d| quads.iter().any(|q| q.cull == d && q.dir == d && covers(q)));
+        if passable(name) && !full || quads.iter().all(|q| q.dir == 6) {
             boxes.clear();
         } else if name.ends_with("_fence") || name.ends_with("_wall") || name.ends_with("fence_gate") {
             if properties.get("open").is_some_and(|v| v == "true") {
@@ -234,7 +235,6 @@ impl Blocks {
         } else if alpha(Alpha::Holes) {
             flags |= CUTOUT;
         }
-        let full = (0..6u8).all(|d| quads.iter().any(|q| q.cull == d && q.dir == d && covers(q)));
         if full && flags == 0 && !name.ends_with("leaves") {
             flags = OPAQUE;
         } else if full {
@@ -251,14 +251,19 @@ impl Blocks {
             BlockStateDefinition::from_json(&String::from_utf8_lossy(&json)).map_err(|e| eprintln!("blockstate {name}: {e}")).ok()
         });
         let Some(definition) = definition else { return Default::default() };
-        let chosen: Vec<Variant> = select(definition, properties);
+        // What a name leaves out is as it is when a block is put down.
+        let mut all = properties.clone();
+        for (k, v) in [("axis", "y"), ("shape", "straight"), ("waterlogged", "false"), ("snowy", "false"), ("lit", "false"), ("stage", "0")] {
+            all.entry(k.into()).or_insert_with(|| v.into());
+        }
+        let chosen: Vec<Variant> = select(definition, &all);
         let (mut quads, mut boxes) = (Vec::new(), Vec::new());
         for v in chosen {
             let id = if v.model.contains(':') { v.model.clone() } else { format!("minecraft:{}", v.model) };
             let turn = BlockModelTransform::new(v.rotations, v.uv_lock);
             let Ok(model) = self.models.resolve(&id) else { continue };
             match bake_block_model(&model, turn) {
-                Ok(baked) => quads.extend(baked.iter().map(|q| self.quad(name, properties, q))),
+                Ok(baked) => quads.extend(baked.iter().filter(|q| !q.material.sprite.ends_with("grass_block_side_overlay")).map(|q| self.quad(name, properties, q))),
                 Err(e) => eprintln!("model {id}: {e}"),
             }
             let rows = turn.matrix_rows();
@@ -302,6 +307,76 @@ impl Blocks {
     }
 }
 
+/// The order the game's own list of blocks has.
+pub struct Order(Vec<String>);
+impl Order {
+    pub fn read(jar: &Zip) -> Self {
+        Self(crate::classfile::fields(jar, "net/minecraft/world/level/block/Blocks").iter().map(|f| f.to_lowercase()).collect())
+    }
+    /// Dyed blocks share an entry, called by what follows the colour.
+    fn of(&self, name: &str) -> (usize, usize) {
+        const DYES: [&str; 16] = ["white", "light_gray", "gray", "black", "brown", "red", "orange", "yellow", "lime", "green", "cyan", "light_blue", "blue", "purple", "magenta", "pink"];
+        let find = |n: &str| self.0.iter().position(|f| f == n);
+        if let Some(i) = find(name) {
+            return (i, 0);
+        }
+        let dyed = DYES.iter().enumerate().filter_map(|(i, d)| Some((i, name.strip_prefix(d)?.strip_prefix('_')?))).find_map(|(i, rest)| Some((find(rest).or_else(|| find(&format!("dyed_{rest}")))?, i)));
+        dyed.unwrap_or((self.0.len(), 0))
+    }
+}
+/// Every block one can build with so far, with the properties that matter: whole blocks, logs, slabs, stairs, plants
+/// and what turns its front. Left out are those that do nothing without rules this client does not have yet (doors,
+/// fences, chests), and the game's inner ones.
+pub fn building(jar: &Zip, order: &Order) -> Vec<(String, Vec<(&'static str, &'static str)>)> {
+    const OUT: [&str; 47] = ["air", "infested_", "potted_", "wall_", "_banner", "shulker_box", "chest", "_head", "_skull", "fan", "test_", "structure_void", "command", "portal", "gateway", "kelp", "seagrass", "bubble_column", "lava", "water", "cauldron", "golem", "waxed_", "piston", "frogspawn", "vines", "spawner", "conduit", "pot", "heavy_core", "barrier", "lily_pad", "spore_blossom", "hanging_roots", "powder_snow", "chain", "bamboo_sapling", "petrified", "suspicious", "creaking", "end_rod", "candle", "sulfur_spike", "light", "jigsaw", "budding", "reinforced"];
+    const SIDES: [&str; 4] = ["north", "east", "south", "west"];
+    let mut names: Vec<String> = jar.names().filter_map(|n| n.strip_prefix("assets/minecraft/blockstates/")?.strip_suffix(".json").map(Into::into)).collect();
+    names.retain(|n| {
+        let kept = n.starts_with("light_") || n.ends_with("_lightning_rod");
+        !OUT.iter().any(|o| *o != "light" && n.contains(o) || n == o) || kept && !OUT.iter().any(|o| *o != "light" && n.contains(o)) || n == "potent_sulfur"
+    });
+    names.sort_by_cached_key(|n| (order.of(n), n.clone()));
+    let mut out = Vec::new();
+    for name in names {
+        let Some(json) = jar.read(&format!("assets/minecraft/blockstates/{name}.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { continue };
+        let Some(variants) = json["variants"].as_object() else { continue };
+        let mut keys: Vec<&str> = variants.keys().flat_map(|k| k.split(',')).filter_map(|p| p.split_once('=')).map(|p| p.0).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let turns = name.ends_with("glazed_terracotta") || matches!(name.as_str(), "carved_pumpkin" | "jack_o_lantern" | "loom" | "furnace" | "blast_furnace" | "smoker" | "stonecutter");
+        match keys[..] {
+            [] | ["snowy"] => out.push((name, vec![])),
+            ["axis"] => out.extend(["y", "x", "z"].map(|a| (name.clone(), vec![("axis", a)]))),
+            ["type"] if name.ends_with("_slab") => out.extend(["bottom", "top"].map(|t| (name.clone(), vec![("type", t)]))),
+            ["facing", "half", "shape"] => out.extend(["bottom", "top"].iter().flat_map(|h| SIDES.map(|f| (name.clone(), vec![("facing", f), ("half", *h)])))),
+            ["facing"] if turns => out.extend(SIDES.map(|f| (name.clone(), vec![("facing", f)]))),
+            ["facing", "lit"] if turns => out.extend(SIDES.map(|f| (name.clone(), vec![("facing", f), ("lit", "false")]))),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Gives the states of a world made without the game its looks, names and order staying as they are, and adds
+/// everything to build with.
+pub fn dress(jar: &Path, states: &[State], turf: [u8; 3]) -> Result<(Vec<State>, Vec<u8>, u32), String> {
+    let mut b = Blocks::open(jar)?;
+    b.turf = turf;
+    for (i, s) in states.iter().enumerate().skip(1) {
+        let (name, properties) = split(&s.name);
+        let properties = properties.split(',').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        if b.id((format!("minecraft:{name}"), properties))? as usize != i {
+            return Err(format!("{} twice", s.name));
+        }
+    }
+    b.more(false)?;
+    if !b.unknown.is_empty() {
+        eprintln!("no model, so not drawn: {}", b.unknown.join(", "));
+    }
+    let (atlas, size) = b.atlas.image()?;
+    Ok((b.states, atlas, size))
+}
+
 fn select(d: &BlockStateDefinition, state: &Properties) -> Vec<Variant> {
     let first = |v: &VariantSet| match v {
         VariantSet::Single(v) => Some(v.clone()),
@@ -332,7 +407,7 @@ fn surface(level: i32) -> u8 {
 }
 fn passable(name: &str) -> bool {
     const PARTS: [&str; 34] = ["torch", "sapling", "flower", "tulip", "orchid", "allium", "bluet", "daisy", "poppy", "dandelion", "fern", "bush", "vine", "button", "lever", "rail", "sign", "banner", "pressure_plate", "redstone_wire", "tripwire", "kelp", "seagrass", "sugar_cane", "wheat", "carrots", "potatoes", "beetroots", "fire", "portal", "coral_fan", "roots", "sprouts", "mushroom"];
-    (PARTS.iter().any(|p| name.contains(p)) && !name.contains("mushroom_block") && !name.contains("mushroom_stem") && !name.starts_with("potted")) || matches!(name, "short_grass" | "tall_grass" | "short_dry_grass" | "tall_dry_grass" | "cobweb" | "leaf_litter" | "pink_petals" | "wildflowers" | "glow_lichen" | "snow" | "string" | "cave_vines")
+    (PARTS.iter().any(|p| name.contains(p)) && !name.contains("mushroom_block") && !name.contains("azalea") && !name.contains("mushroom_stem") && !name.starts_with("potted")) || matches!(name, "bush" | "short_grass" | "tall_grass" | "short_dry_grass" | "tall_dry_grass" | "cobweb" | "leaf_litter" | "pink_petals" | "wildflowers" | "glow_lichen" | "snow" | "string" | "cave_vines")
 }
 fn tint(name: &str, properties: &Properties) -> (u8, Option<[u8; 3]>) {
     match name {
@@ -362,7 +437,7 @@ fn glow(name: &str, properties: &Properties) -> u8 {
     }
 }
 
-fn picture(bytes: &[u8]) -> Option<(usize, usize, Vec<[u8; 4]>)> {
+pub fn picture(bytes: &[u8]) -> Option<(usize, usize, Vec<[u8; 4]>)> {
     let mut d = png::Decoder::new(std::io::Cursor::new(bytes));
     d.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut r = d.read_info().ok()?;
@@ -451,7 +526,7 @@ pub fn build(o: &Options) -> Result<(Header, Vec<Column>), String> {
     if columns.is_empty() {
         return Err(format!("no finished chunks around {} {}; choose another --center", center.0, center.1));
     }
-    blocks.more()?;
+    blocks.more(true)?;
     if dark > 0 {
         eprintln!("{dark} chunks were saved without light; lighting the whole area anew");
         light(&mut columns, &blocks.states.iter().map(|s| (s.opacity, s.glow)).collect::<Vec<_>>());
@@ -581,14 +656,14 @@ fn palette_len(t: &Tag) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use horizon_core::nbt::NamedTag;
     use horizon_world::compression::Compression;
     use horizon_world::region::ChunkRecord;
 
     /// The smallest zip that holds these files, uncompressed.
-    fn zip(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    pub fn zip(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let crc = |b: &[u8]| !b.iter().fold(!0u32, |mut c, &v| {
             c ^= v as u32;
             (0..8).for_each(|_| c = (c >> 1) ^ ((c & 1) * 0xedb8_8320));

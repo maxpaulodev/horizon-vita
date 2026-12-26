@@ -37,6 +37,10 @@ pub fn log(text: &str) {
 pub fn world() -> Option<String> {
     std::env::args().nth(1)
 }
+/// The looks prepared from the player's own game: `HORIZON_VITA_PACK`.
+pub fn pack() -> Option<String> {
+    std::env::var("HORIZON_VITA_PACK").ok()
+}
 /// Where saves go: `HORIZON_VITA_DATA`, else a folder that this run alone uses.
 pub fn folder() -> String {
     std::env::var("HORIZON_VITA_DATA").unwrap_or_else(|_| std::env::temp_dir().join(format!("horizon-vita-{}", std::process::id())).display().to_string())
@@ -102,6 +106,7 @@ fn pad(name: &str) -> Pad {
             "start" => p.start = true,
             "select" => p.select = true,
             "walk" => p.walk = [0.0, -1.0],
+            "lookdown" => p.look = [0.0, 0.5],
             "wait" => {}
             _ => panic!("no button called {n}"),
         }
@@ -112,7 +117,7 @@ fn pad(name: &str) -> Pad {
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("horizon-vita <world.hvw> <out.png> [--at X Y Z] [--look YAW PITCH] [--radius N] [--time TICKS] [--survival] [--mobs [ONE]] [--hold ITEM] [--bench [FROM]] [--press BUTTONS[:SECONDS],...]");
+        eprintln!("horizon-vita <world.hvw> <out.png> [--at X Y Z] [--look YAW PITCH] [--radius N] [--time TICKS] [--survival] [--mobs [ONE]] [--young] [--hold ITEM] [--bench [FROM]] [--press BUTTONS[:SECONDS],...]");
         eprintln!("  --press x,r:0.5,walk+x:1   buttons one after the other, each held a moment or as long as said");
         std::process::exit(2);
     }
@@ -155,7 +160,7 @@ pub fn run() {
         let one = text("--mobs").and_then(|n| horizon_vita_core::mobs::Species::by_name(n));
         for (i, s) in horizon_vita_core::mobs::Species::ALL.into_iter().enumerate().filter(|s| one.is_none_or(|o| o == s.1)) {
             let (a, b) = if one.is_some() { (2.4, 0.0) } else { (5.0 + (i / 4) as f64 * 3.0, (i % 4) as f64 * 2.2 - 3.3) };
-            let id = app.sim.birth(s, [p[0] + f[0] * a - f[2] * b, p[1] + 1.0, p[2] + f[2] * a + f[0] * b], false);
+            let id = app.sim.birth(s, [p[0] + f[0] * a - f[2] * b, p[1] + 1.0, p[2] + f[2] * a + f[0] * b], has("--young"));
             if let Some(m) = app.sim.mobs.iter_mut().find(|m| m.id == id) {
                 m.yaw = app.sim.player.yaw.to_degrees() + 150.0;
                 (m.body_yaw, m.head_yaw) = (m.yaw, m.yaw);

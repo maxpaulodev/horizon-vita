@@ -116,33 +116,33 @@ impl Header {
     }
 }
 
-fn bad(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("world.hvw: {what}"))
+pub(crate) fn bad(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what.to_string())
 }
 
-struct Out(Vec<u8>);
+pub(crate) struct Out(pub Vec<u8>);
 impl Out {
-    fn u8(&mut self, v: u8) {
+    pub fn u8(&mut self, v: u8) {
         self.0.push(v);
     }
-    fn text(&mut self, v: &str) {
+    pub fn text(&mut self, v: &str) {
         let v = &v.as_bytes()[..v.len().min(255)];
         self.u8(v.len() as u8);
         self.0.extend(v);
     }
-    fn u16(&mut self, v: u16) {
+    pub fn u16(&mut self, v: u16) {
         self.0.extend(v.to_le_bytes());
     }
-    fn u32(&mut self, v: u32) {
+    pub fn u32(&mut self, v: u32) {
         self.0.extend(v.to_le_bytes());
     }
-    fn f32(&mut self, v: f32) {
+    pub fn f32(&mut self, v: f32) {
         self.0.extend(v.to_le_bytes());
     }
 }
-struct In<'a>(&'a [u8]);
+pub(crate) struct In<'a>(pub &'a [u8]);
 impl<'a> In<'a> {
-    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+    pub fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
         if n > self.0.len() {
             return Err(bad("truncated"));
         }
@@ -150,20 +150,20 @@ impl<'a> In<'a> {
         self.0 = b;
         Ok(a)
     }
-    fn u8(&mut self) -> io::Result<u8> {
+    pub fn u8(&mut self) -> io::Result<u8> {
         Ok(self.take(1)?[0])
     }
-    fn u16(&mut self) -> io::Result<u16> {
+    pub fn u16(&mut self) -> io::Result<u16> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
-    fn u32(&mut self) -> io::Result<u32> {
+    pub fn u32(&mut self) -> io::Result<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn text(&mut self) -> io::Result<String> {
+    pub fn text(&mut self) -> io::Result<String> {
         let n = self.u8()? as usize;
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
     }
-    fn f32(&mut self) -> io::Result<f32> {
+    pub fn f32(&mut self) -> io::Result<f32> {
         Ok(f32::from_bits(self.u32()?))
     }
 }

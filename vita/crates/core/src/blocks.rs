@@ -95,6 +95,9 @@ fn hardness(n: &str) -> (f32, Tool, bool, Material) {
     if has(&["glass", "lantern", "glowstone", "ice", "sea_lantern"]) {
         return (0.3, None, false, M::Glass);
     }
+    if has(&["moss", "sponge", "hay_block", "wart_block", "shroomlight", "azalea", "dried_kelp"]) && !has(&["mossy", "stone"]) {
+        return (0.5, None, false, M::Plant);
+    }
     if has(&["wool", "carpet", "bed"]) && !has(&["bedrock"]) {
         return (0.8, Shears, false, M::Cloth);
     }
@@ -110,7 +113,7 @@ fn hardness(n: &str) -> (f32, Tool, bool, Material) {
     if (has(&["sand", "gravel", "concrete_powder"])) && !has(&["sandstone"]) {
         return (0.5, Shovel, false, M::Sand);
     }
-    if has(&["planks", "log", "wood", "stem", "hyphae", "bookshelf", "chest", "crafting", "barrel", "sign", "door", "loom", "ladder"]) || ["oak_", "spruce_", "birch_", "jungle_", "acacia_", "cherry_", "mangrove_", "bamboo_"].iter().any(|w| n.contains(w) && has(&["slab", "stairs", "fence"])) {
+    if has(&["planks", "log", "wood", "stem", "hyphae", "bookshelf", "chest", "crafting", "barrel", "sign", "door", "loom", "ladder", "pumpkin", "melon", "_table", "jukebox", "note_block", "beehive", "bee_nest", "composter", "mosaic", "bamboo_block", "mangrove_roots"]) || ["oak_", "spruce_", "birch_", "jungle_", "acacia_", "cherry_", "mangrove_", "bamboo_", "poplar_", "crimson_", "warped_"].iter().any(|w| n.contains(w) && has(&["slab", "stairs", "fence"])) {
         return (2.0, Axe, false, M::Wood);
     }
     if has(&["deepslate"]) {

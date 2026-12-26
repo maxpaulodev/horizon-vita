@@ -25,14 +25,17 @@ pub fn origin(block: i32) -> i32 {
 
 #[derive(Clone, Debug, Default)]
 pub struct Mesh {
-    /// Four per quad: opaque quads by direction (0..=5, then 6), cutout, translucent.
+    /// Four per quad: opaque quads by direction (0..=5, then 6), plants, other cutout, translucent.
     pub vertices: Vec<Vertex>,
-    /// Where each group starts, in quads: 7 opaque groups, cutout, translucent, then the end.
-    pub starts: [u32; 10],
+    /// Where each group starts, in quads: 7 opaque groups, plants, other cutout, translucent, then the end.
+    pub starts: [u32; GROUPS + 1],
     pub links: Links,
 }
-pub const CUTOUT_GROUP: usize = 7;
-pub const TRANSLUCENT_GROUP: usize = 8;
+/// Cutout that lies along no axis: grass, flowers. From afar it can be left out.
+pub const PLANT_GROUP: usize = 7;
+pub const CUTOUT_GROUP: usize = 8;
+pub const TRANSLUCENT_GROUP: usize = 9;
+pub const GROUPS: usize = 10;
 
 /// Which pairs of a section's faces can see each other through it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,7 +140,7 @@ impl Models {
 /// Working memory, kept by each worker thread.
 pub struct Mesher {
     pub padded: Box<Padded>,
-    groups: [Vec<Vertex>; 9],
+    groups: [Vec<Vertex>; GROUPS],
     seen: Box<[bool; SECTION]>,
     stack: Vec<u16>,
 }
@@ -178,7 +181,7 @@ impl Mesher {
             mesh.starts[i] = (mesh.vertices.len() / 4) as u32;
             mesh.vertices.extend_from_slice(g);
         }
-        mesh.starts[9] = (mesh.vertices.len() / 4) as u32;
+        mesh.starts[GROUPS] = (mesh.vertices.len() / 4) as u32;
         mesh
     }
 
@@ -210,7 +213,7 @@ impl Mesher {
             let group = if state.is(TRANSLUCENT) && !state.is(FLUID) {
                 TRANSLUCENT_GROUP
             } else if state.is(CUTOUT) || state.is(FLUID) {
-                CUTOUT_GROUP
+                if q.dir == 6 { PLANT_GROUP } else { CUTOUT_GROUP }
             } else {
                 q.dir as usize
             };
@@ -437,7 +440,7 @@ mod tests {
     #[test]
     fn a_lone_block_has_six_faces_that_look_outward() {
         let m = mesh(&[([5, 20, 5], 1)]);
-        assert_eq!(m.starts, [0, 1, 2, 3, 4, 5, 6, 6, 6, 6]);
+        assert_eq!(m.starts, [0, 1, 2, 3, 4, 5, 6, 6, 6, 6, 6]);
         for (d, q) in m.vertices.chunks_exact(4).enumerate() {
             let p = |i: usize| q[i].pos.map(i32::from);
             let e = |a: [i32; 3], b: [i32; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
@@ -455,7 +458,7 @@ mod tests {
     #[test]
     fn water_joins_and_has_a_low_surface() {
         let m = mesh(&[([5, 20, 5], 2), ([5, 21, 5], 2)]);
-        assert_eq!(m.starts[9] - m.starts[TRANSLUCENT_GROUP], 10);
+        assert_eq!(m.starts[GROUPS] - m.starts[TRANSLUCENT_GROUP], 10);
         // Alone, its corners sink toward the air around: 10 parts of 28 to 3 of nothing.
         assert_eq!(m.vertices.iter().map(|v| v.pos[1]).max(), Some(5 * 32 + 21));
         // In a pool the middle lies flat at its full height.

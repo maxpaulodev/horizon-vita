@@ -12,6 +12,35 @@ const ROWS: [&str; 64] = [
     "e 8 8 8 8 8 e", "4 a h", ". . . . . . v",
 ];
 
+/// The side of the sheet in use.
+pub fn side() -> usize {
+    if crate::pack::pack().is_some() { 128 } else { 64 }
+}
+/// Where a character is on the sheet, in pixels, and how far it moves the pen.
+pub fn letter(c: char) -> ([f32; 2], f32) {
+    let cell = |i: usize, row: usize| [(i % row * 8) as f32, (i / row * 8) as f32];
+    match crate::pack::pack() {
+        Some(p) => {
+            let i = if (c as usize) < 127 { c as usize } else { 63 };
+            (cell(i, 16), p.widths[i] as f32)
+        }
+        None => (cell((c.to_ascii_uppercase() as usize).wrapping_sub(32).min(63), 8), 6.0),
+    }
+}
+/// A place on the sheet that is all solid.
+pub fn solid() -> [f32; 2] {
+    // The middle of `[`'s stem, or the first cell, which no character uses.
+    const STEM: usize = b'[' as usize - 32;
+    if crate::pack::pack().is_some() { [4.0, 4.0] } else { [(STEM % 8 * 8) as f32 + 1.5, (STEM / 8 * 8) as f32 + 3.5] }
+}
+/// The sheet to draw from.
+pub fn sheet() -> Vec<u8> {
+    let Some(p) = crate::pack::pack() else { return own_sheet() };
+    let mut px = p.font.clone();
+    (0..8).for_each(|y| px[y * 128 * 4..][..32].fill(255));
+    px
+}
+
 /// The eight rows of a character.
 pub fn glyph(c: char) -> [u8; 8] {
     let c = c.to_ascii_uppercase() as u32;
@@ -25,7 +54,7 @@ pub fn glyph(c: char) -> [u8; 8] {
 }
 
 /// A 64×64 RGBA sheet, eight characters a row; the last cell (`_`'s neighbour, 63 is `_`) is followed by none.
-pub fn sheet() -> Vec<u8> {
+fn own_sheet() -> Vec<u8> {
     let mut px = vec![0; 64 * 64 * 4];
     for i in 0..64u32 {
         for (y, row) in glyph(char::from_u32(32 + i).unwrap()).into_iter().enumerate() {

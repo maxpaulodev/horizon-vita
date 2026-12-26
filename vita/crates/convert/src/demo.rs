@@ -126,7 +126,8 @@ fn cross(tile: u16, tint: u8) -> Vec<Quad> {
         .to_vec()
 }
 
-pub fn build(size: i32) -> Result<(Header, Vec<Column>), String> {
+/// With a game jar the land wears the game's own textures.
+pub fn build(size: i32, jar: Option<&std::path::Path>) -> Result<(Header, Vec<Column>), String> {
     let mut k = Kit { atlas: Atlas::default(), states: vec![State { name: "air".into(), ..Default::default() }] };
     let stone_t = grain([126, 126, 128], 14, 1);
     let dirt_t = grain([134, 96, 67], 22, 2);
@@ -297,7 +298,12 @@ pub fn build(size: i32) -> Result<(Header, Vec<Column>), String> {
                 let (x, z) = (cx * 16 + i as i32 % 4 * 4, cz * 16 + i as i32 / 4 * 4);
                 let w = (wet.get2(x as f64 / 150.0, z as f64 / 150.0) * 1.4 + 0.5).clamp(0.0, 1.0);
                 let mix = |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * w) as u8);
-                *t = [mix([178.0, 190.0, 92.0], [112.0, 196.0, 88.0]), mix([150.0, 170.0, 60.0], [84.0, 168.0, 62.0]), [64, 118, 226]];
+                *t = if jar.is_some() {
+                    // The game's plains and forest.
+                    [mix([145.0, 189.0, 89.0], [121.0, 192.0, 90.0]), mix([119.0, 171.0, 47.0], [89.0, 174.0, 48.0]), [63, 118, 228]]
+                } else {
+                    [mix([178.0, 190.0, 92.0], [112.0, 196.0, 88.0]), mix([150.0, 170.0, 60.0], [84.0, 168.0, 62.0]), [64, 118, 226]]
+                };
             }
             let mut c = Column { x: cx, z: cz, sections: vec![None; SECTIONS], tints };
             for z in 0..16 {
@@ -399,7 +405,13 @@ pub fn build(size: i32) -> Result<(Header, Vec<Column>), String> {
     let mut columns = w.columns;
     let optics: Vec<(u8, u8)> = k.states.iter().map(|s| (s.opacity, s.glow)).collect();
     light(&mut columns, &optics);
-    let (atlas, atlas_size) = k.atlas.image()?;
+    let (states, atlas, atlas_size) = match jar {
+        Some(jar) => crate::java::dress(jar, &k.states, [133, 190, 90])?,
+        None => {
+            let (atlas, size) = k.atlas.image()?;
+            (k.states, atlas, size)
+        }
+    };
     let header = Header {
         min_section: MIN_SECTION,
         sections: SECTIONS as u32,
@@ -411,7 +423,7 @@ pub fn build(size: i32) -> Result<(Header, Vec<Column>), String> {
         yaw: 0.45,
         atlas_size,
         atlas,
-        states: k.states,
+        states,
         index: Vec::new(),
     };
     Ok((header, columns))

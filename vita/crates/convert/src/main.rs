@@ -1,10 +1,12 @@
-//! Prepares `world.hvw` for the Vita.
+//! Prepares `world.hvw` and `game.hvp` for the Vita.
 mod atlas;
+mod classfile;
 mod demo;
 mod java;
+mod pack;
 
 use horizon_vita_core::format::{self, Column, Header};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const USAGE: &str = "Prepares a world for Horizon Vita.
 
@@ -12,16 +14,19 @@ const USAGE: &str = "Prepares a world for Horizon Vita.
       Part of your own world. The jar is your game's: .minecraft/versions/<version>/<version>.jar
       The radius is 24 unless given; the centre is the world's spawn.
 
-  horizon-vita-convert demo <out.hvw> [--size CHUNKS]
-      The demo world that comes with the game.
+  horizon-vita-convert demo <out.hvw> [--size CHUNKS] [--jar <game jar>]
+      The demo world that comes with the game; with a jar, in that game's textures and with many more blocks.
 
-Copy the file to ux0:data/HorizonVita/world.hvw.";
+  horizon-vita-convert pack <game jar> <out.hvp>
+      The mobs, items, hearts and font of your own game.
+
+Copy the files to ux0:data/HorizonVita/, as world.hvw and game.hvp. What is made from a jar is for your own use only.";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let after = |name: &str, i: usize| args.iter().position(|a| a == name).and_then(|p| args.get(p + i)).and_then(|v| v.parse::<i32>().ok());
     let result = match (args.first().map(String::as_str), args.len()) {
-        (Some("demo"), 2..) => demo::build(after("--size", 1).unwrap_or(32).clamp(8, 128)).and_then(|w| save(w, &args[1])),
+        (Some("demo"), 2..) => demo::build(after("--size", 1).unwrap_or(32).clamp(8, 128), args.iter().position(|a| a == "--jar").and_then(|p| args.get(p + 1)).map(Path::new)).and_then(|w| save(w, &args[1])),
         (Some("world"), 4..) => java::build(&java::Options {
             world: PathBuf::from(&args[1]),
             jar: PathBuf::from(&args[2]),
@@ -29,6 +34,12 @@ fn main() {
             radius: after("--radius", 1).unwrap_or(24).clamp(2, 128),
         })
         .and_then(|w| save(w, &args[3])),
+        (Some("pack"), 3..) => pack::build(Path::new(&args[1])).and_then(|p| {
+            let bytes = p.encode();
+            horizon_vita_core::pack::Pack::decode(&bytes).map_err(|e| e.to_string())?;
+            println!("{}: {} mobs, {} items, {} flat blocks, {:.1} KB", args[2], p.mobs.len(), p.items.len(), p.flat.len(), bytes.len() as f64 / 1e3);
+            std::fs::write(&args[2], bytes).map_err(|e| format!("{}: {e}", args[2]))
+        }),
         _ => Err(USAGE.into()),
     };
     if let Err(e) = result {

@@ -397,7 +397,13 @@ fn work(shared: &Shared, send: &Sender<Done>, file: File) {
         let store = shared.store.as_ref();
         let done = match job {
             Job::Load(at) => Done::Load(at, match store.and_then(|s| s.load(at.0, at.1, h, &mut tables)) {
-                Some(c) => Ok(Some(c)),
+                Some(mut c) => {
+                    // The land's greens are the world file's to say: a new one may have others.
+                    if let Ok(Some(fresh)) = format::read_column(&mut file, h, at.0, at.1) {
+                        c.tints = fresh.tints;
+                    }
+                    Ok(Some(c))
+                }
                 None => format::read_column(&mut file, h, at.0, at.1),
             }),
             Job::Mesh(at, around) => Done::Mesh(at, (0..h.sections as usize).map(|sy| mesh(shared, &mut mesher, at, &around, sy)).collect()),

@@ -55,6 +55,10 @@ pub fn log(text: &str) {
 pub fn world() -> Option<String> {
     [format!("{DATA}/world.hvw"), "app0:world.hvw".into()].into_iter().find(|p| std::fs::File::open(p).is_ok())
 }
+/// The looks prepared from the player's own game, if they are there.
+pub fn pack() -> Option<String> {
+    Some(format!("{DATA}/game.hvp")).filter(|p| std::fs::File::open(p).is_ok())
+}
 pub fn folder() -> String {
     DATA.into()
 }

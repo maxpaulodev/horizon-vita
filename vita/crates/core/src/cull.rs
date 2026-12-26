@@ -39,6 +39,15 @@ pub struct Culler {
 }
 
 impl Culler {
+    /// Forgets what lies wholly beyond `far` blocks across the land, where the haze hides everything.
+    pub fn within(&mut self, eye: Vec3, far: f32) {
+        self.seen.retain(|s| {
+            let lo = corner([s.x, s.y, s.z], eye);
+            let near = |v: f32| v.max(-v - 16.0).max(0.0);
+            near(lo[0]).powi(2) + near(lo[2]).powi(2) < far * far
+        });
+    }
+
     /// Fills `self.seen`, nearest first. `links` gives a section's openings, or `None` where nothing is loaded.
     /// `sections` is the range of section heights; `radius` counts columns.
     pub fn run(&mut self, eye: Vec3, frustum: &Frustum, radius: i32, sections: (i32, i32), links: impl Fn(i32, i32, i32) -> Option<Links>) {
@@ -108,6 +117,14 @@ fn faces_eye(d: usize, lo: Vec3) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn what_the_haze_hides_is_left_out() {
+        let at = |x, z| Seen { x, y: 0, z, faces: 64 };
+        let mut c = Culler { seen: vec![at(0, 0), at(7, 0), at(8, 0), at(-8, 0), at(-9, 0), at(6, 6)], ..Default::default() };
+        // From the middle of a section: those that begin 120 away or more, or lie as far across a corner.
+        c.within([8.0, 200.0, 8.0], 119.0);
+        assert_eq!(c.seen, [at(0, 0), at(7, 0)]);
+    }
     use crate::math::*;
     fn run(eye: Vec3, yaw: f32, links: impl Fn(i32, i32, i32) -> Option<Links>) -> Vec<Seen> {
         let m = mul(&perspective(1.2, 960.0 / 544.0, 0.05, 200.0), &view(yaw, 0.0));

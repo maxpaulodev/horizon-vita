@@ -4,7 +4,8 @@ use crate::stream::{At, Map};
 use horizon_vita_core::cull::{Culler, Frustum};
 use horizon_vita_core::format::Header;
 use horizon_vita_core::math::{self, Vec3};
-use horizon_vita_core::mesh::{CUTOUT_GROUP, Links, MAX_QUADS, Mesh, TRANSLUCENT_GROUP, Vertex, origin};
+use horizon_vita_core::mesh::{CUTOUT_GROUP, GROUPS, Links, MAX_QUADS, Mesh, PLANT_GROUP, TRANSLUCENT_GROUP, Vertex, origin};
+use horizon_vita_core::art::Picture;
 use horizon_vita_core::models::{self, Vertex as Corner};
 use horizon_vita_core::{art, font};
 use std::collections::VecDeque;
@@ -28,7 +29,7 @@ macro_rules! shader {
 
 struct Section {
     buffer: u32,
-    starts: [u32; 10],
+    starts: [u32; GROUPS + 1],
 }
 struct Meshed {
     sections: Vec<Option<Section>>,
@@ -82,6 +83,8 @@ pub struct Scene {
     /// In ticks, for the sun, the moon and the stars.
     pub time: f32,
     pub under_water: bool,
+    /// How the steps move the view.
+    pub sway: math::Mat4,
 }
 
 #[repr(C)]
@@ -148,7 +151,7 @@ fn sky(out: &mut Vec<Corner>, time: f32, haze: Vec3, dusk: Option<[f32; 4]>, day
     use horizon_vita_core::clock;
     use std::f32::consts::TAU;
     const FAR: f32 = 90.0;
-    let uv = art::WHITE.uv(0.5, 0.5);
+    let uv = art::picture(Picture::White).uv(0.5, 0.5);
     let byte = |c: Vec3| models::tinted(c, 1.0, 255);
     let angle = clock::angle(time) * TAU;
     // The sun goes over from the east, +x, to the west.
@@ -177,7 +180,7 @@ fn sky(out: &mut Vec<Corner>, time: f32, haze: Vec3, dusk: Option<[f32; 4]>, day
         let north = [0.0, 0.0, 1.0];
         let at: Vec3 = std::array::from_fn(|i| to[i] * FAR * 0.95 + along[i] * side + north[i] * up);
         let corners = [(-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (1.0, 1.0)].map(|(a, b): (f32, f32)| std::array::from_fn(|i| at[i] + (along[i] * a + north[i] * b) * half));
-        models::card(out, corners, p.unwrap_or(art::WHITE), [255, 255, 255, alpha]);
+        models::card(out, corners, p.unwrap_or(art::picture(Picture::White)), [255, 255, 255, alpha]);
     };
     let stars = clock::stars(time);
     if stars > 0.02 {
@@ -193,8 +196,10 @@ fn sky(out: &mut Vec<Corner>, time: f32, haze: Vec3, dusk: Option<[f32; 4]>, day
             }
         }
     }
-    disc(sun, 0.0, 0.0, 11.0, Some(art::SUN), 255);
-    disc(sun.map(|v| -v), 0.0, 0.0, 7.5, Some(art::MOON), 255);
+    // The game's own pictures have much of nothing around the disc.
+    let (big, small) = if horizon_vita_core::pack::pack().is_some() { (25.6, 17.1) } else { (11.0, 7.5) };
+    disc(sun, 0.0, 0.0, big, Some(art::picture(Picture::Sun)), 255);
+    disc(sun.map(|v| -v), 0.0, 0.0, small, Some(art::picture(Picture::Moon)), 255);
 }
 
 impl Renderer {
@@ -210,8 +215,8 @@ impl Renderer {
         let index: Vec<u16> = (0..MAX_QUADS).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| (q * 4 + i) as u16)).collect();
         let quads = buffer(ELEMENT_ARRAY_BUFFER, &index, STATIC_DRAW);
         let atlas = texture(&mips(&h.atlas, h.atlas_size as usize), h.atlas_size as usize, LINEAR_MIPMAP_NEAREST);
-        let font = texture(&[font::sheet()], 64, NEAREST);
-        let art = texture(&[art::sheet()], art::SIZE, NEAREST);
+        let font = texture(&[font::sheet()], font::side(), NEAREST);
+        let art = texture(&[art::sheet()], art::size(), NEAREST);
         crate::platform::log("start: textures");
         let (mut hud_buffer, mut moving_buffers) = (0, [0; 6]);
         unsafe {
@@ -309,10 +314,11 @@ impl Renderer {
         let base = s.eye.map(|v| origin(v.floor() as i32));
         let eye: Vec3 = std::array::from_fn(|i| (s.eye[i] - base[i] as f64) as f32);
         let whole = s.eye.map(|v| v as f32);
-        let m = math::mul(&math::perspective(70f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 0.05, far * 1.8 + 64.0), &math::view(s.yaw, s.pitch));
+        let m = math::mul(&math::perspective(70f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 0.05, far * 1.8 + 64.0), &math::mul(&s.sway, &math::view(s.yaw, s.pitch)));
         let (lo, n) = (self.min_section, self.sections);
         let columns = &self.columns;
         self.culler.run(whole, &Frustum::new(&m), s.radius, (lo, lo + n), |x, y, z| columns.get(&(x, z)).map(|c| c.links[(y - lo) as usize]));
+        self.culler.within(whole, fog.0 + 1.0 / fog.1);
         let mut stats = Stats { sections: self.culler.seen.len() as u32, ..Default::default() };
         unsafe {
             glViewport(0, 0, WIDTH, HEIGHT);
@@ -378,9 +384,15 @@ impl Renderer {
                     let Some(Some(sec)) = self.columns.get(&(v.x, v.z)).map(|c| &c.sections[(v.y - lo) as usize]) else { continue };
                     let g = &sec.starts;
                     let (a, b) = match pass {
-                        0 => (g[0], g[CUTOUT_GROUP]),
-                        1 => (g[CUTOUT_GROUP], g[TRANSLUCENT_GROUP]),
-                        _ => (g[TRANSLUCENT_GROUP], g[9]),
+                        0 => (g[0], g[PLANT_GROUP]),
+                        1 => {
+                            // From high above, far grass is a few pixels of green on green, and dear: its holes keep
+                            // the GPU from knowing early what is seen.
+                            let d = horizon_vita_core::cull::corner([v.x, v.y, v.z], whole).map(|c| c + 8.0);
+                            let small = d[1] < -28.0 && math::dot(d, d) > 72.0 * 72.0;
+                            (g[if small { CUTOUT_GROUP } else { PLANT_GROUP }], g[TRANSLUCENT_GROUP])
+                        }
+                        _ => (g[TRANSLUCENT_GROUP], g[GROUPS]),
                     };
                     if a == b {
                         continue;
@@ -448,13 +460,12 @@ impl Renderer {
 
     /// A plain rectangle of the overlay.
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
-        // The middle of `[`'s stem is solid.
-        const STEM: u32 = b'[' as u32 - 32;
-        self.glyph(x, y, w, h, [(STEM % 8 * 8) as f32 + 1.5, (STEM / 8 * 8) as f32 + 3.5], [0.0, 0.0], color);
+        self.glyph(x, y, w, h, font::solid(), [0.0, 0.0], color);
     }
     #[allow(clippy::too_many_arguments)]
     fn glyph(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 2], size: [f32; 2], color: [u8; 4]) {
-        let corner = |a: f32, b: f32| ([x + a * w, y + b * h], [(uv[0] + a * size[0]) / 64.0, (uv[1] + b * size[1]) / 64.0]);
+        let side = font::side() as f32;
+        let corner = |a: f32, b: f32| ([x + a * w, y + b * h], [(uv[0] + a * size[0]) / side, (uv[1] + b * size[1]) / side]);
         self.quad(Sheet::Font, [corner(0.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0), corner(1.0, 0.0)], color);
     }
     /// Any four corners of the overlay, each a place on the screen and one on the sheet.
@@ -465,17 +476,18 @@ impl Renderer {
         self.text.extend(corners.map(|(pos, uv)| HudVertex { pos, uv, color }));
     }
     /// A picture of the art sheet.
-    pub fn picture(&mut self, x: f32, y: f32, size: f32, p: art::Patch) {
-        let corner = |a: f32, b: f32| ([x + a * size, y + b * size], p.uv(a, b));
+    pub fn picture(&mut self, x: f32, y: f32, w: f32, h: f32, p: art::Patch) {
+        let corner = |a: f32, b: f32| ([x + a * w, y + b * h], p.uv(a, b));
         self.quad(Sheet::Art, [corner(0.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0), corner(1.0, 0.0)], [255; 4]);
     }
     pub fn text(&mut self, x: f32, y: f32, scale: f32, text: &str, color: [u8; 4]) {
-        for (i, c) in text.chars().enumerate() {
-            let k = (c.to_ascii_uppercase() as u32).wrapping_sub(32);
-            if (1..64).contains(&k) {
-                let uv = [(k % 8 * 8) as f32, (k / 8 * 8) as f32];
-                self.glyph(x + i as f32 * 6.0 * scale, y, 8.0 * scale, 8.0 * scale, uv, [8.0, 8.0], color);
+        let mut x = x;
+        for c in text.chars() {
+            let (uv, wide) = font::letter(c);
+            if c != ' ' {
+                self.glyph(x, y, 8.0 * scale, 8.0 * scale, uv, [8.0, 8.0], color);
             }
+            x += wide * scale;
         }
     }
     pub fn clear(&mut self) {
