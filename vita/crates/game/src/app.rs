@@ -277,6 +277,7 @@ impl App {
         news.gone.into_iter().for_each(|at| self.render.forget(at));
         news.fresh.into_iter().for_each(|(at, m)| self.render.add(at, m));
         news.patched.into_iter().for_each(|(at, m)| self.render.patch(at, m));
+        self.sim.runs.extend(news.runs);
         news.regraded.into_iter().for_each(|(at, m)| self.render.regrade(at, m));
         if !self.ready {
             return self.loading();

@@ -150,6 +150,8 @@ pub struct Info {
     pub outline: [f32; 6],
     pub fluid: bool,
     pub lava: bool,
+    /// Something that stands in water: a plant, or a block with water in it.
+    pub wet: bool,
     /// A liquid's amount, 8 for a source, and whether it falls.
     pub amount: u8,
     pub falling: bool,
@@ -360,10 +362,11 @@ impl Info {
             grow([b[0], b[1], b[2]]);
             grow([b[3], b[4], b[5]]);
         });
-        if boxes.is_empty() {
-            s.quads.iter().flat_map(|q| q.pos).for_each(|p| grow(p.map(|v| v as f32 / 32.0)));
-        }
         let fluid = s.flags & FLUID != 0;
+        let wet = fluid && s.quads.len() > 6;
+        if boxes.is_empty() {
+            s.quads[if wet { 6 } else { 0 }..].iter().flat_map(|q| q.pos).for_each(|p| grow(p.map(|v| v as f32 / 32.0)));
+        }
         let level: u8 = properties.split(',').find_map(|p| p.strip_prefix("level=")).and_then(|l| l.parse().ok()).unwrap_or(0);
         let plant = boxes.is_empty() && !fluid;
         let (mut hard, tool, needs_tool, mut material) = hardness(block);
@@ -383,7 +386,7 @@ impl Info {
         let tall = boxes.iter().any(|b| b[4] > 1.0);
         Self {
             block: block.into(),
-            hardness: if fluid { -1.0 } else { hard },
+            hardness: if fluid && !wet { -1.0 } else { hard },
             tool,
             needs_tool,
             tier,
@@ -399,10 +402,11 @@ impl Info {
             feel: feel(block),
             fluid,
             lava,
+            wet,
             amount: if !fluid { 0 } else if level == 0 || level >= 8 { 8 } else { 8 - level },
             falling: fluid && level >= 8,
-            gives_way: fluid || matches!(block, "short_grass" | "tall_grass" | "fern" | "large_fern" | "vine" | "dead_bush" | "short_dry_grass" | "tall_dry_grass" | "bush" | "fire" | "soul_fire") || s.name == "snow[layers=1]",
-            rests: plant && (kind != Kind::Plain || FLOOR.iter().any(|f| block.contains(f)) && !block.contains("wall")) || block == "snow" || matches!(kind, Kind::Door | Kind::Bed | Kind::Ladder | Kind::Lantern | Kind::Carpet | Kind::Cactus | Kind::Farmland | Kind::Cake),
+            gives_way: fluid && !wet || matches!(block, "short_grass" | "tall_grass" | "fern" | "large_fern" | "vine" | "dead_bush" | "short_dry_grass" | "tall_dry_grass" | "bush" | "fire" | "soul_fire") || s.name == "snow[layers=1]",
+            rests: plant && (kind != Kind::Plain || FLOOR.iter().any(|f| block.contains(f)) && !block.contains("wall")) || matches!(block, "snow" | "vine") || matches!(kind, Kind::Door | Kind::Bed | Kind::Ladder | Kind::Lantern | Kind::Carpet | Kind::Cactus | Kind::Farmland | Kind::Cake),
             drops_down: matches!(block, "sand" | "red_sand" | "gravel") || block.ends_with("concrete_powder"),
             way: if matches!(kind, Kind::Door | Kind::Gate) && properties.contains("open=true") { Way::Open } else if kind == Kind::Cactus || kind == Kind::Fire { Way::Blocked } else if fluid { if lava { Way::Lava } else { Way::Water } } else if tall { Way::Fence } else if boxes.is_empty() { Way::Open } else { Way::Blocked },
             loot: 0,
@@ -571,7 +575,7 @@ pub fn aim(w: &dyn World, from: [f64; 3], dir: [f64; 3], reach: f64) -> Option<H
 pub fn point(w: &dyn World, from: [f64; 3], dir: [f64; 3], reach: f64, wet: bool) -> Option<Hit> {
     walk(from, dir, reach, |at| {
         let i = w.info(at[0], at[1], at[2])?;
-        if i.block.is_empty() || i.fluid && !(wet && i.amount == 8 && !i.falling) {
+        if i.block.is_empty() || i.fluid && !i.wet && !(wet && i.amount == 8 && !i.falling) {
             return None;
         }
         let meet = |o: &[f32; 6]| enter(from, dir, std::array::from_fn(|i| o[i].min(1.0) as f64 + at[i % 3] as f64));
@@ -650,6 +654,11 @@ pub mod tests {
         all.push(part("oak_slab[type=top]".into(), vec![[0, 16, 0, 32, 32, 32]]));
         all.push(cube("oak_slab[type=double]"));
         all.extend((0..9).map(|l| cube(&format!("composter[level={l}]"))));
+        for f in ["north", "east", "south", "west"] {
+            all.push(State { flags: CUTOUT, ..part(format!("vine[{f}=true]"), vec![]) });
+        }
+        // A chest under water: the water's own faces first.
+        all.push(State { flags: FLUID | TRANSLUCENT, group: 99, quads: [box_quads([0, 0, 0, 32, 32, 32], [0; 6], [0; 6]), box_quads([2, 0, 2, 30, 28, 30], [0; 6], [0; 6])].concat(), ..part("chest[facing=north,waterlogged=true]".into(), vec![[2, 0, 2, 30, 28, 30]]) });
         for p in ["head", "foot"] {
             all.push(part(format!("red_bed[facing=north,occupied=false,part={p}]"), vec![[0, 0, 0, 32, 18, 32]]));
         }

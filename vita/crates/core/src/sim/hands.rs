@@ -483,7 +483,7 @@ impl Sim {
         let dir = math::forward(self.player.yaw, self.player.pitch).map(f64::from);
         let Some(h) = point(land.world(), self.eye(), dir, if self.survival { REACH } else { REACH + 0.5 }, name == "bucket") else { return };
         if name == "bucket" {
-            let Some(i) = land.info(h.at[0], h.at[1], h.at[2]).filter(|i| i.fluid) else { return };
+            let Some(i) = land.info(h.at[0], h.at[1], h.at[2]).filter(|i| i.fluid && !i.wet) else { return };
             let i_lava = i.lava;
             let full = if i_lava { "lava_bucket" } else { "water_bucket" };
             self.change(land, h.at, 0);

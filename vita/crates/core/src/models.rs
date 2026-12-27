@@ -642,11 +642,17 @@ pub fn extruded(out: &mut Vec<Vertex>, patch: Patch, f: &Frame, view: &crate::ma
     };
     const HALF: f32 = 1.0 / 32.0;
     let corner = |lo: Vec3, hi: Vec3, i: usize| f.apply([if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }]);
+    // The rim lies a little under the two pictures and its sides over each other's ends: where edges only meet, the
+    // GPU's rounding leaves gaps that one sees through.
+    const LIP: f32 = 0.05 / 16.0;
     let mut sides: Vec<(f32, [Vertex; 4])> = rim(patch)
         .iter()
         .map(|&([x, y], d)| {
             let (x, y, d) = (x as f32, y as f32, d as usize);
-            let (lo, hi) = ([x / 16.0 - 0.5, 0.5 - (y + 1.0) / 16.0, -HALF], [(x + 1.0) / 16.0 - 0.5, 0.5 - y / 16.0, HALF]);
+            let (mut lo, mut hi) = ([x / 16.0 - 0.5, 0.5 - (y + 1.0) / 16.0, -HALF], [(x + 1.0) / 16.0 - 0.5, 0.5 - y / 16.0, HALF]);
+            let across = if d > 3 { 1 } else { 0 };
+            (lo[1 - across], hi[1 - across]) = (lo[1 - across] + LIP, hi[1 - across] - LIP);
+            (lo[across], hi[across]) = (lo[across] - LIP, hi[across] + LIP);
             let uv = patch.uv((x + 0.5) / 16.0, (y + 0.5) / 16.0);
             let q = FACES[d].map(|i| Vertex { pos: corner(lo, hi, i), uv, color: bright(d) });
             let mid: Vec3 = std::array::from_fn(|i| q[0].pos[i] + q[2].pos[i]);
@@ -752,7 +758,7 @@ mod tests {
                 let e = |a: Vec3, b: Vec3| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
                 let (a, b) = (e(q[0].pos, q[1].pos), e(q[1].pos, q[2].pos));
                 let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-                assert!((crate::math::dot(n, n) - 1.0).abs() < 1e-3, "{t:?}: a side is one pixel by one");
+                assert!((crate::math::dot(n, n).sqrt() - 1.1).abs() < 1e-3, "{t:?}: a side is one pixel by one, and laps over");
                 (0..3).for_each(|i| area[i] += n[i]);
             }
             assert!(out.len() > 60 && area.iter().all(|a| a.abs() < 1e-2), "{t:?}: {area:?}");

@@ -196,6 +196,19 @@ pub fn run() {
         app.sim.weather.until = [12000, 12000];
     }
     app.sim.wild = has("--wild");
+    // Looks at the land from so far off first, then goes there.
+    if let (Some(x), Some(z)) = (after("--come", 1), after("--come", 2)) {
+        let to = app.sim.player.pos;
+        app.sim.player.pos = [to[0] + x, to[1], to[2] + z];
+        app.sim.player.last = app.sim.player.pos;
+        while !app.settled() {
+            app.frame(&Pad::default(), 0.0, 0.0);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        app.sim.player.pos = to;
+        app.sim.player.last = to;
+        app.frame(&Pad::default(), 0.0, 0.0);
+    }
     let begin = Instant::now();
     while !app.settled() {
         app.frame(&Pad::default(), 0.001, 0.0);
@@ -357,6 +370,9 @@ pub fn run() {
     let stats = app.frame(&last, if has("--zoo") || has("--meet") { 0.0 } else { step }, 0.0);
     picture(&args[2]);
     let p = &app.sim.player;
+    if has("--come") {
+        eprintln!("sections near by with only the far view's faces: {}", app.render.coarse(p.pos));
+    }
     eprintln!("{stats:?} at {:?} health {} mobs {} drops {} hit {:?}", p.pos, app.sim.health, app.sim.mobs.len(), app.sim.drops.len(), app.sim.hit.map(|h| h.at));
     app.save();
     app.stream.save_now();

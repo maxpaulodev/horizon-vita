@@ -169,9 +169,21 @@ fn stands_apart(w: &dyn World, p: At, id: u16) -> bool {
         Kind::Cane => on(&|u| u.kind == Kind::Cane) || on(&|u| on_soil(u) || matches!(u.block.as_str(), "sand" | "red_sand")) && (2..6).any(|d| at(w, beside(beside(p, 0), d)).is_some_and(|n| n.1.fluid && !n.1.lava)),
         Kind::Cactus => on(&|u| u.kind == Kind::Cactus || matches!(u.block.as_str(), "sand" | "red_sand")) && !(2..6).any(|d| at(w, beside(p, d)).is_some_and(|n| n.1.solid() || n.1.lava)),
         Kind::Carpet | Kind::Cake => on(&|u| !u.boxes.is_empty()),
+        _ if i.block == "vine" => hung(w, p, id).is_some(),
         Kind::Fire => (0..6).any(|d| at(w, beside(p, d)).is_some_and(|n| burns(&n.1.block))) || on(&|u| u.solid()),
         _ => on(&|u| u.solid()),
     }
+}
+/// `VineBlock.getUpdatedState`: a vine with only the sides that still hold on to something, a block or the vine above;
+/// `None` when it has none left.
+fn hung(w: &dyn World, p: At, id: u16) -> Option<u16> {
+    let b = w.blocks();
+    let above = at(w, beside(p, 1));
+    let holds = |d: usize| at(w, beside(p, d)).is_none_or(|n| n.1.solid());
+    let on = |id: u16, d: usize| b.property(id, NAMES[d]) == Some("true");
+    let kept = |d: usize| on(id, d) && (holds(d) || d > 1 && above.is_some_and(|(i, n)| n.block == "vine" && on(i, d)));
+    let to: Vec<(&str, &str)> = (1..6).map(|d| (NAMES[d], if kept(d) { "true" } else { "false" })).collect();
+    to.iter().any(|t| t.1 == "true").then(|| b.alter(id, &to).unwrap_or(id))
 }
 /// Whether a block can stay where it is.
 pub fn stands(w: &dyn World, p: At, id: u16) -> bool {
@@ -208,6 +220,7 @@ pub fn join(w: &dyn World, p: At, id: u16) -> u16 {
         })
     };
     let new = match me.kind {
+        _ if me.block == "vine" => hung(w, p, id),
         Kind::Fence(_) | Kind::Pane => {
             let to: Vec<(&str, &str)> = (2..6).map(|d| (NAMES[d], if reaches(d) { "true" } else { "false" })).collect();
             b.alter(id, &to)

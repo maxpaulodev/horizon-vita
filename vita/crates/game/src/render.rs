@@ -280,7 +280,12 @@ impl Renderer {
     }
     /// Takes a column's sections again with more or fewer faces, a few in each frame.
     pub fn regrade(&mut self, at: At, meshes: Vec<Mesh>) {
-        // What is held back stays as it is.
+        // What is held back stays as it is, unless its faces are here: then they are asked for anew.
+        let Some(c) = self.columns.get(&at) else { return };
+        let again = meshes.iter().enumerate().filter(|(i, m)| m.held && c.sections[*i].is_some()).fold(0, |b, (i, _)| b | 1 << i);
+        if again != 0 {
+            self.wanted.push((at, again));
+        }
         self.uploads.extend(meshes.into_iter().enumerate().filter(|(_, m)| !m.held).map(|(i, m)| (at, i, m)));
     }
     /// Puts sections meshed anew in the place of the old, at once: these are changes the player waits for.
@@ -302,6 +307,13 @@ impl Renderer {
     /// Bytes of terrain on the GPU.
     pub fn weight(&self) -> usize {
         self.columns.values().flat_map(|c| &c.sections).flatten().map(|s| s.far[GROUPS] as usize * 4 * size_of::<Vertex>()).sum()
+    }
+    /// Sections within a few columns that have only the faces for the view from afar.
+    #[cfg(not(target_os = "vita"))]
+    pub fn coarse(&self, eye: [f64; 3]) -> usize {
+        let at = [eye[0], eye[2]].map(|v| v.floor() as i32 >> 4);
+        let near = self.columns.iter().filter(|(p, _)| (p.0 - at[0]).abs().max((p.1 - at[1]).abs()) <= 3);
+        near.flat_map(|c| &c.1.sections).flatten().filter(|s| s.starts == s.far).count()
     }
     pub fn uploading(&self) -> bool {
         !self.uploads.is_empty()

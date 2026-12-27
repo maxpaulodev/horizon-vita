@@ -107,6 +107,8 @@ pub const HEALTH: f32 = 20.0;
 pub const AIR: i32 = 300;
 const REACH: f64 = 4.5;
 const PARTICLES: usize = 220;
+/// How many of the liquids that lie ready to run are looked at in a tick.
+const RUNS: usize = 6;
 
 pub struct Sim {
     pub time: u32,
@@ -171,6 +173,11 @@ pub struct Sim {
     next_id: u32,
     /// Blocks to look at again, by when.
     later: BTreeSet<(u32, [i32; 3])>,
+    /// Liquids of new land that have yet to start running.
+    pub runs: VecDeque<[i32; 3]>,
+    /// Liquids that will run on, by when, and where they are.
+    drips: BTreeSet<(u32, [i32; 3])>,
+    dripping: std::collections::HashSet<[i32; 3]>,
     /// What an explosion still takes, and whether all of it is left lying.
     blast: VecDeque<([i32; 3], bool)>,
     /// A tree on its way up.
@@ -257,6 +264,9 @@ impl Sim {
             sprinting: false,
             next_id: 1,
             later: BTreeSet::new(),
+            runs: VecDeque::new(),
+            drips: BTreeSet::new(),
+            dripping: Default::default(),
             blast: VecDeque::new(),
             rising: VecDeque::new(),
             bare: BTreeSet::new(),
@@ -407,14 +417,16 @@ impl Sim {
     pub fn shatter(&mut self, land: &mut dyn Land, p: [i32; 3], loot: bool) {
         let Some(id) = land.block(p[0], p[1], p[2]).filter(|&b| b != 0) else { return };
         let info = land.blocks().get(id);
-        if info.fluid || (info.hardness < 0.0 && self.survival) {
+        if info.fluid && !info.wet || (info.hardness < 0.0 && self.survival) {
             return;
         }
+        // The water something stood in stays behind.
+        let rest = if info.wet { land.blocks().water[8] } else { 0 };
         let log = info.block.ends_with("_log") || info.block.ends_with("_wood");
         let at = middle(p);
         self.crumbs(land.blocks(), id, at, 14, 0.12);
         self.sound(Sound::Block(Deed::Break, id), at);
-        self.change(land, p, 0);
+        self.change(land, p, rest);
         if log {
             self.bare_around(land.world(), p);
         }
@@ -529,6 +541,10 @@ impl Sim {
                 self.change(land, p, id);
             }
         }
+        for _ in 0..RUNS {
+            let Some(p) = self.runs.pop_front() else { break };
+            self.later.insert((self.ticks + 1, p));
+        }
         for _ in 0..48 {
             let Some(&first) = self.later.first().filter(|l| l.0 <= self.ticks) else { break };
             self.later.remove(&first);
@@ -536,8 +552,8 @@ impl Sim {
             let Some(id) = land.block(p[0], p[1], p[2]).filter(|&b| b != 0) else { continue };
             let info = land.blocks().get(id);
             let below = land.info(p[0], p[1] - 1, p[2]);
-            if info.fluid {
-                self.flow(land, p, id);
+            if info.fluid && !info.wet {
+                self.drip(land, p, id);
             } else if info.drops_down && below.is_some_and(|b| b.gives_way || b.boxes.is_empty()) && p[1] > land.heights().0 {
                 self.change(land, p, 0);
                 let at = [p[0] as f64 + 0.5, p[1] as f64, p[2] as f64 + 0.5];
@@ -558,6 +574,7 @@ impl Sim {
                 }
             }
         }
+        self.drips(land);
         let mut booms = Vec::new();
         let mut all = std::mem::take(&mut self.falling);
         all.retain_mut(|f| {
@@ -976,6 +993,43 @@ mod tests {
         }
         run(&mut s, &mut w, 30, Act::default());
         assert_eq!(w.block(41, 63, 40), Some(source));
+    }
+    /// New land has many at once: none may wait for ever behind the others.
+    #[test]
+    fn a_hundred_springs_all_run() {
+        let (mut s, mut w) = sim(false);
+        let lava = w.id("lava[level=0]");
+        let all: Vec<_> = (0..100).map(|i| [i % 10 * 12 - 60, 64, i / 10 * 12 - 60]).collect();
+        for p in &all {
+            w.set.insert(*p, lava);
+        }
+        s.runs.extend(&all);
+        run(&mut s, &mut w, 200, Act::default());
+        assert!(all.iter().all(|p| w.info(p[0] + 1, 64, p[2]).unwrap().lava));
+    }
+    #[test]
+    fn a_vine_goes_with_what_it_hangs_on_and_so_do_those_below() {
+        let (mut s, mut w) = sim(false);
+        w.put([10, 70, 10], "stone");
+        for y in 66..71 {
+            w.put([10, y, 11], "vine[north=true]");
+        }
+        // The lowest have a block of their own.
+        w.put([10, 66, 10], "stone");
+        s.change(&mut w, [10, 70, 10], 0);
+        run(&mut s, &mut w, 40, Act::default());
+        assert_eq!((66..71).map(|y| w.block(10, y, 11) != Some(0)).collect::<Vec<_>>(), [true, false, false, false, false]);
+    }
+    #[test]
+    fn a_sunken_chest_is_reached_and_leaves_its_water() {
+        let (mut s, mut w) = sim(false);
+        let hit = s.eye();
+        let at = [hit[0].floor() as i32, 64, hit[2].floor() as i32 + 1];
+        w.put(at, "chest[facing=north,waterlogged=true]");
+        run(&mut s, &mut w, 1, Act::default());
+        assert_eq!(s.hit.map(|h| h.at), Some(at));
+        s.shatter(&mut w, at, true);
+        assert_eq!(w.block(at[0], at[1], at[2]), Some(w.blocks.water[8]));
     }
     #[test]
     fn falls_and_zombies_hurt_only_in_survival() {

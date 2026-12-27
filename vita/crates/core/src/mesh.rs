@@ -76,6 +76,22 @@ impl Padded {
     fn dark(&self) -> bool {
         self.light.iter().all(|l| l >> 4 == 0)
     }
+    /// The liquids that have a free place under or beside them to run into: those of new land lie as they were put
+    /// there until somebody wakes them.
+    pub fn runs(&self, m: &Models, mut each: impl FnMut([i32; 3])) {
+        for i in 0..SECTION as i32 {
+            let p = [i & 15, i >> 8, i >> 4 & 15];
+            let at = pad(p[0], p[1], p[2]);
+            let id = self.blocks[at] as usize;
+            // The last trickle runs no farther.
+            if id == 0 || !m.liquid[id] || m.states[id].fluid_height <= if m.states[id].is(TRANSLUCENT) { 3 } else { 7 } {
+                continue;
+            }
+            if [0, 2, 3, 4, 5].into_iter().any(|d: usize| m.free[self.blocks[(at as i32 + STEPS[d]) as usize] as usize]) {
+                each(p);
+            }
+        }
+    }
     /// Copies section `sy` of the middle column. `around` is the 3×3 columns, z first then x; a missing one is
     /// taken as solid dark rock (`edge`), which draws nothing against it.
     pub fn fill(&mut self, around: &[Option<&Column>; 9], sy: usize, edge: u16) {
@@ -130,6 +146,9 @@ pub struct Models {
     hides: Vec<bool>,
     /// Full blocks standing in water, which hide each other's sides.
     wet: Vec<bool>,
+    /// Water and lava themselves, and what they wash away.
+    liquid: Vec<bool>,
+    free: Vec<bool>,
     /// An opaque state used beyond the loaded world.
     pub edge: u16,
     atlas_cells: usize,
@@ -143,7 +162,9 @@ impl Models {
         let hides = states.iter().map(|s| s.is(OPAQUE) || s.flags == CULL_SAME && full(&s.quads)).collect();
         let wet = states.iter().map(|s| s.is(FLUID) && s.quads.get(6..).is_some_and(full)).collect();
         let edge = opaque.iter().position(|&o| o).unwrap_or(0) as u16;
-        Self { states, opaque, hides, wet, edge, atlas_cells: atlas_size / CELL, atlas_size, greens }
+        let liquid = states.iter().map(|s| s.is(FLUID) && s.quads.len() <= 6).collect();
+        let free = states.iter().map(|s| !s.is(FLUID | OPAQUE) && s.boxes.is_empty() && !["sign", "door", "ladder", "sugar_cane", "portal", "wall_banner"].iter().any(|n| s.name.contains(n))).collect();
+        Self { states, opaque, hides, wet, liquid, free, edge, atlas_cells: atlas_size / CELL, atlas_size, greens }
     }
     /// Which of the greens is nearest to a colour.
     fn green(&self, c: [u8; 3]) -> u16 {
@@ -628,6 +649,26 @@ mod tests {
         // In a pool the middle lies flat at its full height.
         let pool: Vec<_> = (0..9).map(|i| ([5 + i % 3, 20, 5 + i / 3], 2)).collect();
         assert_eq!(mesh(&pool).vertices.iter().map(|v| v.pos[1]).max(), Some(4 * 32 + 28));
+    }
+    #[test]
+    fn a_spring_in_a_wall_runs_and_a_closed_pool_does_not() {
+        let runs = |hole: bool| {
+            let mut c = Column { x: 0, z: 0, sections: vec![Some(Section::new(15)), None, None], tints: [[[255; 3]; 3]; 16], ..Default::default() };
+            let s = c.sections[0].as_mut().unwrap();
+            s.blocks.fill(1);
+            s.blocks[index(8, 8, 8)] = 2;
+            if hole {
+                s.blocks[index(8, 8, 9)] = 0;
+            }
+            let mut p = Padded::new();
+            let mut around = [None; 9];
+            around[4] = Some(&c);
+            p.fill(&around, 0, 1);
+            let mut all = Vec::new();
+            p.runs(&models(), |at| all.push(at));
+            all
+        };
+        assert_eq!((runs(true), runs(false)), (vec![[8, 8, 8]], vec![]));
     }
     #[test]
     fn a_wall_separates_the_faces_on_its_two_sides() {

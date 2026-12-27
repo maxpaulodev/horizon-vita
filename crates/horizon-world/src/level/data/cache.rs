@@ -1017,6 +1017,44 @@ fn write(
     write_snapshot(dir, FILE_NAME, MAGIC, VERSION, &fingerprint, &serialized)
 }
 
+/// The behaviour tables and the registry as one file each, without a key, for a machine that is given nothing
+/// else: a console has neither the time nor the memory for the JSON they come from.
+pub(in crate::level) mod travel {
+    use super::*;
+
+    pub fn pack(registry: &BlockRegistry, behaviours: &Behaviours) -> io::Result<[Vec<u8>; 2]> {
+        let flags = vec![(false, false); registry.len()];
+        let states = postcard::to_allocvec(&registry_snapshot::capture(registry, &flags));
+        let rules = postcard::to_allocvec(&Snapshot::capture(behaviours));
+        let packed = |v: Result<Vec<u8>, postcard::Error>| {
+            v.map(|v| lz4_flex::compress_prepend_size(&v))
+                .map_err(|e| invalid(e.to_string()))
+        };
+        Ok([packed(states)?, packed(rules)?])
+    }
+    fn unpack(bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let long = bytes.get(..4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+        if long as usize > MAX_DECODED_BYTES {
+            return Err(invalid("travelling tables too large"));
+        }
+        lz4_flex::decompress_size_prepended(bytes).map_err(|e| invalid(e.to_string()))
+    }
+    pub fn registry(bytes: &[u8]) -> io::Result<BlockRegistry> {
+        let bytes = unpack(bytes)?;
+        let snapshot: registry_snapshot::Snapshot =
+            postcard::from_bytes(&bytes).map_err(|e| invalid(e.to_string()))?;
+        drop(bytes);
+        Ok(registry_snapshot::restore(snapshot)?.0)
+    }
+    pub fn behaviours(registry: &BlockRegistry, bytes: &[u8]) -> io::Result<Behaviours> {
+        let bytes = unpack(bytes)?;
+        let snapshot: Snapshot =
+            postcard::from_bytes(&bytes).map_err(|e| invalid(e.to_string()))?;
+        drop(bytes);
+        snapshot.restore(registry)
+    }
+}
+
 /// `facts.json` is the registry's only source: the key is the registry
 /// format version plus that file's digest.
 fn registry_fingerprint(root: &Path) -> io::Result<[u8; 32]> {

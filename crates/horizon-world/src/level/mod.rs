@@ -1655,6 +1655,18 @@ impl Behaviours {
         data::load_with_behaviour_json(registry, resources_dir, behaviour)
     }
 
+    /// The registry and these tables as two files that [`Self::travelled_registry`] and [`Self::travelled`] read on
+    /// a machine that has nothing else of the resources (the Vita, `vita/`).
+    pub fn to_travel(&self, registry: &BlockRegistry) -> io::Result<[Vec<u8>; 2]> {
+        data::travel::pack(registry, self)
+    }
+    pub fn travelled_registry(bytes: &[u8]) -> io::Result<BlockRegistry> {
+        data::travel::registry(bytes)
+    }
+    pub fn travelled(registry: &BlockRegistry, bytes: &[u8]) -> io::Result<Self> {
+        data::travel::behaviours(registry, bytes)
+    }
+
     /// Keep snapshots of the resolved tables and the block-state registry in
     /// `dir` (a game folder's `.horizon-cache`), so later launches of the same
     /// build restore them instead of resolving the resources again. Without

@@ -24,7 +24,7 @@ use std::{
 };
 #[path = "data/cache.rs"]
 mod cache;
-pub(super) use cache::set_dir as set_cache_dir;
+pub(super) use cache::{set_dir as set_cache_dir, travel};
 pub use cache::shared as snapshots;
 
 /// Per-state flags read from vanilla accessors over an empty level.

@@ -49,7 +49,8 @@ enum Job {
 }
 enum Done {
     Load(At, std::io::Result<Option<Column>>),
-    Mesh(At, Vec<Mesh>),
+    /// With the liquids in it that have somewhere to run.
+    Mesh(At, Vec<Mesh>, Vec<[i32; 3]>),
     Patch(At, Vec<(usize, Mesh)>),
     Regrade(At, Vec<Mesh>),
     Save(Option<At>, std::io::Result<()>),
@@ -78,6 +79,8 @@ pub struct News {
     pub patched: Vec<(At, Vec<(usize, Mesh)>)>,
     pub regraded: Vec<(At, Vec<Mesh>)>,
     pub gone: Vec<At>,
+    /// Liquids of new columns that have somewhere to run.
+    pub runs: Vec<[i32; 3]>,
 }
 
 pub struct Stream {
@@ -244,9 +247,10 @@ impl Stream {
                     }
                     self.columns.insert(at, slot);
                 }
-                Done::Mesh(at, meshes) => {
+                Done::Mesh(at, meshes, mut runs) => {
                     if let Some(m) = self.meshed.get_mut(&at) {
                         *m = true;
+                        news.runs.append(&mut runs);
                         news.fresh.push((at, meshes));
                     }
                 }
@@ -342,6 +346,16 @@ impl Stream {
                 new.push(Job::Patch(at, self.asked.remove(&at).unwrap_or(0), around, !self.coarse.contains(&at)));
             }
         }
+        // What one comes near to gets all its faces before land farther off is read.
+        let bare = self.coarse.iter().filter(|at| far(at) <= FINE && self.meshed.get(at) == Some(&true) && !self.patching.contains(at)).min_by_key(|at| far(at)).copied();
+        if self.waiting + new.len() < IN_FLIGHT + 2
+            && let Some(at) = bare
+            && let Some(around) = self.around(at)
+        {
+            self.patching.insert(at);
+            self.coarse.remove(&at);
+            new.push(Job::Regrade(at, around, true));
+        }
         for o in &self.order.1 {
             if self.waiting + new.len() >= IN_FLIGHT {
                 break;
@@ -365,19 +379,16 @@ impl Stream {
                 _ => {}
             }
         }
-        // What one comes near to gets its faces, and what is left behind loses them, a column at a time.
+        // What is left behind loses its faces, a column at a time.
         if self.waiting + new.len() < IN_FLIGHT {
-            let wrong = |at: &At| if self.coarse.contains(at) { far(at) <= FINE } else { far(at) >= COARSE };
-            let next = self.meshed.iter().filter(|m| *m.1 && wrong(m.0) && !self.patching.contains(m.0)).map(|m| *m.0).min_by_key(far);
+            let wrong = |at: &At| !self.coarse.contains(at) && far(at) >= COARSE;
+            let next = self.meshed.iter().filter(|m| *m.1 && wrong(m.0) && !self.patching.contains(m.0)).map(|m| *m.0).next();
             if let Some(at) = next
                 && let Some(around) = self.around(at)
             {
                 self.patching.insert(at);
-                let fine = self.coarse.remove(&at);
-                if !fine {
-                    self.coarse.insert(at);
-                }
-                new.push(Job::Regrade(at, around, fine));
+                self.coarse.insert(at);
+                new.push(Job::Regrade(at, around, false));
             }
         }
         if !new.is_empty() || !urgent.is_empty() {
@@ -566,7 +577,19 @@ fn work(shared: &Shared, send: &Sender<Done>, file: File) {
                 }
                 None => format::read_column(&mut file, h, at.0, at.1),
             }),
-            Job::Mesh(at, around, fine) => Done::Mesh(at, (0..h.sections as usize).map(|sy| mesh(shared, &mut mesher, at, &around, sy, false, fine)).collect()),
+            Job::Mesh(at, around, fine) => {
+                let mut runs = Vec::new();
+                let mut one = |sy: usize| {
+                    let m = mesh(shared, &mut mesher, at, &around, sy, false, fine);
+                    if around[4].as_ref().is_some_and(|c| c.sections.get(sy).is_some_and(Option::is_some)) {
+                        let corner = [at.0 * 16, (h.min_section + sy as i32) * 16, at.1 * 16];
+                        mesher.padded.runs(&shared.models, |p| runs.push(std::array::from_fn(|i| corner[i] + p[i])));
+                    }
+                    m
+                };
+                let all = (0..h.sections as usize).map(&mut one).collect();
+                Done::Mesh(at, all, runs)
+            }
             Job::Regrade(at, around, fine) => Done::Regrade(at, (0..h.sections as usize).map(|sy| mesh(shared, &mut mesher, at, &around, sy, false, fine)).collect()),
             Job::Patch(at, mask, around, fine) => Done::Patch(at, (0..h.sections as usize).filter(|sy| mask >> sy & 1 != 0).map(|sy| (sy, mesh(shared, &mut mesher, at, &around, sy, true, fine))).collect()),
             Job::Save(at, c, changed) => Done::Save(Some(at), store.map_or(Ok(()), |s| if changed { s.save(&c) } else { s.keep(&c) })),

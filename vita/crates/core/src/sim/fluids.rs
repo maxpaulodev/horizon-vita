@@ -1,6 +1,8 @@
 //! Water and lava: `FlowingFluid`, ported from Horizon's `level/fluids.rs`.
 use super::*;
 
+/// How many are looked at in a tick.
+const RUNS: usize = 40;
 const SIDES: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 
 /// One of the two, as seen in a world.
@@ -56,7 +58,26 @@ impl Fluid<'_> {
 }
 
 impl Sim {
-    pub(super) fn flow(&mut self, land: &mut dyn Land, p: [i32; 3], mut id: u16) {
+    /// Has a liquid run its next step: five ticks from now for water, thirty for lava, unless it is to already.
+    pub(super) fn drip(&mut self, land: &dyn Land, p: [i32; 3], id: u16) {
+        let lava = land.blocks().get(id).lava;
+        if self.dripping.insert(p) {
+            self.drips.insert((self.ticks + if lava { 30 } else { 5 }, p));
+        }
+    }
+    /// Those whose time has come, the ones that waited longest first.
+    pub(super) fn drips(&mut self, land: &mut dyn Land) {
+        for _ in 0..RUNS {
+            let Some(&first) = self.drips.first().filter(|d| d.0 <= self.ticks) else { break };
+            self.drips.remove(&first);
+            self.dripping.remove(&first.1);
+            let p = first.1;
+            if let Some(id) = land.block(p[0], p[1], p[2]).filter(|&b| b != 0 && land.blocks().get(b).fluid) {
+                self.flow(land, p, id);
+            }
+        }
+    }
+    fn flow(&mut self, land: &mut dyn Land, p: [i32; 3], mut id: u16) {
         let lava = land.blocks().get(id).lava;
         let ids = if lava { land.blocks().lava } else { land.blocks().water };
         // Plants standing in water stay as they are, and a world without flowing water has none.
@@ -71,12 +92,6 @@ impl Sim {
                 self.hiss(p);
                 return;
             }
-        }
-        // Five ticks a step for water, thirty for lava.
-        let pace = if lava { 30 } else { 5 };
-        if !self.ticks.is_multiple_of(pace) {
-            self.later.insert((self.ticks.next_multiple_of(pace), p));
-            return;
         }
         let fluid = |land: &dyn Land, f: &dyn Fn(&Fluid) -> u16| f(&Fluid { w: land.world(), ids, lava });
         if id != ids[8] {
