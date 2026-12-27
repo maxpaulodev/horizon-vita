@@ -551,6 +551,7 @@ fn passable(name: &str) -> bool {
     const PARTS: [&str; 34] = ["torch", "sapling", "flower", "tulip", "orchid", "allium", "bluet", "daisy", "poppy", "dandelion", "fern", "bush", "vine", "button", "lever", "rail", "sign", "banner", "pressure_plate", "redstone_wire", "tripwire", "kelp", "seagrass", "sugar_cane", "wheat", "carrots", "potatoes", "beetroots", "fire", "portal", "coral_fan", "roots", "sprouts", "mushroom"];
     (PARTS.iter().any(|p| name.contains(p)) && !name.contains("mushroom_block") && !name.contains("azalea") && !name.contains("mushroom_stem") && !name.starts_with("potted")) || matches!(name, "bush" | "short_grass" | "tall_grass" | "short_dry_grass" | "tall_dry_grass" | "cobweb" | "leaf_litter" | "pink_petals" | "wildflowers" | "glow_lichen" | "snow" | "string" | "cave_vines")
 }
+/// `BlockColors.createDefault`: what the game colours, and with what.
 fn tint(name: &str, properties: &Properties) -> (u8, Option<[u8; 3]>) {
     match name {
         "birch_leaves" => (0, Some([0x80, 0xa7, 0x55])),
@@ -567,7 +568,9 @@ fn tint(name: &str, properties: &Properties) -> (u8, Option<[u8; 3]>) {
             (0, Some([(age * 32) as u8, (255 - age * 8) as u8, (age * 4) as u8]))
         }
         "water_cauldron" => (3, None),
-        _ if name.ends_with("leaves") || name == "vine" => (2, None),
+        "oak_leaves" | "jungle_leaves" | "acacia_leaves" | "dark_oak_leaves" | "mangrove_leaves" | "vine" => (2, None),
+        // The dry leaves of a forest; other biomes' differ little.
+        "leaf_litter" => (0, Some([163, 109, 70])),
         "grass_block" | "short_grass" | "tall_grass" | "fern" | "large_fern" | "potted_fern" | "bush" | "sugar_cane" | "pink_petals" | "wildflowers" => (1, None),
         // Others have a tint in their model that the game leaves white.
         _ => (0, None),
