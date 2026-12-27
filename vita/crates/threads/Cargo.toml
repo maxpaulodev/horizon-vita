@@ -1,0 +1,7 @@
+[package]
+name = "horizon-threads-console"
+description = "What horizon-world asks of horizon-threads, for a console that has neither its allocator nor its operating system"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+publish = false

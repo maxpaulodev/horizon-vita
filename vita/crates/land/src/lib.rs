@@ -1,0 +1,164 @@
+//! New land, as Minecraft makes it: Horizon's world generator (`horizon-world`) behind the few calls the client and
+//! the converter need. What it works from is a folder of tables computed from the player's own game (`tables`).
+use horizon_core::nbt::{Compound, Tag};
+use horizon_core::position::ChunkPos;
+use horizon_vita_core::blocks::{Blocks, split};
+use horizon_vita_core::format::{Column, Header, S, Section, Tint, index};
+use horizon_world::registry::{BlockRegistry, BlockStateId};
+use horizon_world::worldgen::generator::{GeneratorData, GeneratorWorker, OverworldGenerator, ProtoChunk};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+pub mod tables;
+
+pub const MIN_SECTION: i32 = -4;
+pub const SECTIONS: usize = 24;
+
+/// Whether a world has the heights new land comes in.
+pub fn fits(h: &Header) -> bool {
+    (h.min_section, h.sections as usize) == (MIN_SECTION, SECTIONS)
+}
+
+/// The loot table of a chest that nobody has opened yet.
+pub fn table(chest: &Compound) -> Option<String> {
+    let find = |key: &str| chest.get(&key.into());
+    let (Tag::String(id), Tag::String(table)) = (find("id")?, find("LootTable")?) else { return None };
+    let (id, table) = (id.to_string_lossy(), table.to_string_lossy());
+    matches!(bare(&id), "chest" | "trapped_chest" | "barrel").then(|| bare(&table).to_string())
+}
+fn bare(name: &str) -> &str {
+    name.strip_prefix("minecraft:").unwrap_or(name)
+}
+
+/// Everything new land is made from. Kept for as long as the game runs.
+pub struct Land {
+    generator: OverworldGenerator,
+    /// For each of the game's block states the world file's own number for it.
+    states: Vec<u16>,
+    /// Grass, leaves and water of each biome, by its number.
+    tints: Vec<Tint>,
+    /// States the world file has nothing for, with what stands in for them.
+    pub missing: Vec<String>,
+}
+
+/// The name a state goes by here: `block[a=b,c=d]`, properties in order.
+pub fn state_name(registry: &BlockRegistry, id: usize) -> String {
+    let s = registry.state(BlockStateId(id as u32)).expect("a registered state");
+    let name = s.name.strip_prefix("minecraft:").unwrap_or(&s.name);
+    let list: Vec<String> = s.properties.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    if list.is_empty() { name.into() } else { format!("{name}[{}]", list.join(",")) }
+}
+
+/// The tables, read.
+pub struct Source {
+    pub registry: &'static BlockRegistry,
+    data: Arc<GeneratorData>,
+}
+impl Source {
+    /// Takes seconds on a console.
+    pub fn read(root: &Path) -> Result<Self, String> {
+        let registry = tables::registry(root)?;
+        let data = GeneratorData::load(&root.join("worldgen"), registry).map_err(|e| e.to_string())?;
+        Ok(Self { registry, data })
+    }
+    pub fn biomes(&self) -> impl Iterator<Item = &str> {
+        self.data.biome_names().iter().map(|n| &**n)
+    }
+}
+
+impl Land {
+    /// Readies the generator for a seed. `tints` are each biome's grass, leaves and water, by its name.
+    pub fn new(source: &Source, blocks: &Blocks, tints: &tables::Tints, seed: i64) -> Result<Self, String> {
+        let Source { registry, data } = source;
+        let generator = OverworldGenerator::for_dimension(data.clone(), seed, "minecraft:normal", "minecraft:overworld").map_err(|e| e.to_string())?;
+        let mut missing = Vec::new();
+        // Every block's states in the world file, for one the generator has in a state the file has not.
+        let mut kin: HashMap<&str, Vec<(u16, Vec<&str>)>> = HashMap::new();
+        for (i, n) in blocks.names().enumerate().skip(1) {
+            let (block, properties) = split(n);
+            kin.entry(block).or_default().push((i as u16, properties.split(',').collect()));
+        }
+        let states = (0..registry.len()).map(|i| {
+            let name = state_name(registry, i);
+            let block = name.split('[').next().unwrap_or("");
+            if matches!(block, "air" | "cave_air" | "void_air" | "structure_void" | "light" | "barrier") {
+                return 0;
+            }
+            let like = || {
+                let own: Vec<&str> = split(&name).1.split(',').collect();
+                kin.get(block)?.iter().max_by_key(|k| k.1.iter().filter(|p| own.contains(p)).count()).map(|k| k.0)
+            };
+            blocks.exactly(&name).or_else(like).unwrap_or_else(|| {
+                if missing.last().is_none_or(|m| m != block) {
+                    missing.push(block.to_string());
+                }
+                0
+            })
+        }).collect();
+        let tints = source.biomes().map(|n| tints.get(n).copied().unwrap_or(tables::PLAINS)).collect();
+        Ok(Self { states, tints, generator, missing })
+    }
+    /// Where a new player starts: a column of the ground Minecraft would choose.
+    pub fn spawn(&self) -> Result<[i32; 2], String> {
+        self.generator.spawn_position().map_err(|e| e.to_string())
+    }
+    /// One for each thread that makes land.
+    pub fn maker(self: &Arc<Self>) -> Maker {
+        Maker { worker: self.generator.worker(), land: self.clone() }
+    }
+}
+
+/// A chunk of bare ground: rock, water and caves, before anything stands on it.
+pub struct Ground(ProtoChunk);
+impl Ground {
+    /// The game's own numbers of all its blocks, some of them more than once.
+    pub fn states(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..SECTIONS).filter_map(|i| self.0.terrain.section(i)).flat_map(|s| (0..4096).map(|j| s.get(j).map_or(0, |id| id.0)))
+    }
+}
+
+pub struct Maker {
+    land: Arc<Land>,
+    worker: GeneratorWorker,
+}
+impl Maker {
+    pub fn ground(&mut self, x: i32, z: i32) -> Result<Ground, String> {
+        self.worker.generate_proto(ChunkPos::new(x, z)).map(Ground).map_err(|e| e.to_string())
+    }
+    /// Ores, trees, plants and buildings for the middle of nine chunks, z first; some reach into its neighbours.
+    pub fn furnish(&mut self, nine: [Ground; 9]) -> [Ground; 9] {
+        let mut nine = nine.map(|g| g.0);
+        // What one chunk cannot have is no reason to go without the rest.
+        let _ = self.worker.decorate(&mut nine);
+        nine.map(Ground)
+    }
+    /// The finished chunk in this client's form, still without light.
+    pub fn column(&self, g: &Ground) -> Column {
+        let (chunk, at) = (&g.0, g.0.position());
+        let top = (0..256).map(|i| chunk.surface_height(at.x * 16 + i % 16, at.z * 16 + i / 16)).max().unwrap_or(0);
+        let high = ((top - MIN_SECTION * 16 + 15) / 16).clamp(0, SECTIONS as i32) as usize;
+        let mut sections: Vec<Option<Section>> = Vec::with_capacity(SECTIONS);
+        for i in 0..SECTIONS {
+            let from = chunk.terrain.section(i).filter(|_| i < high);
+            sections.push(from.map(|from| {
+                let mut s = Section::new(0);
+                for (j, b) in s.blocks.iter_mut().enumerate() {
+                    // Both are numbered by height, then z, then x.
+                    *b = from.get(j).map_or(0, |id| self.land.states[id.0 as usize]);
+                }
+                s
+            }));
+        }
+        debug_assert_eq!(index(1, 2, 3), 2 << 8 | 3 << 4 | 1);
+        let tints = std::array::from_fn(|i| {
+            let (x, z) = (at.x * 16 + i as i32 % 4 * 4 + 2, at.z * 16 + i as i32 / 4 * 4 + 2);
+            let biome = chunk.biome_id_at(x, chunk.surface_height(x, z), z);
+            self.land.tints.get(biome.0 as usize).copied().unwrap_or(tables::PLAINS)
+        });
+        debug_assert_eq!(S, 16);
+        let loot = chunk.block_entities.iter().filter_map(|(at, data)| Some((*at, table(data)?))).collect();
+        Column { x: at.x, z: at.z, sections, tints, loot }
+    }
+}
+

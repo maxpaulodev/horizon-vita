@@ -46,6 +46,7 @@ pub mod fluid_predicate;
 pub mod fungus;
 pub mod generator;
 mod generator_blocks;
+pub use generator_blocks::tables_to_travel;
 pub(crate) mod generator_decoration;
 mod generator_structures;
 mod mapped_noise;

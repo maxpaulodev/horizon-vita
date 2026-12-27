@@ -8,10 +8,11 @@ use vitasdk_sys::*;
 // Links the C functions Rust's standard library expects and the console lacks.
 use vita_newlib_shims as _;
 
-/// 128 MiB for Rust: eight chunks of blocks and what the workers build. vitaGL takes most of the rest.
+/// 192 MiB for Rust: eight chunks of blocks take 64, new land up to 80 more. vitaGL takes most of the rest, which is
+/// enough because the package asks for the larger share a game can have (`ATTRIBUTE2`).
 #[used]
 #[unsafe(export_name = "_newlib_heap_size_user")]
-pub static HEAP: u32 = 128 << 20;
+pub static HEAP: u32 = 192 << 20;
 #[used]
 #[unsafe(export_name = "sceUserMainThreadStackSize")]
 pub static STACK: u32 = 1 << 20;
@@ -104,7 +105,14 @@ pub fn pin_worker(i: usize) {
     unsafe {
         let mask = [SCE_KERNEL_CPU_MASK_USER_1, SCE_KERNEL_CPU_MASK_USER_2][i & 1];
         sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), mask as c_int);
+        // What threads get unless told otherwise; lower goes first.
+        sceKernelChangeThreadPriority(sceKernelGetThreadId(), 160);
     }
+}
+/// The land's makers share the workers' cores and step back whenever those have something to do.
+pub fn pin_maker(i: usize) {
+    pin_worker(i);
+    unsafe { sceKernelChangeThreadPriority(sceKernelGetThreadId(), 180) };
 }
 
 fn read_touch() -> Option<[f32; 2]> {
@@ -160,7 +168,7 @@ fn message(text: &str) {
         if sceMsgDialogInit(&p) < 0 {
             return;
         }
-        while sceMsgDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING as _ {
+        while sceMsgDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING as u32 {
             crate::gl::glClearColor(0.06, 0.08, 0.12, 1.0);
             crate::gl::glClear(crate::gl::COLOR_AND_DEPTH);
             vglSwapBuffers(1);
@@ -181,7 +189,8 @@ pub fn run() {
         scePowerSetGpuClockFrequency(222);
         scePowerSetGpuXbarClockFrequency(166);
         sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_0 as c_int);
-        vglInitExtended(0, 960, 544, 12 << 20, 0);
+        // What it leaves alone: the threads' stacks, up to nine megabytes while the land's tables are read.
+        vglInitExtended(0, 960, 544, 24 << 20, 0);
         // vitaGL has looked in ur0: by now; some consoles keep the compiler here.
         if shark_init(c"ux0:data/libshacccg.suprx".as_ptr()) < 0 {
             message("libshacccg.suprx was not found.\n\nInstall it with the ShaRKBR33D app, then start Horizon Vita again.");

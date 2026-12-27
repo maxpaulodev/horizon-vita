@@ -13,6 +13,10 @@ impl Frustum {
         let add = |a: [f32; 4], b: [f32; 4], s: f32| std::array::from_fn(|i| a[i] + b[i] * s);
         Self([add(w, x, 1.0), add(w, x, -1.0), add(w, y, 1.0), add(w, y, -1.0), add(w, z, 1.0)])
     }
+    /// One that sees all around.
+    pub fn everywhere() -> Self {
+        Self([[0.0, 0.0, 0.0, 1.0]; 5])
+    }
     /// Whether a box from `min`, `size` along each edge, may be in view.
     pub fn sees(&self, min: Vec3, size: f32) -> bool {
         self.0.iter().all(|p| {

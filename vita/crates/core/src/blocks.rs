@@ -171,6 +171,8 @@ pub struct Blocks {
     pub items: Vec<u16>,
     /// `Info::lives` of each state, close together: asked for hundreds of blocks a tick.
     pub lives: Vec<bool>,
+    /// The state each is shown as when it is an item: some have a shape for that alone.
+    shows: Vec<u16>,
     /// Water by amount: `[0]` falling, 1..=7 flowing, 8 the source. 0 where the world file lacks them.
     pub water: [u16; 9],
     pub lava: [u16; 9],
@@ -233,6 +235,8 @@ fn hardness(n: &str) -> (f32, Tool, bool, Material) {
     (1.5, Pickaxe, true, M::Stone)
 }
 
+/// Before the name of a block: its shape as an item, no block of the world.
+pub const ITEM: &str = "item:";
 /// Small things without rules of their own that lie on the ground.
 const FLOOR: [&str; 13] = ["rail", "mushroom", "petals", "wildflowers", "leaf_litter", "roots", "sprouts", "redstone_wire", "pressure_plate", "repeater", "comparator", "nether_wart", "flower"];
 
@@ -271,6 +275,9 @@ impl Blocks {
         let mut best: HashMap<&str, (i32, u16)> = HashMap::new();
         for (i, s) in states.iter().enumerate().skip(1) {
             let (block, properties) = split(&s.name);
+            if block.starts_with(ITEM) {
+                continue;
+            }
             let half = ["piston_head", "_head", "_skull", "_banner"].iter().any(|e| block.ends_with(e)) || (block.contains("wall_") && !block.ends_with("_wall")) || matches!(info[i].kind, Kind::Crop | Kind::Stem | Kind::Berry | Kind::Fire) || matches!(block, "tall_seagrass" | "kelp_plant" | "piston_head");
             if info[i].fluid || half || s.quads.is_empty() || block.is_empty() {
                 continue;
@@ -291,8 +298,9 @@ impl Blocks {
         let (water, lava) = (fluid("water"), fluid("lava"));
         let named = |n: &str| best.get(n).map_or(0, |b| b.1);
         let (dirt, grass) = (named("dirt"), named("grass_block"));
+        let shows = (0..info.len()).map(|i| ids.get(&format!("{ITEM}{}", info[i].block)).copied().unwrap_or(i as u16)).collect();
         let lives = info.iter().map(|i| i.lives).collect();
-        Self { lives, info, names: states.iter().map(|s| s.name.clone()).collect(), ids, by_block: best.iter().map(|b| (b.0.to_string(), b.1.1)).collect(), items, water, lava, dirt, grass }
+        Self { shows, lives, info, names: states.iter().map(|s| s.name.clone()).collect(), ids, by_block: best.iter().map(|b| (b.0.to_string(), b.1.1)).collect(), items, water, lava, dirt, grass }
     }
     pub fn get(&self, id: u16) -> &Info {
         &self.info[id as usize]
@@ -300,6 +308,13 @@ impl Blocks {
     /// The state with this name, properties and all; the bare name of a block is its item.
     pub fn state(&self, name: &str) -> Option<u16> {
         self.ids.get(&plain(name)).copied().or_else(|| self.item(name))
+    }
+    /// The very state, and none for it where the world file lacks it.
+    pub fn exactly(&self, name: &str) -> Option<u16> {
+        self.ids.get(&plain(name)).copied()
+    }
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(String::as_str)
     }
     /// The item state of a block called `block`.
     pub fn item(&self, block: &str) -> Option<u16> {
@@ -317,15 +332,9 @@ impl Blocks {
         let list: Vec<String> = all.iter().map(|(k, v)| format!("{k}={v}")).collect();
         self.state(&if list.is_empty() { block.to_string() } else { format!("{block}[{}]", list.join(",")) })
     }
-    /// The state a block is shown as when it is an item: its front forward, a piece of fence with its rails.
+    /// The state a block is shown as in the hand, on the ground and on the screen.
     pub fn shown(&self, item: u16) -> u16 {
-        let to: &[(&str, &str)] = match self.get(item).kind {
-            Kind::Fence(_) => &[("east", "true"), ("west", "true")],
-            Kind::Wall => &[("east", "low"), ("west", "low")],
-            Kind::Chest | Kind::Furnace(_) | Kind::Cutter | Kind::Plain => &[("facing", "south")],
-            _ => return item,
-        };
-        if to[0].0 == "facing" && self.property(item, "facing").is_none() { item } else { self.alter(item, to).unwrap_or(item) }
+        self.shows[item as usize]
     }
     /// What breaking a state gives, by the game's own table; `None` where there is none.
     pub fn loot(&self, id: u16, shears: bool, r: &mut crate::random::Random) -> Option<Vec<(String, u8)>> {
@@ -431,6 +440,10 @@ pub trait World {
 pub trait Land: World {
     fn set(&mut self, x: i32, y: i32, z: i32, id: u16) -> bool;
     fn world(&self) -> &dyn World;
+    /// The table of a chest that nobody has opened, which it gives once.
+    fn unlock(&mut self, _at: [i32; 3]) -> Option<String> {
+        None
+    }
     /// The full name of a state, properties and all.
     fn name(&self, id: u16) -> String {
         self.blocks().names[id as usize].clone()

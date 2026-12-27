@@ -1,6 +1,10 @@
 //! Vanilla-compatible world data for Horizon. This crate does not run gameplay.
 #![forbid(unsafe_code)]
 
+// A console has no operating system for horizon-threads to call: this stands in for it.
+#[cfg(target_arch = "arm")]
+extern crate horizon_threads_console as horizon_threads;
+
 pub mod active_effect_tick;
 pub mod active_effects;
 pub mod attribute_health;

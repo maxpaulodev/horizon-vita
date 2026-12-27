@@ -3,6 +3,7 @@ uniform mat4 viewproj;
 uniform vec3 origin;
 uniform vec2 fog;
 uniform float sky;
+uniform float bright;
 attribute vec3 aPosition;
 attribute float aLight;
 attribute vec2 aTexcoord;
@@ -19,5 +20,8 @@ void main() {
 	float day = curve(s * 0.00833333) * sky;
 	float lamp = curve(b * 0.00833333);
 	vec3 light = clamp(vec3(0.04, 0.04, 0.05) + day + lamp * vec3(1.0, 0.86, 0.66), 0.0, 1.0);
+	vec3 dim = 1.0 - light;
+	dim *= dim;
+	light = mix(light, 1.0 - dim * dim, bright);
 	vColor = vec4(aColor.rgb * light, clamp((length(p.xz) - fog.x) * fog.y, 0.0, 1.0));
 }

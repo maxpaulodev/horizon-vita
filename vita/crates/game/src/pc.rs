@@ -49,6 +49,7 @@ unsafe impl GlobalAlloc for Counted {
 static MEMORY: Counted = Counted;
 
 pub fn pin_worker(_: usize) {}
+pub fn pin_maker(_: usize) {}
 pub fn vsync(_: bool) {}
 pub fn log(text: &str) {
     eprintln!("{text}");
@@ -167,7 +168,15 @@ pub fn run() {
         app.frame(&Pad::default(), 0.001, 0.0);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    eprintln!("settled in {:.2?}", begin.elapsed());
+    // What the first look asks for comes after it.
+    for _ in 0..3 {
+        app.frame(&Pad::default(), 0.001, 0.0);
+        while !app.settled() {
+            app.frame(&Pad::default(), 0.001, 0.0);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    eprintln!("settled in {:.2?}, {:.1} MB of terrain", begin.elapsed(), app.render.weight() as f32 / 1e6);
     if let Some(item) = text("--hold") {
         let item = horizon_vita_core::items::by_name(&app.blocks, item).expect("no such item");
         app.sim.inventory.pick(item);

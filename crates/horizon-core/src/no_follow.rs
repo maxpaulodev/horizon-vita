@@ -13,9 +13,9 @@ use std::path::Path;
 /// `options` opened at `path`, failing instead of following when `path` itself is a symbolic link
 /// (on Windows, any reparse point: a symlink or a junction). Folders above `path` are followed.
 pub fn open(options: &OpenOptions, path: &Path) -> io::Result<File> {
-    #[cfg(any(unix, windows))]
+    #[cfg(any(all(unix, not(target_os = "vita")), windows))]
     let mut options = options.clone();
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "vita")))]
     {
         use std::os::unix::fs::OpenOptionsExt;
         // An open that would go through a link fails with ELOOP; a missing file is created at
@@ -35,7 +35,7 @@ pub fn open(options: &OpenOptions, path: &Path) -> io::Result<File> {
         }
         Ok(file)
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(any(all(unix, not(target_os = "vita")), windows)))]
     {
         if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
             return Err(linked(path));
@@ -140,7 +140,7 @@ fn linked(path: &Path) -> io::Error {
     )
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "vita")))]
 fn link_error(path: &Path, error: io::Error) -> io::Error {
     if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
         linked(path)

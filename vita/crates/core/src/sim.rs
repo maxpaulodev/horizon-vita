@@ -382,6 +382,9 @@ impl Sim {
             return;
         }
         let old = land.block(p[0], p[1], p[2]).unwrap_or(0);
+        if land.blocks().get(old).kind == Kind::Chest && land.blocks().get(old).block != land.blocks().get(id).block {
+            self.unlock(land, p);
+        }
         if land.set(p[0], p[1], p[2], id) {
             self.stir(p);
             // A chest or a furnace that is gone lets go of what it held; one that only lights up does not.

@@ -3657,6 +3657,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-threads-console"
+version = "0.1.0"
+
+[[package]]
 name = "horizon-world"
 version = "0.1.0"
 dependencies = [
@@ -3668,6 +3672,7 @@ dependencies = [
  "horizon-mod-api-macros",
  "horizon-simd",
  "horizon-threads",
+ "horizon-threads-console",
  "indexmap",
  "libm",
  "log",

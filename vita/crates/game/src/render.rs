@@ -30,11 +30,23 @@ macro_rules! shader {
 struct Section {
     buffer: u32,
     starts: [u32; GROUPS + 1],
+    /// The frame it was last looked for, where no sky shines.
+    seen: u32,
 }
 struct Meshed {
     sections: Vec<Option<Section>>,
     links: Vec<Links>,
+    /// A bit for each section without the sky's light, and for those whose faces are not here.
+    dark: u64,
+    held: u64,
 }
+/// Frames a dark section is kept after it was last in sight, and how often that is looked into.
+const KEEP: u32 = 900;
+const SWEEP: u32 = 128;
+/// Blocks from the eye beyond which plants and the like are left out.
+const PLANTS: f32 = 96.0;
+/// Columns around the eye whose dark sections are fetched before one turns to them.
+const NEAR: i32 = 4;
 
 struct Terrain {
     program: Program,
@@ -42,6 +54,7 @@ struct Terrain {
     origin: i32,
     fog: i32,
     sky: i32,
+    bright: i32,
     fog_color: i32,
 }
 
@@ -80,6 +93,8 @@ pub struct Scene {
     pub radius: i32,
     /// 0 night, 1 day.
     pub daylight: f32,
+    /// How much the dark is lifted, 0 to 1.
+    pub bright: f32,
     /// In ticks, for the sun, the moon and the stars.
     pub time: f32,
     pub under_water: bool,
@@ -118,6 +133,13 @@ pub struct Renderer {
     columns: Map<Meshed>,
     uploads: VecDeque<(At, usize, Mesh)>,
     culler: Culler,
+    /// Looks all around, for what is held back.
+    scout: Culler,
+    /// Where it last looked from, and whether anything has changed since.
+    scouted: ([i32; 3], bool),
+    frame: u32,
+    /// Sections held back that somebody could see now.
+    pub wanted: Vec<(At, u64)>,
     min_section: i32,
     sections: i32,
 }
@@ -208,7 +230,7 @@ impl Renderer {
     pub fn new(h: &Header) -> Result<Self, String> {
         let terrain = |name: &str, define: &str| -> Result<Terrain, String> {
             let program = Program::new(name, shader!("terrain.vert"), &format!("{define}{}", shader!("terrain.frag")), &[c"aPosition", c"aLight", c"aTexcoord", c"aColor"])?;
-            Ok(Terrain { viewproj: program.uniform(c"viewproj"), origin: program.uniform(c"origin"), fog: program.uniform(c"fog"), sky: program.uniform(c"sky"), fog_color: program.uniform(c"fogColor"), program })
+            Ok(Terrain { viewproj: program.uniform(c"viewproj"), origin: program.uniform(c"origin"), fog: program.uniform(c"fog"), sky: program.uniform(c"sky"), bright: program.uniform(c"bright"), fog_color: program.uniform(c"fogColor"), program })
         };
         let passes = [terrain("terrain", "")?, terrain("plants", "#define CUTOUT\n")?, terrain("water", "#define WATER\n")?];
         let hud = Program::new("overlay", shader!("hud.vert"), shader!("hud.frag"), &[c"aPosition", c"aTexcoord", c"aColor"])?;
@@ -225,13 +247,15 @@ impl Renderer {
             glGenBuffers(1, &mut hud_buffer);
             glGenBuffers(6, moving_buffers.as_mut_ptr());
         }
-        Ok(Self { passes, hud, models, models_at, atlas, font, art, moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), late: Default::default(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), min_section: h.min_section, sections: h.sections as i32 })
+        Ok(Self { passes, hud, models, models_at, atlas, font, art, moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), late: Default::default(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), scout: Culler::default(), scouted: ([i32::MAX; 3], true), frame: 0, wanted: Vec::new(), min_section: h.min_section, sections: h.sections as i32 })
     }
 
     pub fn add(&mut self, at: At, meshes: Vec<Mesh>) {
         self.forget(at);
         let links = meshes.iter().map(|m| m.links).collect();
-        self.columns.insert(at, Meshed { sections: meshes.iter().map(|_| None).collect(), links });
+        let bits = |f: fn(&Mesh) -> bool| meshes.iter().enumerate().fold(0, |b, (i, m)| b | (f(m) as u64) << i);
+        self.columns.insert(at, Meshed { sections: meshes.iter().map(|_| None).collect(), links, dark: bits(|m| m.dark), held: bits(|m| m.held) });
+        self.scouted.1 = true;
         self.uploads.extend(meshes.into_iter().enumerate().filter(|(_, m)| !m.vertices.is_empty()).map(|(i, m)| (at, i, m)));
     }
     pub fn forget(&mut self, at: At) {
@@ -246,11 +270,19 @@ impl Renderer {
         for (i, mesh) in sections {
             self.uploads.retain(|u| (u.0, u.1) != (at, i));
             c.links[i] = mesh.links;
-            let new = (!mesh.vertices.is_empty()).then(|| Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts });
+            let bit = 1 << i;
+            c.held &= !bit;
+            c.dark = c.dark & !bit | if mesh.dark { bit } else { 0 };
+            self.scouted.1 = true;
+            let new = (!mesh.vertices.is_empty()).then(|| Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, seen: self.frame });
             if let Some(old) = std::mem::replace(&mut c.sections[i], new) {
                 unsafe { glDeleteBuffers(1, &old.buffer) };
             }
         }
+    }
+    /// Bytes of terrain on the GPU.
+    pub fn weight(&self) -> usize {
+        self.columns.values().flat_map(|c| &c.sections).flatten().map(|s| s.starts[GROUPS] as usize * 4 * size_of::<Vertex>()).sum()
     }
     pub fn uploading(&self) -> bool {
         !self.uploads.is_empty()
@@ -262,7 +294,42 @@ impl Renderer {
             let Some((at, i, mesh)) = self.uploads.pop_front() else { return };
             sent += mesh.vertices.len() * size_of::<Vertex>();
             if let Some(c) = self.columns.get_mut(&at) {
-                c.sections[i] = Some(Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts });
+                c.sections[i] = Some(Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, seen: self.frame });
+            }
+        }
+    }
+    /// Asks for dark sections that are in sight or about to be, and lets go of those that have long not been.
+    fn tend(&mut self, eye: Vec3) {
+        self.frame += 1;
+        let place = eye.map(|v| (v / 16.0).floor() as i32);
+        if place != self.scouted.0 || (self.scouted.1 && self.frame.is_multiple_of(32)) {
+            self.scouted = (place, false);
+            let (lo, columns) = (self.min_section, &self.columns);
+            self.scout.run(eye, &Frustum::everywhere(), NEAR, (lo, lo + self.sections), |x, y, z| columns.get(&(x, z)).map(|c| c.links[(y - lo) as usize]));
+        } else {
+            self.scout.seen.clear();
+        }
+        for v in self.culler.seen.iter().chain(&self.scout.seen) {
+            let Some(c) = self.columns.get_mut(&(v.x, v.z)) else { continue };
+            let i = (v.y - self.min_section) as usize;
+            if c.dark >> i & 1 == 0 {
+                continue;
+            }
+            if c.held >> i & 1 != 0 {
+                c.held &= !(1 << i);
+                self.wanted.push(((v.x, v.z), 1 << i));
+            } else if let Some(s) = &mut c.sections[i] {
+                s.seen = self.frame;
+            }
+        }
+        if self.frame.is_multiple_of(SWEEP) {
+            for c in self.columns.values_mut() {
+                for (i, s) in c.sections.iter_mut().enumerate().filter(|(i, _)| c.dark >> i & 1 != 0) {
+                    if let Some(old) = s.take_if(|s| self.frame - s.seen > KEEP) {
+                        unsafe { glDeleteBuffers(1, &old.buffer) };
+                        c.held |= 1 << i;
+                    }
+                }
             }
         }
     }
@@ -321,6 +388,7 @@ impl Renderer {
         let columns = &self.columns;
         self.culler.run(whole, &Frustum::new(&m), s.radius, (lo, lo + n), |x, y, z| columns.get(&(x, z)).map(|c| c.links[(y - lo) as usize]));
         self.culler.within(whole, fog.0 + 1.0 / fog.1);
+        self.tend(whole);
         let mut stats = Stats { sections: self.culler.seen.len() as u32, ..Default::default() };
         unsafe {
             glViewport(0, 0, WIDTH, HEIGHT);
@@ -363,6 +431,7 @@ impl Renderer {
                 glUniformMatrix4fv(t.viewproj, 1, 0, m.as_ptr());
                 glUniform2f(t.fog, fog.0, fog.1);
                 glUniform1f(t.sky, s.daylight);
+                glUniform1f(t.bright, s.bright);
                 glUniform3f(t.fog_color, color[0], color[1], color[2]);
                 if pass == 2 {
                     // Mobs and things before the water they may stand in.
@@ -391,7 +460,9 @@ impl Renderer {
                             // From high above, far grass is a few pixels of green on green, and dear: its holes keep
                             // the GPU from knowing early what is seen.
                             let d = horizon_vita_core::cull::corner([v.x, v.y, v.z], whole).map(|c| c + 8.0);
-                            let small = d[1] < -28.0 && math::dot(d, d) > 72.0 * 72.0;
+                            let far = math::dot(d, d);
+                            // Beyond that the haze has begun to take it anyway.
+                            let small = d[1] < -28.0 && far > 72.0 * 72.0 || far > PLANTS * PLANTS;
                             (g[if small { CUTOUT_GROUP } else { PLANT_GROUP }], g[TRANSLUCENT_GROUP])
                         }
                         _ => (g[TRANSLUCENT_GROUP], g[GROUPS]),

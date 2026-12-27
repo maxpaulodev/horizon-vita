@@ -1,12 +1,12 @@
 //! Makes `game.hvp` from the player's own game jar: the mobs' shapes and skins, items, hearts, font and the rest of
 //! what is no block. The file is the player's alone, as the jar is.
 use crate::classfile::Models;
-use crate::facts::{Data, bare, cookbook, facts, spoils};
+use crate::facts::{Data, bare, chests, cookbook, facts, spoils};
 use crate::java::{Order, building, picture};
 use horizon_assets::zip::Zip;
 use horizon_vita_core::blocks::{Kind, kind};
 use horizon_vita_core::mobs::Species;
-use horizon_vita_core::pack::{Cube, Layer, PICTURES, Pack, Part, Patch};
+use horizon_vita_core::pack::{View, Where, Cube, Layer, PICTURES, Pack, Part, Patch};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -197,10 +197,19 @@ pub fn build(jar: &Path) -> Result<Pack, String> {
             pack.items.push((name.into(), sheet.put(&picture)?));
         }
     }
+    for name in blocks.iter().chain(pack.items.iter().map(|i| &i.0)) {
+        let flat = look.flat(name).is_some();
+        let usual = [Where::Screen, Where::Hand, Where::Ground].map(|p| View::usual(p, !flat));
+        let seen = look.views(name, usual);
+        if seen != usual {
+            pack.views.push((name.clone(), seen));
+        }
+    }
     pack.facts = facts(&data, &blocks)?;
     let known: Vec<String> = blocks.iter().cloned().chain(pack.items.iter().map(|i| i.0.clone())).collect();
     let book = cookbook(&data, &known);
     (pack.sets, pack.recipes, pack.cooking) = (book.sets, book.recipes, book.cooking);
+    pack.chests = chests(&data);
     pack.spoils = Species::ALL.iter().map(|s| spoils(&data, if *s == Species::Puffer { "creeper" } else { s.name() })).collect();
 
     let font = read("font/ascii")?;
@@ -250,6 +259,33 @@ impl Look<'_> {
         }
         out.px.iter().any(|p| p[3] > 0).then_some(out)
     }
+    /// How the item is laid on the screen, in the hand and on the ground, where its model says.
+    fn views(&self, name: &str, usual: [View; 3]) -> [View; 3] {
+        let item = self.data.json(&format!("assets/minecraft/items/{name}.json"));
+        let Some(first) = shape(&item["model"]) else { return usual };
+        let mut out = usual;
+        for (i, (view, place)) in out.iter_mut().zip(["gui", "firstperson_righthand", "ground"]).enumerate() {
+            let mut at = bare(first).to_string();
+            loop {
+                let model = self.data.json(&format!("assets/minecraft/models/{at}.json"));
+                let d = &model["display"][place];
+                if d.is_object() {
+                    let three = |k: &str, or: f64| -> [f32; 3] { std::array::from_fn(|i| d[k][i].as_f64().unwrap_or(or) as f32) };
+                    *view = View { turn: three("rotation", 0.0), at: three("translation", 0.0), size: three("scale", 1.0)[0] };
+                    // Chests are drawn here as blocks that look north, by the game as models that look south.
+                    if name.ends_with("chest") && i < 2 {
+                        view.turn[1] += 180.0;
+                    }
+                    break;
+                }
+                match model["parent"].as_str() {
+                    Some(p) => at = bare(p).to_string(),
+                    None => break,
+                }
+            }
+        }
+        out
+    }
     fn tint(&self, tint: &serde_json::Value) -> [u8; 3] {
         if let Some(v) = tint["value"].as_i64().or_else(|| tint["default"].as_i64()) {
             [(v >> 16) as u8, (v >> 8) as u8, v as u8]
@@ -260,6 +296,13 @@ impl Look<'_> {
             [255; 3]
         }
     }
+}
+/// The model that says how an item is laid, special ones included.
+fn shape(v: &serde_json::Value) -> Option<&str> {
+    if v.is_null() {
+        return None;
+    }
+    v["base"].as_str().or_else(|| v["model"].as_str()).or_else(|| ["fallback", "on_false"].iter().find_map(|k| shape(&v[*k]))).or_else(|| shape(&v["models"][0]))
 }
 /// The model an item has when nothing is special about it.
 fn plain_model(v: &serde_json::Value) -> Option<&serde_json::Value> {

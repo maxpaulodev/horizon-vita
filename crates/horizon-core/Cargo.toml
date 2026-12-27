@@ -19,7 +19,7 @@ serde_json = { version = "1.0.151", features = ["raw_value"] }
 serde = { version = "1", features = ["derive"] }
 unicode_names2 = "=2.0.0"
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(all(unix, not(target_os = "vita")))'.dependencies]
 # `no_follow::open`: O_NOFOLLOW and ELOOP for the target. `settings_file::write`: fsync.
 rustix = { version = "1.1.6", features = ["fs"] }
 

@@ -2,6 +2,7 @@
 //! a slot does is `AbstractContainerMenu.clicked`; places are the game's own, in pixels of its pictures.
 use crate::blocks::Blocks;
 use crate::items::{self, ARMOR, BAR, Inventory, SLOTS, Stack, Thing, most};
+use crate::random::Random;
 use crate::recipes::{Recipes, left_over};
 use std::collections::BTreeMap;
 
@@ -21,6 +22,28 @@ pub struct Store {
 impl Store {
     pub fn new(furnace: bool, size: usize) -> Self {
         Self { furnace, items: vec![Stack::default(); size], ..Default::default() }
+    }
+    /// Spreads things over the free slots, some of them divided. `LootTable.fill`.
+    pub fn scatter(&mut self, mut things: Vec<Stack>, r: &mut Random) {
+        let mut free: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].empty()).collect();
+        while things.len() < free.len() {
+            let many: Vec<usize> = (0..things.len()).filter(|&i| things[i].count > 1).collect();
+            // About half of the heaps stay whole.
+            if many.is_empty() || r.int(3) == 0 {
+                break;
+            }
+            let i = many[r.int(many.len() as i32) as usize];
+            let part = 1 + r.int(things[i].count as i32 / 2) as u8;
+            things[i].count -= part;
+            things.push(Stack { count: part, ..things[i] });
+        }
+        for t in things {
+            if free.is_empty() {
+                return;
+            }
+            let slot = free.swap_remove(r.int(free.len() as i32) as usize);
+            self.items[slot] = t;
+        }
     }
 }
 
@@ -316,6 +339,17 @@ mod tests {
         r.cook[0].insert(id("cobblestone"), (Stack::new(id("stone"), 1), 200));
         r.cut.push((id("stone"), Stack::new(id("oak_slab"), 2)));
         r
+    }
+    #[test]
+    fn scattered_things_are_all_there() {
+        let mut r = Random::new(8);
+        for _ in 0..50 {
+            let mut s = Store::new(false, 27);
+            s.items[3] = Stack::new(1, 7);
+            s.scatter(vec![Stack::new(5, 40), Stack::new(6, 1), Stack::new(7, 3)], &mut r);
+            let count = |item| s.items.iter().filter(|s| !s.empty() && s.item == item).map(|s| s.count as i32).sum::<i32>();
+            assert_eq!((count(5), count(6), count(7), s.items[3]), (40, 1, 3, Stack::new(1, 7)));
+        }
     }
     #[test]
     fn planks_laid_on_the_grid_become_a_table() {

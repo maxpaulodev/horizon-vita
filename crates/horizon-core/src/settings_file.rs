@@ -147,9 +147,9 @@ fn write_synced(mut file: File, text: &str) -> io::Result<()> {
     file.write_all(text.as_bytes())?;
     file.set_len(text.len() as u64)?;
     // On a Mac `sync_all` also empties the drive's own cache: 20 ms a file, on the game's thread.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "vita")))]
     rustix::fs::fsync(&file)?;
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, not(target_os = "vita"))))]
     file.sync_all()?;
     Ok(())
 }

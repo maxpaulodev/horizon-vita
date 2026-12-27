@@ -31,12 +31,14 @@ pub enum Entry {
     First(When, Vec<Entry>),
     /// All of a table.
     Table(When, Vec<Pool>),
+    Nothing,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pool {
     pub when: When,
     pub rolls: Count,
-    pub entries: Vec<Entry>,
+    /// Each with how often it comes up beside the others.
+    pub entries: Vec<(u16, Entry)>,
 }
 
 pub struct Case<'a> {
@@ -143,6 +145,7 @@ impl Count {
 impl Entry {
     fn give(&self, c: &Case, r: &mut Random, out: &mut Vec<(String, u8)>) -> bool {
         match self {
+            Self::Nothing => true,
             Self::Item { name, when, counts, smelts } => {
                 if !when.holds(c, r) {
                     return false;
@@ -194,6 +197,7 @@ impl Entry {
                 w.write(o);
                 write(pools, o);
             }
+            Self::Nothing => o.u8(4),
         }
     }
     fn read(i: &mut In, deep: u8) -> io::Result<Self> {
@@ -207,6 +211,7 @@ impl Entry {
             },
             2 => Self::First(When::read(i, deep)?, (0..i.u8()?).map(|_| Self::read(i, deep)).collect::<io::Result<_>>()?),
             3 => Self::Table(When::read(i, deep)?, read_deep(i, deep)?),
+            4 => Self::Nothing,
             _ => return Err(bad("unknown loot entry")),
         })
     }
@@ -217,14 +222,17 @@ pub(crate) fn write(pools: &[Pool], o: &mut Out) {
         p.when.write(o);
         p.rolls.write(o);
         o.u8(p.entries.len() as u8);
-        p.entries.iter().for_each(|e| e.write(o));
+        for (weight, e) in &p.entries {
+            o.u16(*weight);
+            e.write(o);
+        }
     }
 }
 pub(crate) fn read(i: &mut In) -> io::Result<Vec<Pool>> {
     read_deep(i, 12)
 }
 fn read_deep(i: &mut In, deep: u8) -> io::Result<Vec<Pool>> {
-    (0..i.u8()?).map(|_| Ok(Pool { when: When::read(i, deep)?, rolls: Count::read(i)?, entries: (0..i.u8()?).map(|_| Entry::read(i, deep)).collect::<io::Result<_>>()? })).collect()
+    (0..i.u8()?).map(|_| Ok(Pool { when: When::read(i, deep)?, rolls: Count::read(i)?, entries: (0..i.u8()?).map(|_| Ok((i.u16()?, Entry::read(i, deep)?))).collect::<io::Result<_>>()? })).collect()
 }
 /// Names and counts of what comes out.
 pub fn roll(pools: &[Pool], c: &Case, r: &mut Random) -> Vec<(String, u8)> {
@@ -234,8 +242,13 @@ pub fn roll(pools: &[Pool], c: &Case, r: &mut Random) -> Vec<(String, u8)> {
             continue;
         }
         for _ in 0..p.rolls.roll(r) {
-            let i = if p.entries.len() > 1 { r.int(p.entries.len() as i32) as usize } else { 0 };
-            p.entries[i].give(c, r, &mut out);
+            let all: i32 = p.entries.iter().map(|e| e.0 as i32).sum();
+            let mut at = if p.entries.len() > 1 { r.int(all.max(1)) } else { 0 };
+            let one = p.entries.iter().find(|e| {
+                at -= e.0 as i32;
+                at < 0
+            });
+            one.unwrap_or(&p.entries[0]).1.give(c, r, &mut out);
         }
     }
     out
@@ -249,8 +262,8 @@ mod tests {
         let item = |name: &str, when, counts| Entry::Item { name: name.into(), when, counts, smelts: false };
         let ripe = || When::Is(vec![("age".into(), "7".into())]);
         let table = vec![
-            Pool { when: When::Always, rolls: Count::Between(1.0, 1.0), entries: vec![Entry::First(When::Always, vec![item("wheat", ripe(), vec![]), item("wheat_seeds", When::Always, vec![])])] },
-            Pool { when: ripe(), rolls: Count::Between(1.0, 1.0), entries: vec![item("wheat_seeds", When::Always, vec![(When::Always, true, Count::Tries(3, 0.57))])] },
+            Pool { when: When::Always, rolls: Count::Between(1.0, 1.0), entries: vec![(1, Entry::First(When::Always, vec![item("wheat", ripe(), vec![]), item("wheat_seeds", When::Always, vec![])]))] },
+            Pool { when: ripe(), rolls: Count::Between(1.0, 1.0), entries: vec![(1, item("wheat_seeds", When::Always, vec![(When::Always, true, Count::Tries(3, 0.57))]))] },
         ];
         // As it comes back from a file.
         let mut o = Out(Vec::new());
@@ -266,5 +279,17 @@ mod tests {
             assert!((1..=4).contains(&got[1].1));
         }
         assert!(read(&mut In(&o.0[..o.0.len() - 3])).is_err());
+    }
+    #[test]
+    fn rare_things_come_rarely() {
+        let item = |name: &str| Entry::Item { name: name.into(), when: When::Always, counts: vec![], smelts: false };
+        let table = [Pool { when: When::Always, rolls: Count::Between(1.0, 1.0), entries: vec![(15, item("bread")), (1, item("diamond")), (4, Entry::Nothing)] }];
+        let mut r = Random::new(3);
+        let mut seen = [0; 3];
+        for _ in 0..4000 {
+            let got = roll(&table, &Case { shears: false, is: &|_| None }, &mut r);
+            seen[got.first().map_or(2, |g| (g.0 == "diamond") as usize)] += 1;
+        }
+        assert!((2850..3150).contains(&seen[0]) && (140..270).contains(&seen[1]) && (680..920).contains(&seen[2]), "{seen:?}");
     }
 }

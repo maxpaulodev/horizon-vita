@@ -54,7 +54,7 @@ const BLOCK: u64 = 256 << 10;
 /// Blocks kept for the readers. A start loads several tables at once, each
 /// reading its own run of the file's name order, so a few blocks per reader
 /// stay warm while the whole cache stays small.
-const BLOCKS: usize = 16;
+const BLOCKS: usize = if cfg!(target_arch = "arm") { 4 } else { 16 };
 
 /// Whether `name` (from the root) is a file this holds: under its folders,
 /// and not a sound (hundreds of MB, read one at a time while playing).
@@ -203,7 +203,7 @@ impl PreparedFiles {
     fn open(root: &Path) -> io::Result<Option<Self>> {
         let path = root.join(FILE_NAME);
         // A mirror's link to another root's file.
-        if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Ok(None);
         }
         let mut file = File::open(&path)?;
@@ -227,10 +227,11 @@ impl PreparedFiles {
         let (written_root, rest) = index.split_at(pad(root_len) as usize);
         let (source, rest) = rest.split_at(pad(source_len) as usize);
         let (raw_entries, pool) = rest.split_at(index_len as usize);
-        if written_root[..root_len as usize]
-            != *fs::canonicalize(root)?.as_os_str().as_encoded_bytes()
-            || source[..source_len as usize] != *fs::read(root.join(SOURCE))?
-        {
+        // One made to be copied to another machine names no root.
+        let elsewhere = root_len != 0
+            && written_root[..root_len as usize]
+                != *fs::canonicalize(root)?.as_os_str().as_encoded_bytes();
+        if elsewhere || source[..source_len as usize] != *fs::read(root.join(SOURCE))? {
             return Ok(None);
         }
         let Ok(names) = std::str::from_utf8(&pool[..pool_len as usize]) else {
@@ -373,9 +374,18 @@ pub fn write(root: &Path) -> io::Result<()> {
 /// delays each file's first open, and scans several at once when several are
 /// asked for. The threads run at normal priority: not for a game being played.
 pub fn write_with_readers(root: &Path, readers: usize) -> io::Result<()> {
-    let source = fs::read(root.join(SOURCE))?;
     let canonical = fs::canonicalize(root)?;
-    let root_bytes = canonical.as_os_str().as_encoded_bytes();
+    write_for(root, readers, canonical.as_os_str().as_encoded_bytes())
+}
+
+/// [`write`], for a folder that is copied to another machine (a console) afterwards: it is read
+/// wherever its `horizon-resources.json` lies beside it.
+pub fn write_to_travel(root: &Path) -> io::Result<()> {
+    write_for(root, 1, b"")
+}
+
+fn write_for(root: &Path, readers: usize, root_bytes: &[u8]) -> io::Result<()> {
+    let source = fs::read(root.join(SOURCE))?;
     let mut files = Vec::new();
     for folder in FOLDERS {
         walk(&root.join(folder), folder, &mut files)?;
@@ -605,6 +615,26 @@ mod tests {
         assert!(other.exists());
         assert!(PreparedFiles::open(&root).unwrap().is_some());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// One made to travel is read in the folder it was copied to, and only with its source beside it.
+    #[test]
+    fn a_file_made_to_travel_is_read_elsewhere() {
+        let root = root("travel");
+        write_to_travel(&root).unwrap();
+        let there = std::env::temp_dir().join(format!("hz-prepared-there-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&there);
+        fs::create_dir_all(&there).unwrap();
+        for name in [FILE_NAME, SOURCE] {
+            fs::copy(root.join(name), there.join(name)).unwrap();
+        }
+        let files = PreparedFiles::open(&there).unwrap().unwrap();
+        let spine = "worldgen/structure/minecraft/fossil/spine_1.nbt";
+        assert_eq!(files.read(spine).unwrap().unwrap(), b"\x1f\x8b");
+        fs::write(there.join(SOURCE), b"{\"client_sha256\":\"b\"}").unwrap();
+        assert!(PreparedFiles::open(&there).unwrap().is_none());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&there).unwrap();
     }
 
     /// Several readers write the same file as one, past a batch's worth of files.

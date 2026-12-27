@@ -1,6 +1,7 @@
 //! The game around the rules: buttons, screens, the camera, what is drawn of all that moves, saving and the benchmark.
 //! The same on the console and in the PC preview.
 use crate::hud::{self, YELLOW};
+use crate::making::Recipe;
 use crate::platform::{self, Pad};
 use crate::render::{Renderer, Scene, Stats};
 use crate::store::Store;
@@ -11,12 +12,12 @@ use horizon_vita_core::blocks::{Blocks, World};
 use horizon_vita_core::clock;
 use horizon_vita_core::format::{self, Header, State};
 use horizon_vita_core::hand::{self, Sway};
-use horizon_vita_core::items::{BAR, Thing};
+use horizon_vita_core::items::{self, BAR, Thing};
 use horizon_vita_core::math::{self, Vec3};
 use horizon_vita_core::mesh::Models;
 use horizon_vita_core::mobs::Species;
 use horizon_vita_core::models::{self, Frame};
-use horizon_vita_core::pack::{self, Pack};
+use horizon_vita_core::pack::{self, Pack, View, Where};
 use horizon_vita_core::player::{Input, TICK};
 use horizon_vita_core::recipes::Recipes;
 use horizon_vita_core::sim::{Act, Sim, Speck};
@@ -53,12 +54,13 @@ pub enum Entry {
     Hour,
     Clock,
     Wild,
+    Bright,
     Volume,
     Numbers,
     Help,
     Bench,
 }
-pub const MENU: [Entry; 11] = [Entry::Resume, Entry::Mode, Entry::Fresh, Entry::Distance, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Volume, Entry::Numbers, Entry::Help, Entry::Bench];
+pub const MENU: [Entry; 12] = [Entry::Resume, Entry::Mode, Entry::Fresh, Entry::Distance, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Bright, Entry::Volume, Entry::Numbers, Entry::Help, Entry::Bench];
 
 pub struct App {
     pub header: Arc<Header>,
@@ -88,6 +90,8 @@ pub struct App {
     crouch: f32,
     sway: Sway,
     pub volume: u8,
+    /// Minecraft's brightness, in tenths.
+    pub bright: u8,
     mixer: Arc<Mutex<Mixer>>,
     since_save: f32,
     /// Seconds this frame's ticks took.
@@ -116,12 +120,17 @@ impl Meter {
     }
 }
 
-/// The scenes a benchmark plays, 15 seconds each, with vsync off.
-pub const SCENES: [&str; 4] = ["Turn on the spot", "Fly over, new land", "Look down from high", "Forty mobs around"];
+/// The scenes a benchmark plays, with vsync off. The last only where new land can be made.
+pub const SCENES: [&str; 5] = ["Turn on the spot", "Fly over", "Look down from high", "Forty mobs around", "Land made on the way"];
 const SCENE_TIME: f32 = 15.0;
+/// Seconds and place of the last: so far out that nobody has been there.
+const MAKING_TIME: f32 = 30.0;
+const FAR_OUT: f64 = 200_000.0;
 pub struct Bench {
     pub scene: usize,
     time: f32,
+    /// Columns made before the scene.
+    made: usize,
     start: [f64; 3],
     /// Frame time, what the last one took to prepare, what its ticks took, and what was drawn.
     frames: Vec<(f32, f32, f32, Stats)>,
@@ -131,13 +140,16 @@ pub struct Bench {
 }
 
 /// The colour of a light, as the terrain's shader makes it.
-fn glow((sky, block): (u8, u8), daylight: f32) -> Vec3 {
+fn glow((sky, block): (u8, u8), daylight: f32, bright: f32) -> Vec3 {
     let curve = |l: u8| {
         let l = l as f32 / 15.0;
         l / (4.0 - 3.0 * l)
     };
     let (day, lamp) = (curve(sky) * daylight, curve(block));
-    [0.04 + day + lamp, 0.04 + day + lamp * 0.86, 0.05 + day + lamp * 0.66].map(|v| v.min(1.0))
+    [0.04 + day + lamp, 0.04 + day + lamp * 0.86, 0.05 + day + lamp * 0.66].map(|v| {
+        let v = v.min(1.0);
+        v + (1.0 - (1.0 - v).powi(4) - v) * bright
+    })
 }
 
 impl App {
@@ -161,12 +173,15 @@ impl App {
         let render = Renderer::new(&header)?;
         // The states' shapes are kept once, with the models; everyone else goes by their names.
         let blocks = Arc::new(Blocks::new(&header.states));
+        let optics = header.states.iter().map(|s| (s.opacity, s.glow)).collect();
         let names = header.states.iter().map(|s| State { name: s.name.clone(), ..Default::default() }).collect();
-        let models = Arc::new(Models::new(header.states, header.atlas_size as usize));
+        let models = Arc::new(Models::new(header.states, header.atlas_size as usize, header.greens.clone()));
         let header = Arc::new(Header { atlas: Vec::new(), states: names, ..header });
         // Without a place to save one can still play.
         let store = Store::open(&platform::folder(), &header, blocks.clone()).map_err(|e| platform::log(&format!("no saving: {e}"))).ok();
-        let stream = Stream::new(&path, header.clone(), models.clone(), blocks.clone(), store).map_err(|e| e.to_string())?;
+        let tables = std::path::Path::new(&platform::folder()).join("land");
+        let land = header.seed.filter(|_| horizon_vita_land::fits(&header) && horizon_vita_land::tables::there(&tables)).map(|seed| Recipe { tables, seed, blocks: blocks.clone(), optics });
+        let stream = Stream::new(&path, header.clone(), models.clone(), blocks.clone(), store, land).map_err(|e| e.to_string())?;
         let mut sim = Sim::new(header.spawn.map(f64::from), header.yaw);
         if stream.saved_games().iter().any(|t| sim.load(&blocks, t).is_some()) {
             platform::log("start: saved game");
@@ -202,6 +217,7 @@ impl App {
             crouch: 0.0,
             sway: Sway::default(),
             volume: 7,
+            bright: 5,
             mixer,
             since_save: 0.0,
             ticking: 0.0,
@@ -220,13 +236,14 @@ impl App {
             match key {
                 "radius" => self.radius = v.clamp(MIN_RADIUS, MAX_RADIUS),
                 "volume" => self.volume = v.clamp(0, 10) as u8,
+                "bright" => self.bright = v.clamp(0, 10) as u8,
                 "numbers" => self.numbers = v != 0,
                 _ => {}
             }
         }
     }
     fn save_settings(&self) {
-        let text = format!("radius {}\nvolume {}\nnumbers {}\n", self.radius, self.volume, self.numbers as u8);
+        let text = format!("radius {}\nvolume {}\nbright {}\nnumbers {}\n", self.radius, self.volume, self.bright, self.numbers as u8);
         if let Err(e) = std::fs::write(format!("{}/{SETTINGS}", platform::folder()), text) {
             platform::log(&format!("settings not saved: {e}"));
         }
@@ -279,8 +296,11 @@ impl App {
         let still = self.bench.is_some() || self.sim.player.flying;
         let sway = if still { math::moved([0.0; 3]) } else { self.sway.view(part) };
         let p = &self.sim.player;
-        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, time, under_water, sway };
+        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, bright: self.bright as f32 / 10.0, time, under_water, sway };
         let stats = self.render.draw(&scene);
+        for (at, sections) in self.render.wanted.drain(..) {
+            self.stream.fetch(at, sections);
+        }
         if let Some(b) = &mut self.bench {
             // The first second of a scene still pays for the change of place.
             if b.time > 1.0 {
@@ -469,13 +489,14 @@ impl App {
                     s.mobs.retain(|m| !m.kind().hostile);
                 }
             }
+            Entry::Bright => self.bright = if press && self.bright == 10 { 0 } else { (self.bright as i32 + step).clamp(0, 10) as u8 },
             Entry::Volume => self.volume = if press && self.volume == 10 { 0 } else { (self.volume as i32 + step).clamp(0, 10) as u8 },
             Entry::Numbers => self.numbers = !self.numbers,
             Entry::Help if press => self.screen = Screen::Help,
             Entry::Bench if press => self.start_bench(),
             _ => {}
         }
-        if matches!(e, Entry::Distance | Entry::Volume | Entry::Numbers) {
+        if matches!(e, Entry::Distance | Entry::Bright | Entry::Volume | Entry::Numbers) {
             self.save_settings();
         }
     }
@@ -546,6 +567,7 @@ impl App {
 
     /// All that is not terrain, as triangles.
     fn gather(&mut self, eye: [f64; 3], part: f32, daylight: f32) {
+        let bright = self.bright as f32 / 10.0;
         let mv = &mut self.render.moving;
         let (w, sim, look) = (&self.stream, &self.sim, &self.models);
         let from_eye = |last: [f64; 3], at: [f64; 3]| -> Vec3 { std::array::from_fn(|i| (last[i] + (at[i] - last[i]) * part as f64 - eye[i]) as f32) };
@@ -554,7 +576,7 @@ impl App {
             let b = [at[0], at[1] + 0.2, at[2]].map(|v| v.floor() as i32);
             let there = w.light(b[0], b[1], b[2]);
             let l = if w.info(b[0], b[1], b[2]).is_some_and(|i| i.opaque || !i.boxes.is_empty()) { let up = w.light(b[0], b[1] + 1, b[2]); (there.0.max(up.0), there.1.max(up.1)) } else { there };
-            glow(l, daylight)
+            glow(l, daylight, bright)
         };
         let ahead = math::forward(sim.player.yaw, sim.player.pitch);
         // Behind one's back, or lost in the haze.
@@ -587,7 +609,11 @@ impl App {
                 Some(t) => Some(art::icon(t)),
                 None => art::flat(&self.blocks.get(d.stack.item).block),
             };
-            at[1] += (age / 10.0).sin() * 0.1 + 0.1 + if flat.is_some() { 0.31 } else { 0.19 };
+            let view = match Thing::of(d.stack.item) {
+                Some(t) => View::of(t.name(), Where::Ground, false),
+                None => View::of(&self.blocks.get(d.stack.item).block, Where::Ground, flat.is_none()),
+            };
+            at[1] += (age / 10.0).sin() * 0.1 + 0.1 + view.at[1] / 16.0 + if flat.is_some() { 0.185 } else { 0.0 };
             let l = light(d.at);
             let f = |size| Frame::EYE.at(at, [0.0, -age / 20.0, 0.0], size);
             match flat {
@@ -597,7 +623,7 @@ impl App {
                     let c = models::facing(at, sim.player.yaw, 0.0, 0.5);
                     models::card(&mut mv.art, c, p, models::tinted(l, 1.0, 255));
                 }
-                None => models::block(&mut mv.atlas, &look.states[self.blocks.shown(d.stack.item) as usize].quads, uv, tints(d.at), &f(0.25), l),
+                None => models::block(&mut mv.atlas, &look.states[self.blocks.shown(d.stack.item) as usize].quads, uv, tints(d.at), &f(view.size), l),
             }
         }
         for f in &sim.falling {
@@ -641,7 +667,7 @@ impl App {
             match p.kind {
                 Speck::Crumb(id, from) => {
                     let Some(q) = look.states[id as usize].quads.last() else { continue };
-                    let t = tints(p.at)[q.tint as usize];
+                    let t = tints(p.at)[q.hue()];
                     let color = models::tinted(std::array::from_fn(|i| l[i] * t[i]), 0.85, 255);
                     let to = [(0, 0), (0, 32), (32, 32), (32, 0)];
                     mv.atlas.extend((0..4).map(|i| models::Vertex { pos: c[i], uv: uv(q.tile, [from[0] + to[i].0, from[1] + to[i].1]), color }));
@@ -687,6 +713,7 @@ impl App {
             (ticks / hand::MEAL, ticks)
         });
         let hold = math::mul(&hand, &if sim.drawing > 0 { hand::drawn(lowered, sim.drawing as f32 + part) } else { hand::item(swing, lowered, eaten) });
+        let name = items::name(&self.blocks, held);
         let flat = match Thing::of(held) {
             Some(t) => Some(art::icon(t)),
             None => art::flat(&self.blocks.get(held).block),
@@ -701,14 +728,18 @@ impl App {
             _ => flat,
         };
         if let Some(p) = flat {
-            models::extruded(&mut mv.hand_art, p, &Frame::EYE.then(&math::mul(&hold, &hand::shown(false))), &math::view(sim.player.yaw, sim.player.pitch), l);
+            models::extruded(&mut mv.hand_art, p, &Frame::EYE.then(&math::mul(&hold, &View::of(&name, Where::Hand, false).all())), &math::view(sim.player.yaw, sim.player.pitch), l);
         } else {
-            let f = Frame::EYE.then(&math::mul(&hold, &hand::shown(true)));
+            let f = Frame::EYE.then(&math::mul(&hold, &View::of(&name, Where::Hand, true).all()));
             models::block(&mut mv.hand_atlas, &look.states[self.blocks.shown(held) as usize].quads, uv, tints(eye), &f, l);
             models::far_first(&mut mv.hand_atlas);
         }
     }
 
+    /// How many of the scenes there are here.
+    pub fn scenes(&self) -> usize {
+        if self.stream.makes() { SCENES.len() } else { SCENES.len() - 1 }
+    }
     pub fn start_bench(&mut self) {
         self.save();
         self.report.clear();
@@ -719,7 +750,7 @@ impl App {
         // Mobs hunt, but nothing they do lasts.
         (sim.survival, sim.wild, sim.clock_runs, sim.still, sim.player.flying) = (true, false, false, true, true);
         let before = std::mem::replace(&mut self.sim, sim);
-        self.bench = Some(Bench { scene: 0, time: 0.0, start, frames: Vec::new(), csv: "scene,frame_ms,cpu_ms,tick_ms,sections,draws,quads\n".into(), before });
+        self.bench = Some(Bench { scene: 0, time: 0.0, made: 0, start, frames: Vec::new(), csv: "scene,frame_ms,cpu_ms,tick_ms,sections,draws,quads\n".into(), before });
         platform::vsync(false);
     }
 
@@ -744,9 +775,14 @@ impl App {
                 p.pos = [start[0], start[1] + 60.0, start[2]];
                 (p.yaw, p.pitch) = (t * 0.4, 0.75);
             }
-            _ => {
+            3 => {
                 p.pos = [start[0], start[1] + 3.0, start[2]];
                 (p.yaw, p.pitch) = (t * 0.6, 0.3);
+            }
+            _ => {
+                self.stream.keep = false;
+                p.pos = [start[0] + FAR_OUT + t as f64 * 8.0, 120.0, start[2]];
+                (p.yaw, p.pitch) = (-std::f32::consts::FRAC_PI_2, 0.4);
             }
         }
         p.last = p.pos;
@@ -772,7 +808,7 @@ impl App {
             }
         }
         let Some(b) = &mut self.bench else { return };
-        if b.time < SCENE_TIME {
+        if b.time < if b.scene == 4 { MAKING_TIME } else { SCENE_TIME } {
             return;
         }
         let mut frames: Vec<f32> = b.frames.iter().map(|f| f.0 * 1000.0).collect();
@@ -790,9 +826,16 @@ impl App {
         let line = format!("{:<20} {:>5.1} FPS  1% low {:>5.1}  CPU {:>4.1} ms  {:>3.0} draws  {:>5.0} quads", SCENES[b.scene], 1000.0 / mean, 1000.0 / low, cpu, draws, quads);
         platform::log(&line);
         self.report.push(line);
-        (b.scene, b.time) = (b.scene + 1, 0.0);
+        if b.scene == 4 {
+            let n = self.stream.made() - b.made;
+            let line = format!("{n} columns of new land, {:.1} a second", n as f32 / MAKING_TIME);
+            platform::log(&line);
+            self.report.push(line);
+        }
+        (b.scene, b.time, b.made) = (b.scene + 1, 0.0, self.stream.made());
         b.frames.clear();
-        if b.scene == SCENES.len() {
+        if b.scene == self.scenes() {
+            platform::log(&format!("terrain on the GPU: {:.1} MB", self.render.weight() as f32 / 1e6));
             self.end_bench(true);
         }
     }
@@ -801,6 +844,7 @@ impl App {
         let Some(b) = self.bench.take() else { return };
         self.sim = b.before;
         self.lag = 0.0;
+        self.stream.keep = true;
         platform::vsync(true);
         if !finished {
             self.report.clear();

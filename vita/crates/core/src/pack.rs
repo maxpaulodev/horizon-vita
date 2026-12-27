@@ -2,10 +2,11 @@
 //! is there, and from this project's own pictures when it is not.
 use crate::format::{In, Out, bad};
 use crate::loot::{self, Pool};
+use std::collections::HashMap;
 use std::io;
 use std::sync::OnceLock;
 
-pub const MAGIC: [u8; 4] = *b"HVG2";
+pub const MAGIC: [u8; 4] = *b"HVG3";
 
 /// A rectangle on the sheet: left, top, width and height in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -128,6 +129,8 @@ pub const PICTURES: usize = 37;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Pack {
+    /// How items are seen, for those that differ from [`View::usual`].
+    pub views: Vec<(String, [View; 3])>,
     /// The sheet's side, and its RGBA pixels.
     pub size: u32,
     pub sheet: Vec<u8>,
@@ -146,9 +149,48 @@ pub struct Pack {
     pub cooking: Vec<Cooking>,
     /// What each species leaves.
     pub spoils: Vec<Vec<Pool>>,
+    /// What lies in the chests of buildings, by the name of the table.
+    pub chests: Vec<(String, Vec<Pool>)>,
     /// The font: 16×16 characters of 8×8 pixels, RGBA, and how far each moves the pen.
     pub font: Vec<u8>,
     pub widths: Vec<u8>,
+}
+
+/// How an item's model is laid: turned, moved by sixteenths of a block, and sized (`ItemTransform`).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct View {
+    pub turn: [f32; 3],
+    pub at: [f32; 3],
+    pub size: f32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Where {
+    Screen,
+    Hand,
+    Ground,
+}
+impl View {
+    pub const fn usual(place: Where, block: bool) -> Self {
+        let (turn, at, size) = match (place, block) {
+            (Where::Screen, true) => ([30.0, 225.0, 0.0], [0.0; 3], 0.625),
+            (Where::Screen, false) => ([0.0; 3], [0.0; 3], 1.0),
+            (Where::Hand, true) => ([0.0, 45.0, 0.0], [0.0; 3], 0.4),
+            (Where::Hand, false) => ([0.0, -90.0, 25.0], [1.13, 3.2, 1.13], 0.68),
+            (Where::Ground, true) => ([0.0; 3], [0.0, 3.0, 0.0], 0.25),
+            (Where::Ground, false) => ([0.0; 3], [0.0, 2.0, 0.0], 0.5),
+        };
+        Self { turn, at, size }
+    }
+    /// How the item called `name` is seen there; `block` when it has a model of its own shape.
+    pub fn of(name: &str, place: Where, block: bool) -> Self {
+        static VIEWS: OnceLock<HashMap<&str, [View; 3]>> = OnceLock::new();
+        let all = VIEWS.get_or_init(|| pack().map_or_else(HashMap::new, |p| p.views.iter().map(|v| (v.0.as_str(), v.1)).collect()));
+        all.get(name).map_or(Self::usual(place, block), |v| v[place as usize])
+    }
+    pub fn all(&self) -> crate::math::Mat4 {
+        use crate::math::{chain, moved, sized, turned};
+        chain(&[moved(self.at.map(|v| v / 16.0)), turned(0, self.turn[0]), turned(1, self.turn[1]), turned(2, self.turn[2]), sized([self.size; 3])])
+    }
 }
 
 static PACK: OnceLock<Pack> = OnceLock::new();
@@ -197,6 +239,11 @@ impl Pack {
                 }
             }
         }
+        o.u16(self.views.len() as u16);
+        for (name, all) in &self.views {
+            o.text(name);
+            all.iter().flat_map(|v| v.turn.into_iter().chain(v.at).chain([v.size])).for_each(|v| o.f32(v));
+        }
         o.u16(self.facts.len() as u16);
         for f in &self.facts {
             o.text(&f.name);
@@ -225,6 +272,11 @@ impl Pack {
         }
         o.u8(self.spoils.len() as u8);
         self.spoils.iter().for_each(|s| loot::write(s, &mut o));
+        o.u16(self.chests.len() as u16);
+        for (name, pools) in &self.chests {
+            o.text(name);
+            loot::write(pools, &mut o);
+        }
         o.0.extend(&self.widths);
         o.0.extend(&self.font);
         o.0.extend(&self.sheet);
@@ -283,6 +335,16 @@ impl Pack {
             p.mobs.push(both);
         }
         for _ in 0..i.u16()? {
+            let name = i.text()?;
+            let mut v = [View::default(); 3];
+            for v in &mut v {
+                v.turn = [i.f32()?, i.f32()?, i.f32()?];
+                v.at = [i.f32()?, i.f32()?, i.f32()?];
+                v.size = i.f32()?;
+            }
+            p.views.push((name, v));
+        }
+        for _ in 0..i.u16()? {
             p.facts.push(Fact { name: i.text()?, hardness: i.f32()?, needs_tool: i.u8()? != 0, tool: i.u8()?, tier: i.u8()?, loot: loot::read(&mut i)? });
         }
         for _ in 0..i.u16()? {
@@ -302,6 +364,9 @@ impl Pack {
         }
         for _ in 0..i.u8()? {
             p.spoils.push(loot::read(&mut i)?);
+        }
+        for _ in 0..i.u16()? {
+            p.chests.push((i.text()?, loot::read(&mut i)?));
         }
         p.widths = i.take(256)?.to_vec();
         p.font = i.take(128 * 128 * 4)?.to_vec();
@@ -324,11 +389,13 @@ mod tests {
             pictures: vec![Patch(1, 2, 3, 4); PICTURES],
             cracks: vec![Patch(0, 0, 16, 16); 10],
             items: vec![("stick".into(), Patch(0, 0, 16, 16))],
+            views: vec![("stick".into(), [View::usual(Where::Screen, true), View::default(), View::usual(Where::Ground, false)])],
             facts: vec![Fact { name: "stone".into(), hardness: 1.5, needs_tool: true, tool: 1, tier: 0, loot: vec![] }],
             sets: vec![vec!["stick".into(), "bone".into()]],
             recipes: vec![Written { wide: 1, high: 2, cells: vec![0, 0xffff], makes: "stone".into(), count: 3 }],
             cooking: vec![Cooking { kind: Cook::Smoker, from: 0, makes: "stone".into(), count: 1, ticks: 100 }],
             spoils: vec![vec![]; crate::mobs::Species::ALL.len()],
+            chests: vec![("chests/igloo".into(), vec![])],
             flat: vec![("torch".into(), Patch(16, 0, 16, 16))],
             mobs: vec![[vec![layer.clone()], vec![layer.clone(), layer]]; crate::mobs::Species::ALL.len()],
             font: vec![3; 128 * 128 * 4],

@@ -144,6 +144,12 @@ fn read_tables(
     })
 }
 
+/// The block tables of a bundle's `blocks/` as one file, `tables.bin`, that [`BlockBehavior::load`] takes in their
+/// place on a machine that is given nothing else.
+pub fn tables_to_travel(dir: &Path, registry: &'static BlockRegistry) -> std::io::Result<Vec<u8>> {
+    snapshot::to_travel(dir, registry)
+}
+
 impl BlockBehavior {
     /// Files: `block-properties.nbt`, `cached-collision.nbt`,
     /// `cached-support.nbt`, `survival-rules.json`,
@@ -157,20 +163,22 @@ impl BlockBehavior {
         fluid_tags: &BTreeMap<String, Vec<String>>,
         asks_their_ground: BTreeSet<BlockStateId>,
     ) -> Result<Option<Self>, GeneratorError> {
-        if !dir.join("block-properties.nbt").exists() {
+        let travelled = snapshot::travelled(dir, registry)?;
+        if travelled.is_none() && !dir.join("block-properties.nbt").exists() {
             return Ok(None);
         }
         let json = |name: &str| -> Result<Value, GeneratorError> {
             Ok(serde_json::from_str(&fs::read_to_string(dir.join(name))?)?)
         };
-        let (collisions, properties, support) = match snapshot::read(dir, registry) {
-            Some(tables) => tables,
-            None => {
-                let tables = read_tables(dir, registry)?;
-                snapshot::store(dir, registry, &tables);
-                tables
-            }
-        };
+        let (collisions, properties, support) =
+            match travelled.or_else(|| snapshot::read(dir, registry)) {
+                Some(tables) => tables,
+                None => {
+                    let tables = read_tables(dir, registry)?;
+                    snapshot::store(dir, registry, &tables);
+                    tables
+                }
+            };
         let collision = Arc::new(BlockCollisionRegistry::new(Arc::new(collisions))?);
         let rules = json("survival-rules.json")?
             .as_object()

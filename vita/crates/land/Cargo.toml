@@ -1,0 +1,13 @@
+[package]
+name = "horizon-vita-land"
+description = "New land, made by Horizon's own world generator from tables prepared on a PC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+horizon-core = { path = "../../../crates/horizon-core" }
+horizon-world = { path = "../../../crates/horizon-world" }
+horizon-vita-core = { path = "../core" }
+serde_json = "1"

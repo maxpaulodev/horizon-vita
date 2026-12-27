@@ -18,12 +18,19 @@ horizon-core = { path = "../horizon-core" }
 horizon-simd = { path = "../horizon-simd" }
 horizon-mod-api-macros = { path = "../horizon-mod-api-macros" }
 horizon-assets = { path = "../horizon-assets" }
-horizon-threads = { path = "../horizon-threads" }
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 xxhash-rust = { version = "0.8.19", features = ["xxh32"] }
 
-[target.'cfg(unix)'.dependencies]
+# The Vita (vita/), the only 32-bit ARM machine this runs on, has none of the operating system horizon-threads
+# calls: `lib.rs` puts a stand-in in its place.
+[target.'cfg(not(target_arch = "arm"))'.dependencies]
+horizon-threads = { path = "../horizon-threads" }
+
+[target.'cfg(target_arch = "arm")'.dependencies]
+horizon-threads-console = { path = "../../vita/crates/threads" }
+
+[target.'cfg(all(unix, not(target_os = "vita")))'.dependencies]
 rustix = { version = "1.1.6", features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

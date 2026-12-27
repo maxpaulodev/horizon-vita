@@ -2,7 +2,9 @@
 //! Columns are LZ4 blocks found through an index, so the console reads one with a single seek.
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-pub const MAGIC: [u8; 4] = *b"HVW2";
+pub const MAGIC: [u8; 4] = *b"HVW3";
+/// Up to 0.4 the atlas was written as it is.
+const RAW_ATLAS: [u8; 4] = *b"HVW2";
 /// Blocks along a section's edge.
 pub const S: usize = 16;
 pub const SECTION: usize = S * S * S;
@@ -23,6 +25,12 @@ pub const TRANSLUCENT: u8 = 4;
 pub const FLUID: u8 = 8;
 /// Faces between two of the same group are not drawn (glass, leaves).
 pub const CULL_SAME: u8 = 16;
+/// Vines, litter and the like: seen from close by only.
+pub const SMALL: u8 = 32;
+
+/// The tint of a block's side that has turf along its top: the green is in the texture, which there is one of for each
+/// of the file's `greens`, one after the other.
+pub const TURF: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Quad {
@@ -35,10 +43,16 @@ pub struct Quad {
     pub cull: u8,
     /// The way the quad faces; 6 = no axis (plants).
     pub dir: u8,
-    /// 0 none, 1 grass, 2 foliage, 3 water.
+    /// 0 none, 1 grass, 2 foliage, 3 water, `TURF`.
     pub tint: u8,
     /// Whether the face is darkened by its direction.
     pub shade: u8,
+}
+impl Quad {
+    /// Which of a place's colours the whole quad takes: white, grass, foliage or water.
+    pub fn hue(&self) -> usize {
+        (self.tint % TURF) as usize
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -89,6 +103,8 @@ pub struct Column {
     /// `None` is air under open sky.
     pub sections: Vec<Option<Section>>,
     pub tints: [Tint; 16],
+    /// Chests that nobody has opened yet, and the table that says what is in them.
+    pub loot: Vec<([i32; 3], String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -107,6 +123,10 @@ pub struct Header {
     pub atlas: Vec<u8>,
     /// Offset and length of each column, x first; length 0 = no column.
     pub index: Vec<(u32, u32)>,
+    /// The seed the land was made from, where more of it can be made.
+    pub seed: Option<i64>,
+    /// The colours that `TURF` textures come in, the most usual first.
+    pub greens: Vec<[u8; 3]>,
 }
 impl Header {
     pub fn slot(&self, x: i32, z: i32) -> Option<usize> {
@@ -197,14 +217,21 @@ impl Header {
             }
             s.boxes.iter().flatten().for_each(|&v| o.u16(v as u16));
         }
-        o.0.extend(&self.atlas);
+        let atlas = lz4_flex::block::compress(&self.atlas);
+        o.u32(atlas.len() as u32);
+        o.0.extend(atlas);
         for &(at, len) in &self.index {
             o.u32(at);
             o.u32(len);
         }
+        // Files from before there was any of this end here.
+        o.u8(self.seed.is_some() as u8);
+        o.0.extend(self.seed.unwrap_or(0).to_le_bytes());
+        o.u8(self.greens.len() as u8);
+        o.0.extend(self.greens.iter().flatten());
         o.0
     }
-    fn decode(bytes: &[u8]) -> io::Result<Self> {
+    fn decode(bytes: &[u8], raw_atlas: bool) -> io::Result<Self> {
         let mut i = In(bytes);
         let mut h = Header {
             min_section: i.u32()? as i32,
@@ -239,7 +266,7 @@ impl Header {
                 }
                 q.tile = i.u16()?;
                 (q.cull, q.dir, q.tint, q.shade) = (i.u8()?, i.u8()?, i.u8()?, i.u8()?);
-                if q.cull > 6 || q.dir > 6 || q.tint > 3 {
+                if q.cull > 6 || q.dir > 6 || q.tint > TURF {
                     return Err(bad("bad quad"));
                 }
                 s.quads.push(q);
@@ -253,9 +280,23 @@ impl Header {
             }
             h.states.push(s);
         }
-        h.atlas = i.take(h.atlas_size as usize * h.atlas_size as usize * 4)?.to_vec();
+        let size = h.atlas_size as usize * h.atlas_size as usize * 4;
+        h.atlas = if raw_atlas {
+            i.take(size)?.to_vec()
+        } else {
+            let packed = i.u32()? as usize;
+            lz4_flex::block::decompress(i.take(packed)?, size).ok().filter(|a| a.len() == size).ok_or_else(|| bad("damaged atlas"))?
+        };
         for _ in 0..h.size_x as usize * h.size_z as usize {
             h.index.push((i.u32()?, i.u32()?));
+        }
+        if !i.0.is_empty() {
+            let there = i.u8()? != 0;
+            let seed = i64::from_le_bytes(i.take(8)?.try_into().unwrap());
+            h.seed = there.then_some(seed);
+            for _ in 0..i.u8()? {
+                h.greens.push([i.u8()?, i.u8()?, i.u8()?]);
+            }
         }
         Ok(h)
     }
@@ -286,17 +327,22 @@ pub fn encode_column(c: &Column) -> Vec<u8> {
         }
         o.0.extend(s.light.iter());
     }
+    for (at, table) in &c.loot {
+        o.u8((at[0] & 15) as u8 | ((at[2] & 15) as u8) << 4);
+        o.u16(at[1] as i16 as u16);
+        o.text(table);
+    }
     lz4_flex::block::compress_prepend_size(&o.0)
 }
 
 pub fn decode_column(bytes: &[u8], x: i32, z: i32, sections: usize, states: usize) -> io::Result<Column> {
-    let most = 144 + sections * (1 + SECTION * 3);
+    let most = 144 + sections * (1 + SECTION * 3) + (64 << 10);
     if bytes.len() < 4 || u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize > most {
         return Err(bad("column too large"));
     }
     let raw = lz4_flex::block::decompress_size_prepended(bytes).map_err(|_| bad("damaged column"))?;
     let mut i = In(&raw);
-    let mut c = Column { x, z, sections: Vec::with_capacity(sections), tints: [[[0; 3]; 3]; 16] };
+    let mut c = Column { x, z, sections: Vec::with_capacity(sections), tints: [[[0; 3]; 3]; 16], loot: Vec::new() };
     for v in c.tints.iter_mut().flatten().flatten() {
         *v = i.u8()?;
     }
@@ -326,6 +372,10 @@ pub fn decode_column(bytes: &[u8], x: i32, z: i32, sections: usize, states: usiz
         }
         s.light.copy_from_slice(i.take(SECTION)?);
         c.sections.push(Some(s));
+    }
+    while !i.0.is_empty() {
+        let (at, y) = (i.u8()? as i32, i.u16()? as i16);
+        c.loot.push(([x * 16 + (at & 15), y as i32, z * 16 + (at >> 4)], i.text()?));
     }
     Ok(c)
 }
@@ -358,7 +408,8 @@ pub fn read_header(file: &mut impl Read) -> io::Result<Header> {
     if start[..4] == *b"HVW1" {
         return Err(bad("made for Horizon Vita 0.1; prepare it again with this version's converter"));
     }
-    if start[..4] != MAGIC {
+    let raw_atlas = start[..4] == RAW_ATLAS;
+    if start[..4] != MAGIC && !raw_atlas {
         return Err(bad("not a Horizon Vita world"));
     }
     let len = u32::from_le_bytes(start[4..].try_into().unwrap()) as usize;
@@ -367,7 +418,7 @@ pub fn read_header(file: &mut impl Read) -> io::Result<Header> {
     }
     let mut bytes = vec![0; len];
     file.read_exact(&mut bytes)?;
-    Header::decode(&bytes)
+    Header::decode(&bytes, raw_atlas)
 }
 
 pub fn read_column(file: &mut (impl Read + Seek), h: &Header, x: i32, z: i32) -> io::Result<Option<Column>> {
@@ -397,17 +448,17 @@ mod tests {
         for (i, b) in wide.blocks.iter_mut().enumerate() {
             *b = (i % 300) as u16;
         }
-        let c = Column { x: -3, z: 5, sections: vec![Some(s), None, Some(wide)], tints: [[[1, 2, 3], [4, 5, 6], [7, 8, 9]]; 16] };
+        let c = Column { x: -3, z: 5, sections: vec![Some(s), None, Some(wide)], tints: [[[1, 2, 3], [4, 5, 6], [7, 8, 9]]; 16], loot: vec![([-35, -9, 92], "chests/igloo".into())] };
         let state = State { name: "oak_log[axis=y]".into(), opacity: 15, glow: 3, flags: OPAQUE, group: 9, fluid_height: 28, quads: vec![Quad { cull: 6, tile: 4, ..Default::default() }], boxes: vec![[0, 0, 0, 32, 32, -1]] };
-        let h = Header { min_section: -4, sections: 3, min_x: -4, min_z: 4, size_x: 3, size_z: 2, atlas_size: 32, atlas: vec![7; 4096], states: vec![state; 300], ..Default::default() };
+        let h = Header { min_section: -4, sections: 3, min_x: -4, min_z: 4, size_x: 3, size_z: 2, atlas_size: 32, atlas: vec![7; 4096], states: vec![state; 300], seed: Some(-5), greens: vec![[1, 2, 3]], ..Default::default() };
         let mut file = io::Cursor::new(Vec::new());
         write(&mut file, h.clone(), std::slice::from_ref(&c)).unwrap();
         file.set_position(0);
         let r = read_header(&mut file).unwrap();
-        assert_eq!((r.min_section, r.atlas, r.states), (-4, h.atlas.clone(), h.states.clone()));
+        assert_eq!((r.min_section, r.atlas, r.states, r.seed, r.greens), (-4, h.atlas.clone(), h.states.clone(), Some(-5), vec![[1, 2, 3]]));
         let h = Header { index: r.index, ..h };
         let b = read_column(&mut file, &h, -3, 5).unwrap().unwrap();
-        assert_eq!(b.tints, c.tints);
+        assert_eq!((b.tints, &b.loot), (c.tints, &c.loot));
         for (a, b) in c.sections.iter().zip(&b.sections) {
             assert_eq!(a.as_ref().map(|s| (&s.blocks, &s.light)), b.as_ref().map(|s| (&s.blocks, &s.light)));
         }
@@ -416,7 +467,7 @@ mod tests {
     }
     #[test]
     fn damage_is_an_error_not_a_crash() {
-        assert!(read_header(&mut &b"HVW2\x10\0\0\0abc"[..]).is_err());
+        assert!(read_header(&mut &b"HVW3\x10\0\0\0abc"[..]).is_err());
         assert!(decode_column(&[255; 40], 0, 0, 4, 1).is_err());
     }
 }

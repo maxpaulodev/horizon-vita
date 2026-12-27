@@ -39,14 +39,6 @@ pub fn drawn(lowered: f32, ticks: f32) -> Mat4 {
         turned(1, -45.0),
     ])
 }
-/// The model's own place in that: `display.firstperson_righthand` of `item/handheld`, `item/generated` and
-/// `block/block`. The model is a block wide around the origin.
-pub fn shown(block: bool) -> Mat4 {
-    if block {
-        return chain(&[turned(1, 45.0), sized([0.4; 3])]);
-    }
-    chain(&[moved([1.13 / 16.0, 3.2 / 16.0, 1.13 / 16.0]), turned(1, -90.0), turned(2, 25.0), sized([0.68; 3])])
-}
 /// The bare right arm; its box is in blocks, y down, as the player's model has it.
 pub fn arm(swing: f32, lowered: f32) -> Mat4 {
     let root = swing.sqrt();
@@ -137,7 +129,7 @@ mod tests {
     }
     #[test]
     fn a_block_rests_and_swings_where_minecraft_has_it() {
-        let m = chain(&[item(0.0, 0.0, None), shown(true)]);
+        let m = chain(&[item(0.0, 0.0, None), crate::pack::View::usual(crate::pack::Where::Hand, true).all()]);
         let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4);
         assert!(near(point(&m, [0.0; 3]), [0.56, -0.52, -0.72]));
         // Its corner after the turn by 45 degrees and the size 0.4.

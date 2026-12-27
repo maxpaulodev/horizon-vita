@@ -4,6 +4,7 @@ mod classfile;
 mod demo;
 mod facts;
 mod java;
+mod land;
 mod pack;
 
 use horizon_vita_core::format::{self, Column, Header};
@@ -14,6 +15,10 @@ const USAGE: &str = "Prepares a world for Horizon Vita.
   horizon-vita-convert world <world folder> <game jar> <out.hvw> [--center X Z] [--radius CHUNKS]
       Part of your own world. The jar is your game's: .minecraft/versions/<version>/<version>.jar
       The radius is 24 unless given; the centre is the world's spawn.
+
+  horizon-vita-convert land <prepared folder> <game jar> <out folder> [--seed N] [--center X Z] [--radius CHUNKS]
+      Minecraft's own land: world.hvw, and the tables from which the console makes the rest as you walk.
+      The prepared folder is what Horizon's horizon-prepare makes of your game.
 
   horizon-vita-convert demo <out.hvw> [--size CHUNKS] [--jar <game jar>]
       The demo world that comes with the game; with a jar, in that game's textures and with many more blocks.
@@ -35,6 +40,13 @@ fn main() {
             radius: after("--radius", 1).unwrap_or(24).clamp(2, 128),
         })
         .and_then(|w| save(w, &args[3])),
+        (Some("land"), 4..) => {
+            let out = Path::new(&args[3]);
+            // Unless another is asked for: a village by the sea, with a forest, a swamp and hills around it.
+            let seed = args.iter().position(|a| a == "--seed").and_then(|p| args.get(p + 1)).and_then(|v| v.parse().ok()).unwrap_or(960);
+            let o = land::Options { prepared: PathBuf::from(&args[1]), jar: PathBuf::from(&args[2]), seed, center: after("--center", 1).zip(after("--center", 2)), radius: after("--radius", 1).unwrap_or(20).clamp(4, 128), tables: out.join("land") };
+            land::build(&o).and_then(|w| save(w, &out.join("world.hvw").to_string_lossy()))
+        }
         (Some("pack"), 3..) => pack::build(Path::new(&args[1])).and_then(|p| {
             let bytes = p.encode();
             horizon_vita_core::pack::Pack::decode(&bytes).map_err(|e| e.to_string())?;

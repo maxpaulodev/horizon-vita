@@ -262,6 +262,7 @@ impl Sim {
                 if land.info(p[0], p[1] + 1, p[2]).is_some_and(|i| i.opaque) && info.block != "barrel" {
                     return false;
                 }
+                self.unlock(land, p);
                 self.stores.entry(p).or_insert_with(|| Store::new(false, 27));
                 self.window = Some(Window::new(window::Kind::Chest(p)));
                 self.sound(Sound::Place(Material::Wood), middle(p));
@@ -551,6 +552,18 @@ impl Sim {
             // An empty chest needs no remembering.
             self.stores.retain(|_, s| s.burn > 0 || s.items.iter().any(|s| !s.empty()));
         }
+    }
+
+    /// Fills a chest of the game's own buildings when somebody first gets at it.
+    pub(super) fn unlock(&mut self, land: &mut dyn Land, p: [i32; 3]) {
+        let Some(table) = land.unlock(p) else { return };
+        let Some((_, pools)) = crate::pack::pack().and_then(|k| k.chests.iter().find(|c| c.0 == table)) else { return };
+        let found = crate::loot::roll(pools, &crate::loot::Case { shears: false, is: &|_| None }, &mut self.random);
+        let things = found.into_iter().filter_map(|(name, n)| {
+            let item = crate::items::by_name(land.blocks(), &name)?;
+            Some(Stack::new(item, n.min(crate::items::most(item))))
+        }).filter(|s| !s.empty()).collect();
+        self.stores.entry(p).or_insert_with(|| Store::new(false, 27)).scatter(things, &mut self.random);
     }
 
     /// What a mob leaves, by the game's own tables where they are there.

@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 horizon-vita-core = { path = "../core" }
+horizon-vita-land = { path = "../land" }
 # Horizon's own region files, NBT, noise and random.
 horizon-core = { path = "../../../crates/horizon-core" }
 horizon-world = { path = "../../../crates/horizon-world" }

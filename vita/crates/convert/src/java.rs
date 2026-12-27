@@ -8,7 +8,7 @@ use horizon_assets::resolve::ModelLibrary;
 use horizon_assets::zip::Zip;
 use horizon_core::nbt::{Limits, Tag};
 use horizon_core::position::ChunkPos;
-use horizon_vita_core::blocks::{Kind, kind, plain, split};
+use horizon_vita_core::blocks::{ITEM, Kind, kind, plain, split};
 use horizon_vita_core::edit::light;
 use horizon_vita_core::format::*;
 use horizon_vita_core::mesh::box_quads;
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 const MIN_SECTION: i32 = -4;
 const SECTIONS: usize = 24;
 
-type Properties = BTreeMap<String, String>;
+pub type Properties = BTreeMap<String, String>;
 
 pub struct Options {
     pub world: PathBuf,
@@ -39,24 +39,24 @@ fn number(t: Option<&Tag>) -> Option<i64> {
         _ => return None,
     })
 }
-fn text(t: Option<&Tag>) -> Option<String> {
+pub fn text(t: Option<&Tag>) -> Option<String> {
     match t? {
         Tag::String(s) => Some(s.to_string_lossy()),
         _ => None,
     }
 }
-fn list(t: Option<&Tag>) -> &[Tag] {
+pub fn list(t: Option<&Tag>) -> &[Tag] {
     match t {
         Some(Tag::List(l)) => l,
         _ => &[],
     }
 }
-fn bare(name: &str) -> &str {
+pub fn bare(name: &str) -> &str {
     name.strip_prefix("minecraft:").unwrap_or(name)
 }
 
 /// A palette entry: a plain name, `id` and `properties`, or the capitalised names of older versions.
-fn state_of(t: &Tag) -> (String, Properties) {
+pub fn state_of(t: &Tag) -> (String, Properties) {
     if let Some(name) = text(Some(t)) {
         return (name, Properties::new());
     }
@@ -79,24 +79,24 @@ fn unpack(data: Option<&Tag>, palette: usize, entries: usize, min_bits: usize) -
     (0..entries).map(|i| longs.get(i / per).map_or(0, |&l| (l as u64 >> (i % per * bits)) as usize & ((1 << bits) - 1))).collect()
 }
 
-struct Blocks {
-    jar: Zip,
-    /// The green baked into the sides of grass blocks: a second layer there would cost every hillside its speed.
-    turf: [u8; 3],
+pub struct Blocks {
+    pub jar: Zip,
+    /// The greens baked into the sides of grass blocks: a second layer there would cost every hillside its speed.
+    pub greens: Vec<[u8; 3]>,
     models: ModelLibrary,
-    atlas: Atlas,
-    states: Vec<State>,
+    pub atlas: Atlas,
+    pub states: Vec<State>,
     ids: HashMap<(String, Properties), u16>,
     groups: HashMap<String, u16>,
     definitions: HashMap<String, Option<BlockStateDefinition>>,
-    unknown: Vec<String>,
+    pub unknown: Vec<String>,
 }
 
 const WATER: u16 = u16::MAX;
 const LAVA: u16 = u16::MAX - 1;
 
 impl Blocks {
-    fn open(jar: &Path) -> Result<Self, String> {
+    pub fn open(jar: &Path) -> Result<Self, String> {
         let jar = Zip::open(jar).map_err(|e| format!("{}: {e}", jar.display()))?;
         let mut models = BTreeMap::new();
         let names: Vec<String> = jar.names().filter(|n| n.starts_with("assets/minecraft/models/block/") && n.ends_with(".json")).map(Into::into).collect();
@@ -115,7 +115,7 @@ impl Blocks {
         }
         Ok(Self {
             jar,
-            turf: [145, 189, 89],
+            greens: vec![[145, 189, 89]],
             models: ModelLibrary::new(models).map_err(|e| e.to_string())?,
             atlas: Atlas::default(),
             states: vec![State { name: "air".into(), ..Default::default() }],
@@ -126,7 +126,7 @@ impl Blocks {
         })
     }
 
-    fn id(&mut self, key: (String, Properties)) -> Result<u16, String> {
+    pub fn id(&mut self, key: (String, Properties)) -> Result<u16, String> {
         if let Some(&id) = self.ids.get(&key) {
             return Ok(id);
         }
@@ -147,7 +147,7 @@ impl Blocks {
     }
 
     /// Adds what a player builds with and what water and lava need to run, whether or not the land holds any.
-    fn more(&mut self) -> Result<(), String> {
+    pub fn more(&mut self) -> Result<(), String> {
         let mut known: HashSet<String> = self.states.iter().map(|s| plain(&s.name)).collect();
         let levels = ["water", "lava"].into_iter().flat_map(|f| (0..9).map(move |l| (f.to_string(), vec![("level", l.to_string())])));
         for (name, p) in building(&self.jar, &Order::read(&self.jar)).into_iter().chain(levels) {
@@ -160,22 +160,64 @@ impl Blocks {
         Ok(())
     }
 
+    /// Blocks whose item has a shape of its own: fences with two posts, whole beds.
+    pub fn item_shapes(&mut self) -> Result<(), String> {
+        let mut names: Vec<String> = self.states.iter().skip(1).map(|s| split(&s.name).0.to_string()).collect();
+        let mut known = HashSet::new();
+        names.retain(|n| known.insert(n.clone()));
+        for name in names {
+            let item: serde_json::Value = self.jar.read(&format!("assets/minecraft/items/{name}.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let model = &item["model"];
+            // Moved, and some turned about: a quaternion of (0, 1, 0, 0).
+            let one = |m: &serde_json::Value| {
+                let t = &m["transformation"];
+                m["model"].as_str().map(|n| (n.to_string(), std::array::from_fn(|i| t["translation"][i].as_f64().unwrap_or(0.0) as f32), t["left_rotation"][1].as_f64().is_some_and(|v| v.abs() > 0.9)))
+            };
+            let parts: Vec<(String, [f32; 3], bool)> = match model["type"].as_str() {
+                Some("minecraft:composite") => model["models"].as_array().into_iter().flatten().filter_map(one).collect(),
+                Some("minecraft:model") if model["model"].as_str().is_some_and(|m| m.ends_with("_inventory")) => one(model).into_iter().collect(),
+                _ => continue,
+            };
+            let mut quads = Vec::new();
+            for (id, at, about) in parts {
+                let Ok(model) = self.models.resolve(&id) else { continue };
+                let baked = bake_block_model(&model, BlockModelTransform::new(Default::default(), false)).map_err(|e| format!("model {id}: {e}"))?;
+                quads.extend(baked.iter().map(|q| {
+                    let mut q = self.quad(&name, &Properties::new(), q);
+                    q.pos = q.pos.map(|p| std::array::from_fn(|i| (if about && i != 1 { -p[i] } else { p[i] }) + (at[i] * UNITS as f32) as i16));
+                    q
+                }));
+            }
+            if !quads.is_empty() {
+                self.states.push(State { name: format!("{ITEM}{name}"), quads, ..Default::default() });
+            }
+        }
+        Ok(())
+    }
+
     fn texture(&mut self, sprite: &str, tint: Option<[u8; 3]>) -> u16 {
+        if sprite.ends_with("block/grass_block_side") {
+            let (jar, greens) = (&self.jar, &self.greens);
+            let read = |n: &str| jar.read(&format!("assets/minecraft/textures/block/{n}.png")).ok().and_then(|b| first_frame(&b)).unwrap_or([[0; 4]; 256]);
+            let atlas = &mut self.atlas;
+            // One for each green, side by side.
+            let all: Vec<u16> = greens.iter().map(|g| atlas.tile(&format!("{sprite}{g:?}"), || {
+                let mut t = read("grass_block_side");
+                for (p, o) in t.iter_mut().zip(read("grass_block_side_overlay")).filter(|(_, o)| o[3] > 127) {
+                    (0..3).for_each(|i| p[i] = (o[i] as u32 * g[i] as u32 / 255) as u8);
+                }
+                t
+            })).collect();
+            return all[0];
+        }
         let key = format!("{sprite}{tint:?}");
-        let (jar, turf) = (&self.jar, self.turf);
+        let jar = &self.jar;
         self.atlas.tile(&key, || {
             let (space, path) = sprite.split_once(':').unwrap_or(("minecraft", sprite));
             let bytes = jar.read(&format!("assets/{space}/textures/{path}.png")).unwrap_or_default();
             let mut t = first_frame(&bytes).unwrap_or_else(|| std::array::from_fn(|i| if (i % 16 / 8 + i / 128) % 2 == 0 { [248, 0, 248, 255] } else { [0, 0, 0, 255] }));
             if let Some(c) = tint {
                 t.iter_mut().for_each(|p| (0..3).for_each(|i| p[i] = (p[i] as u32 * c[i] as u32 / 255) as u8));
-            }
-            if path == "block/grass_block_side"
-                && let Some(over) = jar.read("assets/minecraft/textures/block/grass_block_side_overlay.png").ok().and_then(|b| first_frame(&b))
-            {
-                for (p, o) in t.iter_mut().zip(over).filter(|(_, o)| o[3] > 127) {
-                    (0..3).for_each(|i| p[i] = (o[i] as u32 * turf[i] as u32 / 255) as u8);
-                }
             }
             if path.ends_with("leaves") { fast_leaves(t) } else { t }
         })
@@ -196,6 +238,10 @@ impl Blocks {
             return State { flags: FLUID | CULL_SAME, group: LAVA, fluid_height: surface(level), quads, boxes: vec![], ..Default::default() };
         }
         let (mut quads, mut boxes) = self.model(name, properties);
+        if name == "mangrove_roots" {
+            // Sixteen faces to a block, in a swamp full of them, are more than the console bears: the outer six do.
+            quads.retain(|q| q.cull < 6 && q.dir == q.cull);
+        }
         if quads.is_empty() && name.contains("chest") {
             quads = self.chest(name, properties.get("facing").map_or("north", |f| f));
             boxes = vec![[2, 0, 2, 30, 28, 30]];
@@ -226,6 +272,9 @@ impl Blocks {
             flags = OPAQUE;
         } else if full {
             flags |= CULL_SAME;
+        }
+        if matches!(name, "vine" | "glow_lichen" | "sculk_vein" | "leaf_litter" | "pink_petals" | "wildflowers" | "mangrove_propagule" | "pale_hanging_moss" | "cave_vines" | "cave_vines_plant") {
+            flags |= SMALL;
         }
         State { flags, group, quads, boxes, ..Default::default() }
     }
@@ -314,7 +363,7 @@ impl Blocks {
 
     fn quad(&mut self, name: &str, properties: &Properties, q: &ModelQuad) -> Quad {
         let direction = |d: Direction| Direction::ALL.iter().position(|&a| a == d).unwrap() as u8;
-        let (tint, fixed) = if q.tint_index < 0 { (0, None) } else { tint(name, properties) };
+        let (tint, fixed) = if q.material.sprite.ends_with("block/grass_block_side") { (TURF, None) } else if q.tint_index < 0 { (0, None) } else { tint(name, properties) };
         let pos = q.positions.map(|p| p.map(|v| (v * UNITS as f32).round().clamp(-512.0, 512.0) as i16));
         // Faces that lie along no axis take no direction, so that they are never culled by it.
         let d = direction(q.facing);
@@ -453,7 +502,7 @@ fn touched(name: &str, p: &Properties) -> Option<Vec<[i16; 6]>> {
 /// everything to build with.
 pub fn dress(jar: &Path, states: &[State], turf: [u8; 3]) -> Result<(Vec<State>, Vec<u8>, u32), String> {
     let mut b = Blocks::open(jar)?;
-    b.turf = turf;
+    b.greens = vec![turf];
     for (i, s) in states.iter().enumerate().skip(1) {
         let (name, properties) = split(&s.name);
         let properties = properties.split(',').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
@@ -462,6 +511,7 @@ pub fn dress(jar: &Path, states: &[State], turf: [u8; 3]) -> Result<(Vec<State>,
         }
     }
     b.more()?;
+    b.item_shapes()?;
     if !b.unknown.is_empty() {
         eprintln!("no model, so not drawn: {}", b.unknown.join(", "));
     }
@@ -557,13 +607,30 @@ fn first_frame(bytes: &[u8]) -> Option<Texture> {
     Some(std::array::from_fn(|i| px[i / 16 * side / 16 * w + i % 16 * side / 16]))
 }
 
-struct Biomes {
+pub struct Biomes {
     grass: Option<(usize, usize, Vec<[u8; 4]>)>,
     foliage: Option<(usize, usize, Vec<[u8; 4]>)>,
     known: HashMap<String, Tint>,
 }
 impl Biomes {
-    fn tint(&mut self, jar: &Zip, name: &str) -> Tint {
+    pub fn open(jar: &Zip) -> Self {
+        let map = |n: &str| jar.read(&format!("assets/minecraft/textures/colormap/{n}.png")).ok().and_then(|b| picture(&b));
+        Self { grass: map("grass"), foliage: map("foliage"), known: HashMap::new() }
+    }
+    /// The grass of all biomes, that of the plains first.
+    pub fn greens(&mut self, jar: &Zip) -> Vec<[u8; 3]> {
+        let names = jar.names().filter_map(|n| n.strip_prefix("data/minecraft/worldgen/biome/")?.strip_suffix(".json"));
+        let mut all = vec![self.tint(jar, "plains")[0]];
+        for n in names {
+            let g = self.tint(jar, n)[0];
+            // Those that nobody can tell apart share one.
+            if all.iter().all(|a| (0..3).map(|i| a[i].abs_diff(g[i])).max() > Some(6)) {
+                all.push(g);
+            }
+        }
+        all
+    }
+    pub fn tint(&mut self, jar: &Zip, name: &str) -> Tint {
         if let Some(t) = self.known.get(name) {
             return *t;
         }
@@ -599,8 +666,8 @@ fn regions(world: &Path) -> Result<PathBuf, String> {
 pub fn build(o: &Options) -> Result<(Header, Vec<Column>), String> {
     let folder = regions(&o.world)?;
     let mut blocks = Blocks::open(&o.jar)?;
-    let map = |n: &str| blocks.jar.read(&format!("assets/minecraft/textures/colormap/{n}.png")).ok().and_then(|b| picture(&b));
-    let mut biomes = Biomes { grass: map("grass"), foliage: map("foliage"), known: HashMap::new() };
+    let mut biomes = Biomes::open(&blocks.jar);
+    blocks.greens = biomes.greens(&blocks.jar);
     let spawn = spawn(&o.world);
     let center = o.center.or(spawn.map(|s| (s[0], s[2]))).unwrap_or((0, 0));
     let (cx, cz) = (center.0 >> 4, center.1 >> 4);
@@ -630,6 +697,7 @@ pub fn build(o: &Options) -> Result<(Header, Vec<Column>), String> {
         return Err(format!("no finished chunks around {} {}; choose another --center", center.0, center.1));
     }
     blocks.more()?;
+    blocks.item_shapes()?;
     if dark > 0 {
         eprintln!("{dark} chunks were saved without light; lighting the whole area anew");
         light(&mut columns, &blocks.states.iter().map(|s| (s.opacity, s.glow)).collect::<Vec<_>>());
@@ -659,7 +727,8 @@ pub fn build(o: &Options) -> Result<(Header, Vec<Column>), String> {
         atlas_size,
         atlas,
         states: blocks.states,
-        index: Vec::new(),
+        greens: blocks.greens,
+        ..Default::default()
     };
     Ok((header, columns))
 }
@@ -678,7 +747,7 @@ fn spawn(world: &Path) -> Option<[i32; 3]> {
 
 /// A chunk as a column, and whether it came with its light.
 fn column(blocks: &mut Blocks, biomes: &mut Biomes, root: &Tag, x: i32, z: i32) -> Result<(Column, bool), String> {
-    let mut c = Column { x, z, sections: vec![None; SECTIONS], tints: [[[124, 189, 107], [72, 181, 24], [63, 118, 228]]; 16] };
+    let mut c = Column { x, z, sections: vec![None; SECTIONS], tints: [[[124, 189, 107], [72, 181, 24], [63, 118, 228]]; 16], loot: Vec::new() };
     let lit = number(root.get("isLightOn")).unwrap_or(0) != 0;
     let mut skies: Vec<Option<Vec<u8>>> = vec![None; SECTIONS + 1];
     let mut found: Vec<Option<(Vec<String>, Vec<usize>)>> = vec![None; SECTIONS];
@@ -717,6 +786,14 @@ fn column(blocks: &mut Blocks, biomes: &mut Biomes, root: &Tag, x: i32, z: i32) 
             let bits = (names.len().max(1).next_power_of_two().ilog2() as usize).max(1);
             let cells = if longs > 64usize.div_ceil(64 / bits) { SECTION } else { 64 };
             found[at] = Some((names, unpack(b.get("data"), palette_len(b), cells, 0)));
+        }
+    }
+    for b in list(root.get("block_entities")) {
+        let at = [b.get("x"), b.get("y"), b.get("z")].map(|v| number(v).map(|v| v as i32));
+        if let (Tag::Compound(chest), [Some(x), Some(y), Some(z)]) = (b, at)
+            && let Some(table) = horizon_vita_land::table(chest)
+        {
+            c.loot.push(([x, y, z], table));
         }
     }
     // Sky light missing from a section is what comes down from the one above, and full above them all.

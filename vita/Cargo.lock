@@ -371,10 +371,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-threads-console"
+version = "0.1.0"
+
+[[package]]
 name = "horizon-vita"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "horizon-vita-core",
+ "horizon-vita-land",
  "png",
  "vita-newlib-shims",
  "vitasdk-sys",
@@ -382,11 +387,12 @@ dependencies = [
 
 [[package]]
 name = "horizon-vita-convert"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "horizon-assets",
  "horizon-core",
  "horizon-vita-core",
+ "horizon-vita-land",
  "horizon-world",
  "png",
  "serde_json",
@@ -394,9 +400,19 @@ dependencies = [
 
 [[package]]
 name = "horizon-vita-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lz4_flex",
+]
+
+[[package]]
+name = "horizon-vita-land"
+version = "0.5.0"
+dependencies = [
+ "horizon-core",
+ "horizon-vita-core",
+ "horizon-world",
+ "serde_json",
 ]
 
 [[package]]
@@ -411,6 +427,7 @@ dependencies = [
  "horizon-mod-api-macros",
  "horizon-simd",
  "horizon-threads",
+ "horizon-threads-console",
  "indexmap",
  "libm",
  "log",

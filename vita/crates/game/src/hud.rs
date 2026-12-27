@@ -6,7 +6,7 @@ use horizon_vita_core::blocks::Blocks;
 use horizon_vita_core::items::{self, BAR, Stack, Thing};
 use horizon_vita_core::font;
 use horizon_vita_core::mesh::Models;
-use horizon_vita_core::pack::pack;
+use horizon_vita_core::pack::{View, Where, pack};
 use horizon_vita_core::sim::AIR;
 
 pub const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -56,7 +56,7 @@ pub fn item(r: &mut Renderer, x: f32, y: f32, size: f32, s: Stack, blocks: &Bloc
     };
     match flat {
         Some(p) => r.picture_late(x, y, size, size, p),
-        None => block(r, x, y, size, blocks.shown(s.item), models),
+        None => block(r, x, y, size, blocks.shown(s.item), &blocks.get(s.item).block, models),
     }
     let worn = Thing::of(s.item).filter(|t| s.worn > 0 && t.item().lasts > 0);
     if worn.is_none() && s.count < 2 {
@@ -80,32 +80,39 @@ pub fn item(r: &mut Renderer, x: f32, y: f32, size: f32, s: Stack, blocks: &Bloc
         }
     });
 }
-/// A block seen from above one corner; plants and torches flat.
-fn block(r: &mut Renderer, x: f32, y: f32, size: f32, id: u16, models: &Models) {
+/// A block as the game shows it in a slot: its shape turned, seen from the front, lit from the upper left.
+fn block(r: &mut Renderer, x: f32, y: f32, size: f32, id: u16, name: &str, models: &Models) {
     const TINTS: [[f32; 3]; 4] = [[1.0; 3], [0.49, 0.74, 0.4], [0.36, 0.66, 0.26], [0.25, 0.46, 0.89]];
     let state = &models.states[id as usize];
     let uv = |tile: u16, uv: [u8; 2]| models.uv(tile, uv).map(|v| v as f32 / 65535.0);
-    let color = |t: u8, k: f32| {
-        let c = TINTS[t as usize].map(|v| (v * k * 255.0) as u8);
+    let color = |t: usize, k: f32| {
+        let c = TINTS[t].map(|v| (v * k * 255.0) as u8);
         [c[0], c[1], c[2], 255]
     };
-    if state.quads.iter().all(|q| q.dir == 6) {
+    if state.quads.iter().all(|q| q.dir == 6) && pack().is_none() {
         if let Some(q) = state.quads.get(2) {
             let c = |a: u8, b: u8| ([x + a as f32 / 128.0 * size, y + b as f32 / 128.0 * size], uv(q.tile, [a, b]));
-            r.quad(Sheet::Atlas, [c(0, 0), c(0, 128), c(128, 128), c(128, 0)], color(q.tint, 1.0));
+            r.quad(Sheet::Atlas, [c(0, 0), c(0, 128), c(128, 128), c(128, 0)], color(q.hue(), 1.0));
         }
         return;
     }
-    let mut seen: Vec<_> = state.quads.iter().filter(|q| matches!(q.dir, 1 | 3 | 5)).collect();
-    seen.sort_by_key(|q| q.pos.iter().flatten().map(|&v| v as i32).sum::<i32>());
-    for q in seen {
-        let shade = [0.0, 1.0, 0.0, 0.78, 0.0, 0.58][q.dir as usize];
-        let corners = std::array::from_fn(|i| {
-            let [a, b, c] = q.pos[i].map(|v| v as f32 / 32.0);
-            let at = [x + size * (0.5 + (a - c) * 0.46), y + size * (0.5 + (a + c - 1.0) * 0.23 - (b - 0.5) * 0.54)];
-            (at, uv(q.tile, q.uv[i]))
+    let m = View::of(name, Where::Screen, true).all();
+    let mut seen: Vec<_> = state.quads.iter().filter_map(|q| {
+        let p: [[f32; 3]; 4] = q.pos.map(|p| {
+            let p = p.map(|v| v as f32 / 32.0 - 0.5);
+            std::array::from_fn(|i| m[12 + i] + (0..3).map(|k| m[k * 4 + i] * p[k]).sum::<f32>())
         });
-        r.quad(Sheet::Atlas, corners, color(q.tint, shade));
+        // Its normal: whether it looks this way, and how the light falls on it.
+        let e = |a: [f32; 3], b: [f32; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let (a, b) = (e(p[0], p[1]), e(p[1], p[2]));
+        let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let l = n.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-9);
+        (n[2] > 1e-6).then(|| (p, q, p.iter().map(|p| p[2]).sum::<f32>(), if n[1] / l > 0.7 { 1.0 } else if n[0] < 0.0 { 0.78 } else { 0.58 }))
+    }).collect();
+    seen.sort_by(|a, b| a.2.total_cmp(&b.2));
+    for (p, q, _, shade) in seen {
+        let corners = std::array::from_fn(|i| ([x + size * (0.5 + p[i][0]), y + size * (0.5 - p[i][1])], uv(q.tile, q.uv[i])));
+        r.quad(Sheet::Atlas, corners, color(q.hue(), shade));
     }
 }
 
@@ -126,6 +133,7 @@ fn middle(r: &mut Renderer, y: f32, scale: f32, text: &str, color: [u8; 4]) {
 
 pub fn draw(app: &mut App, s: &Stats) {
     let (sim, blocks, models) = (&app.sim, &app.blocks, &app.models);
+    let scenes = app.scenes();
     let r = &mut app.render;
     if app.numbers {
         let (frame, cpu) = app.meter.means();
@@ -137,7 +145,7 @@ pub fn draw(app: &mut App, s: &Stats) {
         r.text(16.0, 74.0, 2.0, &format!("{:02}:{:02}{}", (sim.time / 1000 + 6) % 24, sim.time % 1000 * 60 / 1000, if sim.player.flying { "  Flying" } else { "" }), WHITE);
     }
     if let Some(b) = &app.bench {
-        r.text(16.0, 510.0, 2.0, &format!("Benchmark {}/{}: {}  Circle stops", b.scene + 1, SCENES.len(), SCENES[b.scene]), YELLOW);
+        r.text(16.0, 510.0, 2.0, &format!("Benchmark {}/{}: {}  Circle stops", b.scene + 1, scenes, SCENES[b.scene]), YELLOW);
         r.overlay();
         return;
     }
@@ -253,9 +261,9 @@ pub fn draw(app: &mut App, s: &Stats) {
             r.text(620.0, 82.0, 1.5, concat!("V", env!("CARGO_PKG_VERSION")), GREY);
             let on = |b: bool| if b { "On" } else { "Off" }.to_string();
             for (i, e) in MENU.iter().enumerate() {
-                let y = 116.0 + i as f32 * 31.0;
+                let y = 116.0 + i as f32 * 28.5;
                 if i == *at {
-                    r.rect(244.0, y - 7.0, 472.0, 29.0, [80, 88, 116, 255]);
+                    r.rect(244.0, y - 6.0, 472.0, 27.0, [80, 88, 116, 255]);
                 }
                 let (name, value) = match e {
                     Entry::Resume => ("Back to the game", String::new()),
@@ -265,10 +273,11 @@ pub fn draw(app: &mut App, s: &Stats) {
                     Entry::Hour => ("Time of day", format!("{:02}:00", (sim.time / 1000 + 6) % 24)),
                     Entry::Clock => ("Day and night pass", on(sim.clock_runs)),
                     Entry::Wild => ("Mobs appear", on(sim.wild)),
+                    Entry::Bright => ("Brightness", match app.bright { 0 => "Moody".into(), 10 => "Bright".into(), b => format!("{}%", b * 10) }),
                     Entry::Volume => ("Sound", if app.volume == 0 { "Off".into() } else { format!("{}", app.volume) }),
                     Entry::Numbers => ("Show FPS", on(app.numbers)),
                     Entry::Help => ("Controls", String::new()),
-                    Entry::Bench => ("Benchmark, 1 minute", String::new()),
+                    Entry::Bench => ("Benchmark, 1 to 2 minutes", String::new()),
                 };
                 r.text(256.0, y, 2.0, name, WHITE);
                 r.text(700.0 - width(&value, 2.0), y, 2.0, &value, YELLOW);

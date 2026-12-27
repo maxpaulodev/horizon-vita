@@ -2,3 +2,6 @@
 *.vpk
 *.hvw
 *.hvp
+/prepared/
+/out/
+/land/

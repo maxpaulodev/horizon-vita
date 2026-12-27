@@ -48,6 +48,7 @@
     "horizon-java-properties": "engine",
     "horizon-system": "engine",
     "horizon-threads": "engine",
+    "horizon-threads-console": "engine",
     "horizon-guest-stack": "engine",
     "horizon-world": "engine",
     "cargo-horizon-mod": "tool",
@@ -141,6 +142,7 @@
       "horizon-game-discovery",
       "horizon-engine-slots",
       "horizon-threads",
+      "horizon-threads-console",
       "horizon-guest-stack",
       "horizon-java-properties"
     ],

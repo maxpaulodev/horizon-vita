@@ -306,7 +306,7 @@ pub fn build(size: i32, jar: Option<&std::path::Path>) -> Result<(Header, Vec<Co
                     [mix([178.0, 190.0, 92.0], [112.0, 196.0, 88.0]), mix([150.0, 170.0, 60.0], [84.0, 168.0, 62.0]), [64, 118, 226]]
                 };
             }
-            let mut c = Column { x: cx, z: cz, sections: vec![None; SECTIONS], tints };
+            let mut c = Column { x: cx, z: cz, sections: vec![None; SECTIONS], tints, loot: Vec::new() };
             for z in 0..16 {
                 for x in 0..16 {
                     let (wx, wz) = (cx * 16 + x, cz * 16 + z);
@@ -429,7 +429,7 @@ pub fn build(size: i32, jar: Option<&std::path::Path>) -> Result<(Header, Vec<Co
         atlas_size,
         atlas,
         states,
-        index: Vec::new(),
+        ..Default::default()
     };
     Ok((header, columns))
 }

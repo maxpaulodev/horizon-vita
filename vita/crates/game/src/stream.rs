@@ -1,5 +1,6 @@
 //! The world in memory: loads and meshes columns on two worker threads, nearest first, takes changes to blocks, and
-//! writes changed columns to the memory card.
+//! writes changed columns to the memory card. Where the world file ends, new land is made (`making`).
+use crate::making::{Making, Place, Recipe};
 use crate::store::{Store, Tables};
 use horizon_vita_core::blocks::{Blocks, Land, World};
 use horizon_vita_core::edit::Area;
@@ -32,14 +33,15 @@ impl Hasher for Quick {
     }
 }
 pub type Map<V> = HashMap<At, V, BuildHasherDefault<Quick>>;
-type Set = HashSet<At, BuildHasherDefault<Quick>>;
+pub type Set = HashSet<At, BuildHasherDefault<Quick>>;
 
 enum Job {
     Load(At),
     Mesh(At, Box<Around>),
     /// Some sections of a column, a bit each.
     Patch(At, u64, Box<Around>),
-    Save(At, Arc<Column>),
+    /// A column, and whether the player changed it.
+    Save(At, Arc<Column>, bool),
     Game(String),
 }
 enum Done {
@@ -60,6 +62,8 @@ enum Slot {
     Loading,
     /// Outside the world, or damaged.
     Missing,
+    /// Nowhere yet: it is being made.
+    New,
     Ready(Arc<Column>),
 }
 
@@ -81,13 +85,18 @@ pub struct Stream {
     /// Sections to mesh again, and the columns that is under way for.
     stale: Map<u64>,
     patching: Set,
-    /// Changed columns by how many updates ago, and those being written.
-    unsaved: Map<u32>,
+    /// Sections that were held back and are now looked for.
+    asked: Map<u64>,
+    /// Changed or new columns, by how many updates ago and whether the player changed them, and those being written.
+    unsaved: Map<(u32, bool)>,
     saving: Set,
     /// The player's side of the game to write next, and whether one is being written.
     game: Option<String>,
     writing: bool,
     waiting: usize,
+    making: Option<Making>,
+    /// Whether new land is written to the card.
+    pub keep: bool,
     /// Offsets by distance, for the radius in `.0`.
     order: (i32, Vec<At>),
     pub errors: usize,
@@ -102,7 +111,7 @@ const THREADS: usize = 2;
 const REST: u32 = 180;
 
 impl Stream {
-    pub fn new(path: &str, header: Arc<Header>, models: Arc<Models>, blocks: Arc<Blocks>, store: Option<Store>) -> std::io::Result<Self> {
+    pub fn new(path: &str, header: Arc<Header>, models: Arc<Models>, blocks: Arc<Blocks>, store: Option<Store>, land: Option<Recipe>) -> std::io::Result<Self> {
         let shared = Arc::new(Shared { jobs: Mutex::default(), wake: Condvar::new(), header, models, store });
         let (send, done) = channel();
         for i in 0..THREADS {
@@ -112,14 +121,18 @@ impl Stream {
                 work(&shared, &send, file)
             })?;
         }
+        let making = land.and_then(|r| Making::start(r).map_err(|e| crate::platform::log(&format!("no new land: {e}"))).ok());
         Ok(Self {
             shared,
             blocks,
+            making,
+            keep: true,
             done,
             columns: Map::default(),
             meshed: Map::default(),
             stale: Map::default(),
             patching: Set::default(),
+            asked: Map::default(),
             unsaved: Map::default(),
             saving: Set::default(),
             game: None,
@@ -142,7 +155,7 @@ impl Stream {
     }
     /// Whether everything within `radius` is meshed.
     pub fn settled(&self, center: At, radius: i32) -> bool {
-        self.waiting == 0 && self.stale.is_empty() && (-radius..=radius).all(|z| (-radius..=radius).all(|x| self.settled_at((center.0 + x, center.1 + z))))
+        self.waiting == 0 && self.stale.is_empty() && self.asked.is_empty() && (-radius..=radius).all(|z| (-radius..=radius).all(|x| self.settled_at((center.0 + x, center.1 + z))))
     }
     fn settled_at(&self, at: At) -> bool {
         matches!(self.columns.get(&at), Some(Slot::Missing)) || self.meshed.get(&at) == Some(&true)
@@ -165,6 +178,13 @@ impl Stream {
         around[4].is_some().then(|| Box::new(around))
     }
 
+    /// Whether there is land beyond what the file holds, and how many columns of it were made since the start.
+    pub fn makes(&self) -> bool {
+        self.making.is_some()
+    }
+    pub fn made(&self) -> usize {
+        self.making.as_ref().map_or(0, |m| m.count)
+    }
     /// Writes the player's side of the game when the workers get to it.
     pub fn save_game(&mut self, text: String) {
         if self.shared.store.is_some() {
@@ -174,9 +194,13 @@ impl Stream {
     pub fn saved_games(&self) -> Vec<String> {
         self.shared.store.as_ref().map(Store::load_game).unwrap_or_default()
     }
+    /// Has sections meshed that were held back so far, a bit each.
+    pub fn fetch(&mut self, at: At, sections: u64) {
+        *self.asked.entry(at).or_insert(0) |= sections;
+    }
     /// Has all changes written at the next update.
     pub fn save_now(&mut self) {
-        self.unsaved.values_mut().for_each(|a| *a = REST);
+        self.unsaved.values_mut().for_each(|a| a.0 = REST);
     }
 
     /// Takes finished work and hands out more.
@@ -186,15 +210,19 @@ impl Stream {
             self.waiting -= 1;
             match done {
                 Done::Load(at, result) => {
+                    let none = if self.making.is_some() { Slot::New } else { Slot::Missing };
                     let slot = match result {
                         Ok(Some(c)) => Slot::Ready(Arc::new(c)),
-                        Ok(None) => Slot::Missing,
+                        Ok(None) => none,
                         Err(e) => {
                             crate::platform::log(&format!("column {at:?}: {e}"));
                             self.errors += 1;
-                            Slot::Missing
+                            none
                         }
                     };
+                    if let Some(m) = &mut self.making {
+                        m.stir();
+                    }
                     self.columns.insert(at, slot);
                 }
                 Done::Mesh(at, meshes) => {
@@ -223,7 +251,7 @@ impl Stream {
                             self.trouble = Some(e.to_string());
                             if let Some(at) = at {
                                 // Tried again after the usual rest.
-                                self.unsaved.entry(at).or_insert(0);
+                                self.unsaved.entry(at).or_insert((0, true));
                             }
                         }
                     }
@@ -235,15 +263,16 @@ impl Stream {
         for at in &news.gone {
             self.meshed.remove(at);
         }
+        self.make(center, radius);
         let mut urgent = Vec::new();
-        for (at, age) in &mut self.unsaved {
+        for (at, (age, changed)) in &mut self.unsaved {
             *age += 1;
             if (*age > REST || far(at) > radius + 2)
                 && !self.saving.contains(at)
                 && let Some(Slot::Ready(c)) = self.columns.get(at)
             {
                 self.saving.insert(*at);
-                urgent.push(Job::Save(*at, c.clone()));
+                urgent.push(Job::Save(*at, c.clone(), *changed));
             }
         }
         if !self.writing && let Some(text) = self.game.take() {
@@ -251,7 +280,7 @@ impl Stream {
             urgent.push(Job::Game(text));
         }
         for j in &urgent {
-            if let Job::Save(at, _) = j {
+            if let Job::Save(at, ..) = j {
                 self.unsaved.remove(at);
             }
         }
@@ -271,12 +300,21 @@ impl Stream {
         }
 
         if self.order.0 != radius {
-            let r = radius + 1;
+            let r = radius + if self.making.is_some() { 2 } else { 1 };
             let mut all: Vec<At> = (-r..=r).flat_map(|z| (-r..=r).map(move |x| (x, z))).collect();
             all.sort_by_key(|a| a.0 * a.0 + a.1 * a.1);
             self.order = (radius, all);
         }
         let mut new = Vec::new();
+        self.asked.retain(|at, _| self.meshed.contains_key(at));
+        // One at a time for each column, or an older mesh could come last.
+        let ready: Vec<At> = self.asked.keys().filter(|at| !self.patching.contains(at)).take(IN_FLIGHT.saturating_sub(self.waiting)).copied().collect();
+        for at in ready {
+            if let Some(around) = self.around(at) {
+                self.patching.insert(at);
+                new.push(Job::Patch(at, self.asked.remove(&at).unwrap_or(0), around));
+            }
+        }
         for o in &self.order.1 {
             if self.waiting + new.len() >= IN_FLIGHT {
                 break;
@@ -307,6 +345,36 @@ impl Stream {
             self.shared.wake.notify_all();
         }
         news
+    }
+
+    /// Has the missing columns in range made, and takes in those that are.
+    fn make(&mut self, center: At, radius: i32) {
+        let Some(making) = &mut self.making else { return };
+        let (columns, order) = (&self.columns, &self.order.1);
+        let wanted = || order.iter().filter(|o| o.0.abs().max(o.1.abs()) <= radius + 1).map(|o| (center.0 + o.0, center.1 + o.1)).filter(|at| matches!(columns.get(at), Some(Slot::New)));
+        let world = |at: At| match columns.get(&at) {
+            Some(Slot::Ready(c)) => Place::Ready(c.clone()),
+            Some(Slot::New) => Place::New,
+            _ => Place::Unknown,
+        };
+        match making.update(center, radius, wanted, world) {
+            Ok(made) => for c in made {
+                let at = (c.x, c.z);
+                // Left behind meanwhile, it is made again when one comes back.
+                if matches!(self.columns.get(&at), Some(Slot::New)) {
+                    self.columns.insert(at, Slot::Ready(Arc::new(c)));
+                    if self.keep {
+                        self.unsaved.insert(at, (0, false));
+                    }
+                }
+            },
+            Err(e) => {
+                crate::platform::log(&format!("no new land: {e}"));
+                self.making = None;
+                self.order.0 = -1;
+                self.columns.values_mut().filter(|s| matches!(s, Slot::New)).for_each(|s| *s = Slot::Missing);
+            }
+        }
     }
 }
 
@@ -382,13 +450,21 @@ impl Land for Stream {
                 *self.stale.entry(place(i)).or_insert(0) |= area.stale[i];
             }
             if area.changed[i] {
-                self.unsaved.entry(place(i)).or_insert(0);
+                self.unsaved.entry(place(i)).or_insert((0, true)).1 = true;
             }
         }
         done
     }
     fn world(&self) -> &dyn World {
         self
+    }
+    fn unlock(&mut self, at: [i32; 3]) -> Option<String> {
+        let place = (at[0] >> 4, at[2] >> 4);
+        let Some(Slot::Ready(c)) = self.columns.get_mut(&place) else { return None };
+        let i = c.loot.iter().position(|l| l.0 == at)?;
+        let table = Arc::make_mut(c).loot.swap_remove(i).1;
+        self.unsaved.entry(place).or_insert((0, true)).1 = true;
+        Some(table)
     }
 }
 
@@ -419,9 +495,9 @@ fn work(shared: &Shared, send: &Sender<Done>, file: File) {
                 }
                 None => format::read_column(&mut file, h, at.0, at.1),
             }),
-            Job::Mesh(at, around) => Done::Mesh(at, (0..h.sections as usize).map(|sy| mesh(shared, &mut mesher, at, &around, sy)).collect()),
-            Job::Patch(at, mask, around) => Done::Patch(at, (0..h.sections as usize).filter(|sy| mask >> sy & 1 != 0).map(|sy| (sy, mesh(shared, &mut mesher, at, &around, sy))).collect()),
-            Job::Save(at, c) => Done::Save(Some(at), store.map_or(Ok(()), |s| s.save(&c))),
+            Job::Mesh(at, around) => Done::Mesh(at, (0..h.sections as usize).map(|sy| mesh(shared, &mut mesher, at, &around, sy, false)).collect()),
+            Job::Patch(at, mask, around) => Done::Patch(at, (0..h.sections as usize).filter(|sy| mask >> sy & 1 != 0).map(|sy| (sy, mesh(shared, &mut mesher, at, &around, sy, true))).collect()),
+            Job::Save(at, c, changed) => Done::Save(Some(at), store.map_or(Ok(()), |s| if changed { s.save(&c) } else { s.keep(&c) })),
             Job::Game(text) => Done::Save(None, store.map_or(Ok(()), |s| s.save_game(&text))),
         };
         if send.send(done).is_err() {
@@ -430,7 +506,8 @@ fn work(shared: &Shared, send: &Sender<Done>, file: File) {
     }
 }
 
-fn mesh(shared: &Shared, mesher: &mut Mesher, at: At, around: &Around, sy: usize) -> Mesh {
+/// A section's mesh; without `all` a dark one is held back.
+fn mesh(shared: &Shared, mesher: &mut Mesher, at: At, around: &Around, sy: usize, all: bool) -> Mesh {
     let refs: [Option<&Column>; 9] = std::array::from_fn(|i| around[i].as_deref());
     let middle = refs[4].expect("the column being meshed");
     if middle.sections.get(sy).is_none_or(Option::is_none) {
@@ -438,5 +515,6 @@ fn mesh(shared: &Shared, mesher: &mut Mesher, at: At, around: &Around, sy: usize
     }
     mesher.padded.fill(&refs, sy, shared.models.edge);
     let corner = [at.0 * 16, (shared.header.min_section + sy as i32) * 16, at.1 * 16];
-    mesher.build(&shared.models, corner.map(|b| b - origin(b)), &middle.tints)
+    let base = corner.map(|b| b - origin(b));
+    if all { mesher.build(&shared.models, base, &middle.tints) } else { mesher.glance(&shared.models, base, &middle.tints) }
 }

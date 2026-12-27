@@ -1,6 +1,6 @@
 # Horizon Vita
 
-An unofficial client for the PS Vita, built around [Horizon](../README.md): build, dig and live among mobs in a world prepared on a PC. The aim is a steady 60 fps.
+An unofficial client for the PS Vita, built around [Horizon](../README.md): build, dig and live among mobs, in Minecraft's own land if you own the game. The aim is a steady 60 fps.
 
 Not made or endorsed by the Horizon team, Mojang or Microsoft. No Minecraft files are included: the demo world, the mobs, the items and the sounds are all made by this project's own code. If you own Minecraft: Java Edition, it can wear that game's looks, taken from your own copy on your own PC.
 
@@ -21,16 +21,29 @@ cargo run --release -p horizon-vita-convert -- demo world.hvw --jar $JAR
 
 Copy both to `ux0:data/HorizonVita/`. The two go together, and with the version of the client that made them; what was built in the demo world stays. These files hold Mojang's work: keep them to yourself. Made for 26.4.1; other versions may lack a model or picture, and the converter then says which.
 
+For **Minecraft's own land**, biomes, caves, villages and all, without end:
+
+```sh
+# In the folder above this one: Horizon's own preparation computes the generator's tables from your game.
+# It needs the version's server jar and Java 25, and takes about half a minute.
+cargo run --release -p horizon-prepare -- --prepare --server-jar server.jar --minecraft-dir ~/.minecraft --root . --output vita/prepared
+# Here:
+cargo run --release -p horizon-vita-convert -- land prepared $JAR out
+```
+
+Copy `out/world.hvw`, the folder `out/land` and `game.hvp` to `ux0:data/HorizonVita/`. The world file holds the land around the start; the console makes the rest from `land` as you get there and keeps it on the card. `--center X Z` starts elsewhere, `--radius` says how many chunks to make beforehand each way (20).
+
 For **your own world**:
 
 ```sh
 cargo run --release -p horizon-vita-convert -- world <world folder> <game jar> world.hvw --radius 24
 ```
 
-The jar is your own game's, `.minecraft/versions/<version>/<version>.jar`. Copy the result to `ux0:data/HorizonVita/world.hvw`; `game.hvp` goes with it. Worlds prepared for 0.1 must be prepared again.
+The jar is your own game's, `.minecraft/versions/<version>/<version>.jar`. Copy the result to `ux0:data/HorizonVita/world.hvw`; `game.hvp` goes with it. Worlds prepared for 0.1 must be prepared again. An imported world ends where the file does.
 
 ## What there is
 
+- **Minecraft's land**, made by Horizon's generator, which follows the game's own seed for seed: hills, ores, caves, trees and buildings. The PC and the console use the same tables, so what one makes fits what the other made. Chests in them hold what the game's tables say.
 - **Building:** break and place blocks, with light, water, lava, falling sand and the terrain's mesh following at once. Doors, trapdoors, gates, beds, ladders, torches on walls, chests; fences, panes and walls join, stairs turn corners.
 - **Two modes:** creative (every block and item in lists, flying) and survival.
 - **Survival** with the game's own data: mining times and the tool each block wants, drops, 1000 crafting recipes, furnace, blast furnace, smoker, stonecutter, hunger, armour, wear, blows that need time to gather, bow, bucket, fields and crops, bone meal, saplings that become trees, fire, TNT, sleep. Beside the crafting grid is a list of all that can be made of what one has.
@@ -56,7 +69,7 @@ The jar is your own game's, `.minecraft/versions/<version>/<version>.jar`. Copy 
 
 In a window: ✕ takes or puts all, □ half or one, △ sends it to the other side, ◯ closes; touch works too. Left of the slots are the recipes.
 
-The menu has the mode, a new survival with empty hands, render distance (2 to 8 chunks), time, mobs, sound and the benchmark: one minute, four scenes, vsync off, every frame saved to `ux0:data/HorizonVita/bench-r<chunks>.csv`. `log.txt` beside it holds the results and any error.
+The menu has the mode, a new survival with empty hands, render distance (2 to 8 chunks), time, mobs, brightness, sound and the benchmark: four scenes in a minute and one over land made on the way, vsync off, every frame saved to `ux0:data/HorizonVita/bench-r<chunks>.csv`. `log.txt` beside it holds the results and any error.
 
 ## Build
 
@@ -77,9 +90,13 @@ cargo run --release -p horizon-vita -- world.hvw out.png --mobs --press r:0.5,ri
 |---|---|
 | `core` | The `.hvw` format, mesher, cave culling, and the game's rules: blocks, light, water, player, mobs, items. No platform code; tested on a PC |
 | `game` | Streaming, saving, renderer, screens; `vita.rs` is the console, `pc.rs` the preview |
+| `land` | New land: Horizon's `horizon-world` generator behind a few calls, and the tables it reads, cut down for a console |
+| `threads` | What `horizon-world` asks of Horizon's threads, for a machine without its operating system |
 | `convert` | Runs on a PC. Reads worlds and models with Horizon's own `horizon-world`, `horizon-core` and `horizon-assets` |
 
-- The game runs on core 0; two workers read and mesh columns on cores 1 and 2.
+- The game runs on core 0; two workers read and mesh columns on cores 1 and 2. Two more make new land on the same cores and step back whenever the workers have something to do (`game/src/making.rs`).
+- A new column goes through bare ground, furnishing (which reaches into its neighbours), and light, which looks at the eight columns around (`core/src/finish.rs`). About 125 MB of the 192 the game gives itself are in use while land is made.
+- Sections no sky shines into are most of Minecraft's faces, and are turned into some only once somebody could see them.
 - A vertex is 16 bytes. Opaque faces are grouped by direction, so those facing away are never sent.
 - Sections hidden behind solid ground are skipped by a walk through open sections, as Minecraft does.
 - Leaves are Minecraft's "fast" ones. The opaque pass has no alpha test, which would switch off the GPU's hidden surface removal.
@@ -89,12 +106,13 @@ cargo run --release -p horizon-vita -- world.hvw out.png --mobs --press r:0.5,ri
 - A changed block mends the light around it in place (`core/src/edit.rs`); the sections it touches go to the workers before anything else.
 - Mob behaviour is ported from Horizon's `horizon-client/src/mobs`: goal selector and goals, path search, move, look and body control, walking physics and leg swing. Water and lava are `horizon-world`'s `level/fluids.rs`, mining `horizon-items`' `mining.rs`. At most two paths are searched for in a tick.
 - What blocks and items do goes by the player's own jar: `convert/src/facts.rs` reads hardness from the code that lists the blocks, and tags, recipes and loot tables from its data. `core/src/loot.rs`, `recipes.rs` and `window.rs` play by them; `place.rs` holds how blocks are put down and join.
+- The sides of grass blocks come in the greens of all biomes, a texture each: tinting a second layer would cost every hillside its speed.
 - Things grow in the 7 by 7 chunks around the player, three blocks a section each tick as in the game.
 - Saves name blocks, not numbers, so they survive a new version of the world file.
 - Shaders are compiled on the console at start.
 
 ## Not there yet
 
-Generating terrain on the console, redstone, rails, signs, pots, double chests, experience, enchanting, brewing, the other mobs, Minecraft's sounds, other dimensions. Items for these can be made or had, but do nothing. Without `game.hvp` there are no recipes. Imports cover the Overworld from y -64 to 319, without the mobs saved in it.
+Villagers and the other mobs, redstone, rails, signs, pots, double chests, experience, enchanting, brewing, Minecraft's sounds, other dimensions. Swamps full of mangroves are drawn slower than the rest. Items for these can be made or had, but do nothing. Without `game.hvp` there are no recipes. Imports cover the Overworld from y -64 to 319, without the mobs saved in it.
 
 LGPL-3.0-or-later, as Horizon. Drawn with Rinnegatamante's [vitaGL](https://github.com/Rinnegatamante/vitaGL).

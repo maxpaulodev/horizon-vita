@@ -30,8 +30,12 @@ pub struct Mesh {
     /// Where each group starts, in quads: 7 opaque groups, plants, other cutout, translucent, then the end.
     pub starts: [u32; GROUPS + 1],
     pub links: Links,
+    /// No sky reaches the section: most of these lie in caves that nobody sees into.
+    pub dark: bool,
+    /// Its faces were left out, for whoever comes to see it to ask for.
+    pub held: bool,
 }
-/// Cutout that lies along no axis: grass, flowers. From afar it can be left out.
+/// Cutout that lies along no axis, as grass and flowers, or is small. From afar it can be left out.
 pub const PLANT_GROUP: usize = 7;
 pub const CUTOUT_GROUP: usize = 8;
 pub const TRANSLUCENT_GROUP: usize = 9;
@@ -64,6 +68,10 @@ const fn pad(x: i32, y: i32, z: i32) -> usize {
 impl Padded {
     pub fn new() -> Box<Self> {
         Box::new(Self { blocks: [0; PAD * PAD * PAD], light: [0; PAD * PAD * PAD] })
+    }
+    /// Whether no light of the sky falls into it.
+    fn dark(&self) -> bool {
+        self.light.iter().all(|l| l >> 4 == 0)
     }
     /// Copies section `sy` of the middle column. `around` is the 3×3 columns, z first then x; a missing one is
     /// taken as solid dark rock (`edge`), which draws nothing against it.
@@ -115,16 +123,29 @@ const SHADE: [f32; 7] = [0.5, 1.0, 0.8, 0.8, 0.6, 0.6, 1.0];
 pub struct Models {
     pub states: Vec<State>,
     opaque: Vec<bool>,
+    /// States that hide what is behind them: opaque ones, and leaves, whose holes are filled in here.
+    hides: Vec<bool>,
+    /// Full blocks standing in water, which hide each other's sides.
+    wet: Vec<bool>,
     /// An opaque state used beyond the loaded world.
     pub edge: u16,
     atlas_cells: usize,
     atlas_size: usize,
+    greens: Vec<[u8; 3]>,
 }
 impl Models {
-    pub fn new(states: Vec<State>, atlas_size: usize) -> Self {
+    pub fn new(states: Vec<State>, atlas_size: usize, greens: Vec<[u8; 3]>) -> Self {
         let opaque: Vec<bool> = states.iter().map(|s| s.is(OPAQUE)).collect();
+        let full = |quads: &[Quad]| (0..6u8).all(|d| quads.iter().any(|q| q.cull == d && q.dir == d && q.pos.iter().flatten().all(|v| [0, UNITS].contains(v)) && q.pos[0] != q.pos[2]));
+        let hides = states.iter().map(|s| s.is(OPAQUE) || s.flags == CULL_SAME && full(&s.quads)).collect();
+        let wet = states.iter().map(|s| s.is(FLUID) && s.quads.get(6..).is_some_and(full)).collect();
         let edge = opaque.iter().position(|&o| o).unwrap_or(0) as u16;
-        Self { states, opaque, edge, atlas_cells: atlas_size / CELL, atlas_size }
+        Self { states, opaque, hides, wet, edge, atlas_cells: atlas_size / CELL, atlas_size, greens }
+    }
+    /// Which of the greens is nearest to a colour.
+    fn green(&self, c: [u8; 3]) -> u16 {
+        let far = |g: &[u8; 3]| (0..3).map(|i| (g[i] as i32 - c[i] as i32).pow(2)).sum::<i32>();
+        self.greens.iter().enumerate().min_by_key(|g| far(g.1)).map_or(0, |g| g.0 as u16)
     }
     /// Where a point of a tile lies on the atlas, 65535 = 1.
     pub fn uv(&self, tile: u16, uv: [u8; 2]) -> [u16; 2] {
@@ -143,10 +164,12 @@ pub struct Mesher {
     groups: [Vec<Vertex>; GROUPS],
     seen: Box<[bool; SECTION]>,
     stack: Vec<u16>,
+    /// The green of each 4×4 cell's turf.
+    turf: [u16; 16],
 }
 impl Default for Mesher {
     fn default() -> Self {
-        Self { padded: Padded::new(), groups: Default::default(), seen: Box::new([false; SECTION]), stack: Vec::new() }
+        Self { padded: Padded::new(), groups: Default::default(), seen: Box::new([false; SECTION]), stack: Vec::new(), turf: [0; 16] }
     }
 }
 
@@ -160,6 +183,7 @@ impl Mesher {
     /// Meshes the section in `self.padded`; `base` is its lowest corner in blocks from the [`origin`].
     pub fn build(&mut self, models: &Models, base: [i32; 3], tints: &[Tint; 16]) -> Mesh {
         self.groups.iter_mut().for_each(Vec::clear);
+        self.turf = tints.map(|t| models.green(t[0]));
         let mut opaque_count = 0;
         for y in 0..S as i32 {
             for z in 0..S as i32 {
@@ -174,7 +198,7 @@ impl Mesher {
                 }
             }
         }
-        let mut mesh = Mesh { links: self.links(models, opaque_count), ..Default::default() };
+        let mut mesh = Mesh { links: self.links(models, opaque_count), dark: self.padded.dark(), ..Default::default() };
         let total: usize = self.groups.iter().map(Vec::len).sum();
         mesh.vertices.reserve_exact(total);
         for (i, g) in self.groups.iter().enumerate() {
@@ -183,6 +207,17 @@ impl Mesher {
         }
         mesh.starts[GROUPS] = (mesh.vertices.len() / 4) as u32;
         mesh
+    }
+
+    /// As `build`, but a dark section is only looked at, not turned into faces.
+    pub fn glance(&mut self, models: &Models, base: [i32; 3], tints: &[Tint; 16]) -> Mesh {
+        if !self.padded.dark() {
+            return self.build(models, base, tints);
+        }
+        let opaque = (0..SECTION as i32).filter(|i| models.opaque[self.padded.blocks[pad(i & 15, i >> 8, i >> 4 & 15)] as usize]).count();
+        // Solid rock amid rock has no faces to ask for, and neither has air.
+        let held = self.padded.blocks.iter().any(|&b| !models.hides[b as usize]) && (0..SECTION as i32).any(|i| self.padded.blocks[pad(i & 15, i >> 8, i >> 4 & 15)] != 0);
+        Mesh { links: self.links(models, opaque), dark: true, held, ..Default::default() }
     }
 
     fn block(&mut self, m: &Models, base: [i32; 3], tints: &[Tint; 16], p: [i32; 3], at: usize, id: u16) {
@@ -199,7 +234,7 @@ impl Mesher {
         let mut hidden = 0u8;
         for (d, step) in STEPS.iter().enumerate() {
             let n = self.padded.blocks[(at as i32 + step) as usize] as usize;
-            if m.opaque[n] || (state.is(CULL_SAME) && !state.is(FLUID) && n != 0 && m.states[n].group == state.group) {
+            if m.hides[n] || (n == id as usize && m.wet[n]) || (state.is(CULL_SAME) && !state.is(FLUID) && n != 0 && m.states[n].group == state.group) {
                 hidden |= 1 << d;
             }
         }
@@ -213,7 +248,7 @@ impl Mesher {
             let group = if state.is(TRANSLUCENT) && !state.is(FLUID) {
                 TRANSLUCENT_GROUP
             } else if state.is(CUTOUT) || state.is(FLUID) {
-                if q.dir == 6 { PLANT_GROUP } else { CUTOUT_GROUP }
+                if q.dir == 6 || state.is(SMALL) { PLANT_GROUP } else { CUTOUT_GROUP }
             } else {
                 q.dir as usize
             };
@@ -272,9 +307,11 @@ impl Mesher {
     #[inline]
     fn quad(&mut self, m: &Models, base: [i32; 3], tints: &[Tint; 16], p: [i32; 3], at: usize, q: &Quad, group: usize) {
         let shade = if q.shade != 0 { SHADE[q.dir as usize] } else { 1.0 };
-        let tint = match q.tint {
-            0 => [255.0; 3],
-            t => tints[((p[2] >> 2) * 4 + (p[0] >> 2)) as usize][t as usize - 1].map(f32::from),
+        let cell = ((p[2] >> 2) * 4 + (p[0] >> 2)) as usize;
+        let (tint, tile) = match q.tint {
+            0 => ([255.0; 3], q.tile),
+            TURF => ([255.0; 3], q.tile + self.turf[cell]),
+            t => (tints[cell][t as usize - 1].map(f32::from), q.tile),
         };
         let mut out = [Vertex { pos: [0; 3], light: 0, uv: [0; 2], color: [255; 4] }; 4];
         let mut bright = [0.0; 4];
@@ -287,7 +324,7 @@ impl Mesher {
             };
             v.pos = std::array::from_fn(|a| ((base[a] + p[a]) * UNITS as i32) as i16 + q.pos[i][a]);
             v.light = (c.sky * 8.0) as i16 * 128 + (c.block * 8.0) as i16;
-            v.uv = m.uv(q.tile, q.uv[i]);
+            v.uv = m.uv(tile, q.uv[i]);
             let k = shade * c.ao;
             v.color = [(tint[0] * k) as u8, (tint[1] * k) as u8, (tint[2] * k) as u8, 255];
             bright[i] = c.ao * 16.0 + c.sky.max(c.block);
@@ -423,10 +460,10 @@ mod tests {
     use super::*;
     fn models() -> Models {
         let cube = |flags| State { flags, group: 1, quads: box_quads([0, 0, 0, 32, 32, 32], [0; 6], [0; 6]), ..Default::default() };
-        Models::new(vec![State::default(), cube(OPAQUE), State { group: 2, fluid_height: 28, ..cube(FLUID | TRANSLUCENT) }], 64)
+        Models::new(vec![State::default(), cube(OPAQUE), State { group: 2, fluid_height: 28, ..cube(FLUID | TRANSLUCENT) }], 64, Vec::new())
     }
     fn mesh(set: &[([usize; 3], u16)]) -> Mesh {
-        let mut c = Column { x: 0, z: 0, sections: vec![Some(Section::new(15)), Some(Section::new(15)), None], tints: [[[255; 3]; 3]; 16] };
+        let mut c = Column { x: 0, z: 0, sections: vec![Some(Section::new(15)), Some(Section::new(15)), None], tints: [[[255; 3]; 3]; 16], loot: Vec::new() };
         for &([x, y, z], id) in set {
             c.sections[y / 16].as_mut().unwrap().blocks[index(x, y % 16, z)] = id;
         }

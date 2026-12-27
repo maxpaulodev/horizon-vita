@@ -202,6 +202,7 @@ fn entry(data: &Data, v: &Value, after: &[Value]) -> Option<Entry> {
             }
             Some(Entry::Item { name: bare(v["name"].as_str()?).into(), when, counts, smelts })
         }
+        "empty" => Some(Entry::Nothing),
         "alternatives" => Some(Entry::First(when, v["children"].as_array()?.iter().filter_map(|c| entry(data, c, after)).collect())),
         "loot_table" => {
             let inner = match v["value"].as_str() {
@@ -217,9 +218,14 @@ fn pools(data: &Data, table: &Value) -> Vec<Pool> {
     let all = table["pools"].as_array().into_iter().flatten().map(|p| (p, listed(&p["modifier"]))).map(|(p, after)| Pool {
         when: condition(&p["condition"]),
         rolls: count(&p["rolls"]),
-        entries: p["entries"].as_array().into_iter().flatten().filter_map(|e| entry(data, e, &after)).collect(),
+        entries: p["entries"].as_array().into_iter().flatten().filter_map(|e| Some((e["weight"].as_u64().unwrap_or(1).min(9999) as u16, entry(data, e, &after)?))).collect(),
     });
     all.filter(|p| p.when != When::Never && !p.entries.is_empty()).collect()
+}
+/// What lies in the chests of the game's buildings, by the tables' names.
+pub fn chests(data: &Data) -> Vec<(String, Vec<Pool>)> {
+    let names = data.0.names().filter_map(|n| n.strip_prefix("data/minecraft/loot_table/")?.strip_suffix(".json")).filter(|n| n.starts_with("chests/"));
+    names.map(|n| (n.to_string(), pools(data, &data.json(&format!("data/minecraft/loot_table/{n}.json"))))).filter(|t| !t.1.is_empty()).collect()
 }
 pub fn spoils(data: &Data, mob: &str) -> Vec<Pool> {
     pools(data, &data.json(&format!("data/minecraft/loot_table/entities/{mob}.json")))

@@ -1,9 +1,11 @@
 //! What the player changed, kept beside the world it belongs to: a file for each changed column and one for the rest.
+//! Land made on the console is kept too, as making it anew takes longer: sixteen by sixteen columns to a file, each
+//! written once at its end.
 use horizon_vita_core::format::{self, Column, Header};
 use horizon_vita_core::blocks::{Blocks, split};
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"HVE1";
@@ -17,7 +19,18 @@ pub struct Store {
     /// Tells apart lists of block states: a new version of the world file may number its blocks anew.
     table: u64,
     blocks: Arc<Blocks>,
+    /// What each file of new land read so far holds.
+    land: Mutex<HashMap<(i32, i32), Region>>,
 }
+#[derive(Default)]
+struct Region {
+    /// Where each column's bytes are and how many.
+    columns: HashMap<(i32, i32), (u64, u32)>,
+    /// The end of what is whole.
+    end: u64,
+}
+/// Before each column in a file of new land: its place, length and sum.
+const RECORD: usize = 20;
 
 /// Old numbers to new ones, for a table other than this world's.
 pub type Tables = HashMap<u64, Option<Vec<u16>>>;
@@ -25,10 +38,16 @@ pub type Tables = HashMap<u64, Option<Vec<u16>>>;
 impl Store {
     pub fn open(root: &str, h: &Header, blocks: Arc<Blocks>) -> io::Result<Self> {
         let mut place = Vec::new();
-        for v in [h.min_section, h.sections as i32, h.min_x, h.min_z, h.size_x as i32, h.size_z as i32] {
-            place.extend(v.to_le_bytes());
+        if let Some(seed) = h.seed {
+            // The same land however much of it the file holds.
+            place.extend(b"seed");
+            place.extend(seed.to_le_bytes());
+        } else {
+            for v in [h.min_section, h.sections as i32, h.min_x, h.min_z, h.size_x as i32, h.size_z as i32] {
+                place.extend(v.to_le_bytes());
+            }
+            h.spawn.iter().for_each(|v| place.extend(v.to_bits().to_le_bytes()));
         }
-        h.spawn.iter().for_each(|v| place.extend(v.to_bits().to_le_bytes()));
         let saves = Path::new(root).join("saves");
         let folder = saves.join(format!("{:016x}", hash(&place)));
         // One level at a time, whatever the system calls a folder that is there already.
@@ -45,19 +64,82 @@ impl Store {
         if read(&file).is_none() {
             write(&file, &sealed(list.as_bytes()))?;
         }
-        Ok(Self { folder, table, blocks })
+        Ok(Self { folder, table, blocks, land: Mutex::default() })
     }
     fn column(&self, x: i32, z: i32) -> PathBuf {
         self.folder.join(format!("c.{x}.{z}"))
     }
-    pub fn save(&self, c: &Column) -> io::Result<()> {
+    fn body(&self, c: &Column) -> Vec<u8> {
         let mut body = self.table.to_le_bytes().to_vec();
         body.extend(format::encode_column(c));
-        write(&self.column(c.x, c.z), &sealed(&body))
+        body
     }
-    /// The changed column, if it was changed.
+    pub fn save(&self, c: &Column) -> io::Result<()> {
+        write(&self.column(c.x, c.z), &sealed(&self.body(c)))
+    }
+    /// Keeps a column of new land that nobody has changed.
+    pub fn keep(&self, c: &Column) -> io::Result<()> {
+        let body = self.body(c);
+        let mut land = self.land.lock().unwrap();
+        let (path, region) = self.region(&mut land, c.x, c.z);
+        if region.columns.contains_key(&(c.x, c.z)) {
+            return Ok(());
+        }
+        let mut record = Vec::with_capacity(RECORD + body.len());
+        record.extend(c.x.to_le_bytes());
+        record.extend(c.z.to_le_bytes());
+        record.extend((body.len() as u32).to_le_bytes());
+        record.extend(hash(&body).to_le_bytes());
+        record.extend(&body);
+        let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
+        // Over anything that was cut short.
+        file.seek(SeekFrom::Start(region.end))?;
+        file.write_all(&record)?;
+        region.columns.insert((c.x, c.z), (region.end + RECORD as u64, body.len() as u32));
+        region.end += record.len() as u64;
+        Ok(())
+    }
+    fn region<'a>(&self, land: &'a mut HashMap<(i32, i32), Region>, x: i32, z: i32) -> (PathBuf, &'a mut Region) {
+        let at = (x >> 4, z >> 4);
+        let path = self.folder.join(format!("l.{}.{}", at.0, at.1));
+        let region = land.entry(at).or_insert_with(|| {
+            let mut r = Region::default();
+            let Ok(mut file) = std::fs::File::open(&path) else { return r };
+            let size = file.metadata().map_or(0, |m| m.len());
+            let mut head = [0; RECORD];
+            while file.seek(SeekFrom::Start(r.end)).is_ok() && file.read_exact(&mut head).is_ok() {
+                let word = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap());
+                let (place, len) = ((word(0) as i32, word(4) as i32), word(8));
+                let next = r.end + RECORD as u64 + len as u64;
+                if next > size || (place.0 >> 4, place.1 >> 4) != at {
+                    break;
+                }
+                r.columns.insert(place, (r.end + RECORD as u64, len));
+                r.end = next;
+            }
+            r
+        });
+        (path, region)
+    }
+    fn kept(&self, x: i32, z: i32) -> Option<Vec<u8>> {
+        let mut land = self.land.lock().unwrap();
+        let (path, region) = self.region(&mut land, x, z);
+        let &(at, len) = region.columns.get(&(x, z))?;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut bytes = vec![0; len as usize + 8];
+        file.seek(SeekFrom::Start(at - 8)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        let (sum, body) = bytes.split_at(8);
+        if hash(body).to_le_bytes() != sum {
+            // Damaged: it is made and written again.
+            region.columns.remove(&(x, z));
+            return None;
+        }
+        Some(body.to_vec())
+    }
+    /// The changed column, if it was changed, or one made here before.
     pub fn load(&self, x: i32, z: i32, h: &Header, tables: &mut Tables) -> Option<Column> {
-        let body = read(&self.column(x, z))?;
+        let body = read(&self.column(x, z)).or_else(|| h.seed.and_then(|_| self.kept(x, z)))?;
         let (table, packed) = body.split_at_checked(8)?;
         let table = u64::from_le_bytes(table.try_into().ok()?);
         if table == self.table {
@@ -123,7 +205,7 @@ mod tests {
     fn column() -> Column {
         let mut s = Section::new(3);
         (s.blocks[0], s.blocks[1], s.blocks[2]) = (1, 2, 3);
-        Column { x: 1, z: 2, sections: vec![Some(s), None], tints: [[[9; 3]; 3]; 16] }
+        Column { x: 1, z: 2, sections: vec![Some(s), None], tints: [[[9; 3]; 3]; 16], loot: Vec::new() }
     }
     #[test]
     fn changes_survive_new_block_numbers_and_a_lost_write() {
@@ -148,5 +230,31 @@ mod tests {
         store.save(&column()).unwrap();
         std::fs::write(with_new(&path), b"HVE1abc").unwrap();
         assert!(store.load(1, 2, &old, &mut tables).is_some());
+    }
+    #[test]
+    fn new_land_is_kept_through_a_lost_write_and_gives_way_to_changes() {
+        let root = std::env::temp_dir().join(format!("hvw-land-{}", std::process::id()));
+        let root = root.to_str().unwrap();
+        let h = Header { seed: Some(9), ..header(&["air", "stone", "dirt", "sand"]) };
+        let open = || Store::open(root, &h, Arc::new(Blocks::new(&h.states))).unwrap();
+        let at = |x, z| Column { x, z, ..column() };
+        let store = open();
+        store.keep(&at(-1, 20)).unwrap();
+        store.keep(&at(-3, 17)).unwrap();
+        // The power goes in the middle of the third.
+        let file = store.folder.join("l.-1.1");
+        let whole = std::fs::metadata(&file).unwrap().len();
+        store.keep(&at(-4, 18)).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(whole + 30).unwrap();
+        let store = open();
+        let mut tables = Tables::new();
+        let mut there = |s: &Store, x, z| s.load(x, z, &h, &mut tables).map(|c| c.sections[0].as_ref().unwrap().blocks[1]);
+        assert_eq!((there(&store, -1, 20), there(&store, -3, 17), there(&store, -4, 18)), (Some(2), Some(2), None));
+        store.keep(&at(-4, 18)).unwrap();
+        let mut dug = at(-3, 17);
+        dug.sections[0].as_mut().unwrap().blocks[1] = 0;
+        store.save(&dug).unwrap();
+        let store = open();
+        assert_eq!((there(&store, -3, 17), there(&store, -4, 18)), (Some(0), Some(2)));
     }
 }

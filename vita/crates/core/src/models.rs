@@ -394,7 +394,7 @@ pub fn block(out: &mut Vec<Vertex>, quads: &[crate::format::Quad], uv: impl Fn(u
         } else {
             1.0
         };
-        let t = tint[q.tint as usize];
+        let t = tint[q.hue()];
         let color = tinted(std::array::from_fn(|i| light[i] * t[i]), bright, 255);
         out.extend((0..4).map(|i| Vertex { pos: f.apply(q.pos[i].map(|v| v as f32 / 32.0 - 0.5)), uv: uv(q.tile, q.uv[i]), color }));
     }

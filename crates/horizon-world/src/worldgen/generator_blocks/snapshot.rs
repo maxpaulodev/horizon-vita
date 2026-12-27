@@ -112,6 +112,30 @@ fn read_from(cache: &Path, dir: &Path, registry: &'static BlockRegistry) -> Opti
     }
 }
 
+/// The three tables in one file beside the bundle's other block files, for a machine that is given only that: a
+/// console has neither the time nor the memory for the NBT they come from.
+pub(super) const TRAVELLING: &str = "tables.bin";
+
+pub(super) fn to_travel(dir: &Path, registry: &'static BlockRegistry) -> io::Result<Vec<u8>> {
+    let tables = super::read_tables(dir, registry).map_err(|e| io::Error::other(e.to_string()))?;
+    postcard::to_allocvec(&Snapshot::capture(&tables)).map_err(io::Error::other)
+}
+
+/// The tables of [`to_travel`], if the bundle has them.
+pub(super) fn travelled(
+    dir: &Path,
+    registry: &'static BlockRegistry,
+) -> io::Result<Option<Tables>> {
+    let bytes = match std::fs::read(dir.join(TRAVELLING)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let snapshot: Snapshot = postcard::from_bytes(&bytes).map_err(io::Error::other)?;
+    drop(bytes);
+    snapshot.restore(registry).map(Some)
+}
+
 /// Keep `tables` for the next start. The capture is taken here; the key, the
 /// encoding and the write run on a thread of their own, so the load doesn't
 /// wait for them.

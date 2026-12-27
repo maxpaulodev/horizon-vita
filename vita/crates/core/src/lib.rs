@@ -4,6 +4,7 @@ pub mod blocks;
 pub mod clock;
 pub mod cull;
 pub mod edit;
+pub mod finish;
 pub mod font;
 pub mod format;
 pub mod math;

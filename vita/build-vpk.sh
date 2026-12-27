@@ -22,7 +22,8 @@ arm-vita-eabi-strip -g "$work/game.elf"
 vita-elf-create "$work/game.elf" "$work/game.velf"
 # Not a safe self: vitaGL reads the shader compiler from ur0:, which some consoles keep from safe ones.
 vita-make-fself -c "$work/game.velf" "$work/eboot.bin"
-vita-mksfoex -s TITLE_ID=HRZN00001 -s APP_VER="$vita_version" -s VERSION="$vita_version" "Horizon Vita" "$work/param.sfo"
+# ATTRIBUTE2: 109 MB more than a game usually gets.
+vita-mksfoex -d ATTRIBUTE2=12 -s TITLE_ID=HRZN00001 -s APP_VER="$vita_version" -s VERSION="$vita_version" "Horizon Vita" "$work/param.sfo"
 rm -f -- "$out"
 vita-pack-vpk -s "$work/param.sfo" -b "$work/eboot.bin" \
   -a "$work/world.hvw=world.hvw" \
