@@ -31,6 +31,38 @@ impl Costs {
     }
 }
 
+/// What somebody moves through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Medium {
+    Ground,
+    Water,
+    Air,
+    /// Along the ground as well as through water.
+    Both,
+}
+impl Medium {
+    fn takes(self, k: Kind, below: impl FnOnce() -> Kind) -> bool {
+        match self {
+            Medium::Water => k == Kind::Water,
+            Medium::Air => matches!(k, Kind::Open | Kind::Walkable | Kind::WaterBorder),
+            _ => k == Kind::Water || k == Kind::Open && matches!(below(), Kind::Blocked | Kind::Water),
+        }
+    }
+}
+/// Whether nothing lies between two places for somebody of this medium.
+pub fn open_between(w: &dyn World, a: [f64; 3], b: [f64; 3], medium: Medium, wet: bool) -> bool {
+    if medium == Medium::Both && !wet {
+        return false;
+    }
+    let l = super::distance2(a, b).sqrt();
+    let n = (l * 2.0).ceil().max(1.0) as i32;
+    (1..=n).all(|i| {
+        let p: [i32; 3] = std::array::from_fn(|k| (a[k] + (b[k] - a[k]) * i as f64 / n as f64).floor() as i32);
+        let k = state(w, p[0], p[1], p[2]);
+        if medium == Medium::Air { k == Kind::Open } else { k == Kind::Water }
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Walker {
     pub at: [f64; 3],
@@ -40,6 +72,8 @@ pub struct Walker {
     pub costs: Costs,
     /// The deepest drop it takes.
     pub drop: i32,
+    /// Whether closed doors are no hindrance to it.
+    pub doors: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -89,6 +123,10 @@ fn state(w: &dyn World, x: i32, y: i32, z: i32) -> Kind {
         Some(Way::Lava) => Kind::Lava,
         Some(Way::Fence) => Kind::Fence,
     }
+}
+/// Whether a door of wood is there, and shut.
+pub fn closed(w: &dyn World, [x, y, z]: [i32; 3]) -> bool {
+    w.info(x, y, z).is_some_and(|i| i.kind == crate::blocks::Kind::Door && i.way != Way::Open && i.block != "iron_door")
 }
 /// `getPathTypeStatic`: open blocks over something to stand on can be walked, beside water at a cost.
 pub fn kind(w: &dyn World, x: i32, y: i32, z: i32) -> Kind {
@@ -157,7 +195,7 @@ impl Finder<'_> {
     fn block(&mut self, x: i32, y: i32, z: i32) -> Kind {
         let Some(i) = self.grid.at([x, y, z]) else { return Kind::Blocked };
         if self.grid.ways[i] == UNKNOWN {
-            self.grid.ways[i] = state(self.w, x, y, z) as u8;
+            self.grid.ways[i] = if self.m.doors && closed(self.w, [x, y, z]) { Kind::Open } else { state(self.w, x, y, z) } as u8;
         }
         KINDS[self.grid.ways[i] as usize]
     }
@@ -336,12 +374,92 @@ pub fn find(w: &dyn World, m: &Walker, to: [i32; 3], reach: i32, range: f32, mos
     Some(Path { nodes, next: 0, reached })
 }
 
+/// The way of those that swim or fly, through blocks on every side: `SwimNodeEvaluator`, `FlyNodeEvaluator` and
+/// `AmphibiousNodeEvaluator`.
+pub fn float(w: &dyn World, m: &Walker, medium: Medium, to: [i32; 3], reach: i32, range: f32, most: usize) -> Option<Path> {
+    let from = [m.at[0].floor() as i32, (m.at[1] + if medium == Medium::Both { 0.5 } else { 0.0 }).floor() as i32, m.at[2].floor() as i32];
+    let wet = state(w, from[0], from[1], from[2]) == Kind::Water;
+    let middle = |p: [i32; 3]| p.map(|v| v as f64 + 0.5);
+    // Mostly nothing is in the way.
+    if open_between(w, middle(from), middle(to), medium, wet) {
+        return Some(Path { nodes: vec![from, to], next: 1, reached: true });
+    }
+    let tall = (m.height + 0.99).floor().max(1.0) as i32;
+    let grid = Grid { corner: [from[0] - WIDE / 2, from[1] - TALL / 2, from[2] - WIDE / 2], ways: vec![UNKNOWN; CELLS], kinds: Vec::new(), nodes: vec![u16::MAX; CELLS] };
+    let mut f = Finder { w, m, nodes: Vec::with_capacity(128), grid, size: [1, tall] };
+    let distance = |a: [i32; 3], b: [i32; 3]| (0..3).map(|i| ((a[i] - b[i]) as f32).powi(2)).sum::<f32>().sqrt();
+    let blocks = |a: [i32; 3], b: [i32; 3]| (0..3).map(|i| (a[i] - b[i]).abs()).sum::<i32>();
+    let fits = |f: &mut Finder, p: [i32; 3]| {
+        (0..tall).all(|y| {
+            let k = f.block(p[0], p[1] + y, p[2]);
+            if y == 0 { medium.takes(k, || f.block(p[0], p[1] - 1, p[2])) } else { matches!(k, Kind::Open | Kind::Water) && (medium != Medium::Air || k == Kind::Open) }
+        })
+    };
+    let first = f.node(from, 0.0);
+    let mut heap = BinaryHeap::from([Open(0.0, first)]);
+    let (mut best, mut best_h, mut reached) = (first, distance(from, to), false);
+    let mut seen = 0;
+    while let Some(Open(_, i)) = heap.pop() {
+        let n = f.nodes[i as usize];
+        if n.closed {
+            continue;
+        }
+        seen += 1;
+        if seen >= most {
+            break;
+        }
+        f.nodes[i as usize].closed = true;
+        if blocks(n.at, to) <= reach {
+            (best, reached) = (i, true);
+            break;
+        }
+        if distance(n.at, from) >= range {
+            continue;
+        }
+        const STEPS: [[i32; 3]; 14] = [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0], [0, -1, 0], [1, 1, 0], [-1, 1, 0], [0, 1, 1], [0, 1, -1], [1, -1, 0], [-1, -1, 0], [0, -1, 1], [0, -1, -1]];
+        for d in STEPS {
+            let p: [i32; 3] = std::array::from_fn(|i| n.at[i] + d[i]);
+            if f.grid.at(p).is_none() || !fits(&mut f, p) {
+                continue;
+            }
+            // Round a corner only where there is room.
+            if d[1] != 0 && (d[0] != 0 || d[2] != 0) {
+                let over = if d[1] > 0 { [n.at[0], n.at[1] + 1, n.at[2]] } else { [p[0], p[1] + 1, p[2]] };
+                if !matches!(f.block(over[0], over[1], over[2]), Kind::Open | Kind::Water) {
+                    continue;
+                }
+            }
+            let j = f.node(p, 0.0);
+            let step = distance(n.at, p);
+            let g = n.g + step;
+            let o = &mut f.nodes[j as usize];
+            if o.closed || o.open && g >= o.g {
+                continue;
+            }
+            let h = distance(p, to);
+            (o.g, o.h, o.from, o.open) = (g, h, i, true);
+            if h < best_h {
+                (best, best_h) = (j, h);
+            }
+            heap.push(Open(g + h * 1.5, j));
+        }
+    }
+    let mut nodes = Vec::new();
+    let mut i = best;
+    while i != u32::MAX {
+        nodes.push(f.nodes[i as usize].at);
+        i = f.nodes[i as usize].from;
+    }
+    nodes.reverse();
+    (nodes.len() > 1).then_some(Path { nodes, next: 1, reached })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::blocks::tests::Field;
     fn walker(at: [f64; 3]) -> Walker {
-        Walker { at, width: 0.6, height: 1.95, on_ground: true, costs: Costs { water: 8.0, border: 8.0 }, drop: 3 }
+        Walker { at, width: 0.6, height: 1.95, on_ground: true, costs: Costs { water: 8.0, border: 8.0 }, drop: 3, doors: false }
     }
     #[test]
     fn goes_round_a_wall_and_up_a_step() {

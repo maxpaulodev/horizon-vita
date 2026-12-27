@@ -3,7 +3,7 @@
 use horizon_core::nbt::{Compound, Tag};
 use horizon_core::position::ChunkPos;
 use horizon_vita_core::blocks::{Blocks, split};
-use horizon_vita_core::format::{Column, Header, S, Section, Tint, index};
+use horizon_vita_core::format::{self, Biomes, Built, Column, Dweller, Header, NOWHERE, S, Section, Tint, index};
 use horizon_world::registry::{BlockRegistry, BlockStateId};
 use horizon_world::worldgen::generator::{GeneratorData, GeneratorWorker, OverworldGenerator, ProtoChunk};
 use std::collections::HashMap;
@@ -27,6 +27,41 @@ pub fn table(chest: &Compound) -> Option<String> {
     let (id, table) = (id.to_string_lossy(), table.to_string_lossy());
     matches!(bare(&id), "chest" | "trapped_chest" | "barrel").then(|| bare(&table).to_string())
 }
+fn text(c: &Compound, key: &str) -> Option<String> {
+    match c.get(&key.into())? {
+        Tag::String(s) => Some(s.to_string_lossy()),
+        _ => None,
+    }
+}
+/// Somebody a building comes with, as its data have it: the kind, `baby` if it is one, a villager's people and trade.
+fn dweller(c: &Compound) -> Option<Dweller> {
+    let id = text(c, "id")?;
+    let Tag::List(at) = c.get(&"Pos".into())? else { return None };
+    let at: Vec<i32> = at.iter().filter_map(|v| if let Tag::Double(b) = v { Some(f64::from_bits(*b).floor() as i32) } else { None }).collect();
+    let mut what = bare(&id).to_string();
+    if let Some(Tag::Compound(v)) = c.get(&"VillagerData".into()) {
+        for key in ["type", "profession"] {
+            what += &format!(":{}", bare(&text(v, key).unwrap_or_default()));
+        }
+    }
+    if matches!(c.get(&"Age".into()), Some(Tag::Int(a)) if *a < 0) {
+        what += ":baby";
+    }
+    Some(Dweller { what, at: at.try_into().ok()? })
+}
+/// What a spawner brings forth, a trial's by the name of its plan.
+fn spawner(c: &Compound) -> Option<String> {
+    let id = text(c, "id")?;
+    match bare(&id) {
+        "mob_spawner" => {
+            let Tag::Compound(data) = c.get(&"SpawnData".into())? else { return None };
+            let Tag::Compound(entity) = data.get(&"entity".into())? else { return None };
+            Some(format!("spawner:{}", bare(&text(entity, "id")?)))
+        }
+        "trial_spawner" => Some(format!("trial:{}", bare(&text(c, "normal_config")?))),
+        _ => None,
+    }
+}
 fn bare(name: &str) -> &str {
     name.strip_prefix("minecraft:").unwrap_or(name)
 }
@@ -38,6 +73,10 @@ pub struct Land {
     states: Vec<u16>,
     /// Grass, leaves and water of each biome, by its number.
     tints: Vec<Tint>,
+    /// Each biome's place in `format::BIOMES`.
+    biomes: Vec<u8>,
+    /// What of the world file's states somebody lives in: spawners, nests, hearts and shriekers.
+    lairs: Vec<Option<&'static str>>,
     /// States the world file has nothing for, with what stands in for them.
     pub missing: Vec<String>,
 }
@@ -97,7 +136,14 @@ impl Land {
             })
         }).collect();
         let tints = source.biomes().map(|n| tints.get(n).copied().unwrap_or(tables::PLAINS)).collect();
-        Ok(Self { states, tints, generator, missing })
+        let biomes = source.biomes().map(|n| format::biome(bare(n))).collect();
+        let lairs = blocks.names().map(|n| match split(n).0 {
+            "bee_nest" => Some("hive"),
+            "creaking_heart" => Some("heart"),
+            "sculk_shrieker" => Some("shrieker"),
+            _ => None,
+        }).collect();
+        Ok(Self { states, tints, biomes, lairs, generator, missing })
     }
     /// Where a new player starts: a column of the ground Minecraft would choose.
     pub fn spawn(&self) -> Result<[i32; 2], String> {
@@ -158,7 +204,30 @@ impl Maker {
         });
         debug_assert_eq!(S, 16);
         let loot = chunk.block_entities.iter().filter_map(|(at, data)| Some((*at, table(data)?))).collect();
-        Column { x: at.x, z: at.z, sections, tints, loot }
+        let named = |x: i32, y: i32, z: i32| self.land.biomes.get(chunk.biome_id_at(x, y, z).0 as usize).copied().unwrap_or(NOWHERE);
+        let corner = |i: usize| (at.x * 16 + i as i32 % 4 * 4 + 2, at.z * 16 + i as i32 / 4 * 4 + 2);
+        let biomes = Biomes {
+            top: std::array::from_fn(|i| {
+                let (x, z) = corner(i);
+                named(x, chunk.surface_height(x, z), z)
+            }),
+            deep: (0..SECTIONS as i32).map(|s| std::array::from_fn(|i| named(at.x * 16 + (i as i32 & 1) * 8 + 4, (MIN_SECTION + s) * 16 + (i as i32 >> 2) * 8 + 4, at.z * 16 + (i as i32 >> 1 & 1) * 8 + 4))).collect(),
+        };
+        let mut dwellers: Vec<Dweller> = chunk.entities.iter().filter_map(dweller).filter(|d| (d.at[0] >> 4, d.at[2] >> 4) == (at.x, at.z)).collect();
+        dwellers.extend(chunk.block_entities.iter().filter_map(|(p, data)| Some(Dweller { what: spawner(data)?, at: *p })));
+        for (i, s) in sections.iter().enumerate() {
+            for (j, b) in s.iter().flat_map(|s| s.blocks.iter().enumerate()) {
+                if let Some(what) = self.land.lairs[*b as usize] {
+                    let j = j as i32;
+                    dwellers.push(Dweller { what: what.into(), at: [at.x * 16 + (j & 15), (MIN_SECTION + i as i32) * 16 + (j >> 8), at.z * 16 + (j >> 4 & 15)] });
+                }
+            }
+        }
+        let built = chunk.structures().into_iter().filter_map(|(name, _, lo, hi)| {
+            let what = bare(name);
+            matches!(what, "swamp_hut" | "monument" | "pillager_outpost" | "trial_chambers" | "ancient_city").then(|| Built { what: what.into(), lo, hi })
+        }).collect();
+        Column { x: at.x, z: at.z, sections, tints, loot, biomes: Some(biomes), dwellers, built }
     }
 }
 

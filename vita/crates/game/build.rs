@@ -14,6 +14,8 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=-l{l}");
     }
     println!("cargo:rustc-link-arg-bins=-Wl,--end-group");
+    // Room after the code for what vita-elf-create writes there; without it that is a matter of luck.
+    println!("cargo:rustc-link-arg-bins=-Wl,--defsym=__sce_headroom=0x10000");
     // vita-elf-create reads the stack size by name; nothing refers to it, so it is kept by hand.
     println!("cargo:rustc-link-arg-bins=-Wl,--require-defined=sceUserMainThreadStackSize");
 }

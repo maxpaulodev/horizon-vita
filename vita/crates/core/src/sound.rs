@@ -39,23 +39,18 @@ pub struct Heard {
 impl Sound {
     /// The game's name for it. Blocks have theirs in [`crate::recordings::Book`].
     pub fn event(self) -> Option<&'static str> {
-        use Species::*;
         Some(match self {
             Sound::Block(..) => return None,
             Sound::Named(n) => n,
             Sound::Mob(cry, s) => {
-                let all = match s {
-                    Pig => ["entity.pig.ambient", "entity.pig.hurt", "entity.pig.death", "entity.pig.step"],
-                    Cow => ["entity.cow.ambient", "entity.cow.hurt", "entity.cow.death", "entity.cow.step"],
-                    Sheep => ["entity.sheep.ambient", "entity.sheep.hurt", "entity.sheep.death", "entity.sheep.step"],
-                    Chicken => ["entity.chicken.ambient", "entity.chicken.hurt", "entity.chicken.death", "entity.chicken.step"],
-                    Zombie => ["entity.zombie.ambient", "entity.zombie.hurt", "entity.zombie.death", "entity.zombie.step"],
-                    Skeleton => ["entity.skeleton.ambient", "entity.skeleton.hurt", "entity.skeleton.death", "entity.skeleton.step"],
-                    Spider => ["entity.spider.ambient", "entity.spider.hurt", "entity.spider.death", "entity.spider.step"],
-                    // It says nothing, and walks as softly as the ground lets it.
-                    Puffer => ["", "entity.creeper.hurt", "entity.creeper.death", ""],
+                let k = s.kind();
+                let name = match cry {
+                    Cry::Idle => k.voice[0],
+                    Cry::Hurt => k.voice[1],
+                    Cry::Death => k.voice[2],
+                    Cry::Step => k.step,
                 };
-                Some(all[cry as usize]).filter(|n| !n.is_empty())?
+                Some(name).filter(|n| !n.is_empty())?
             }
         })
     }
@@ -63,7 +58,10 @@ impl Sound {
     pub fn volume(self) -> f32 {
         match self {
             Sound::Mob(Cry::Step, _) => 0.15,
-            Sound::Mob(_, Species::Cow) => 0.4,
+            // `getSoundVolume`.
+            Sound::Mob(_, Species::Cow | Species::Mooshroom | Species::Wolf | Species::Llama | Species::TraderLlama) => 0.4,
+            Sound::Mob(_, Species::Bat) => 0.1,
+            Sound::Mob(_, Species::Warden) => 4.0,
             _ => 1.0,
         }
     }
@@ -79,6 +77,8 @@ impl Sound {
                     Deed::Dig => Made::Dig(m),
                 }
             }
+            // Only the first few have voices made here.
+            Sound::Mob(c, s) if !s.own() && c != Cry::Step => return None,
             Sound::Mob(Cry::Idle, s) => Made::MobIdle(s),
             Sound::Mob(Cry::Hurt, s) => Made::MobHurt(s),
             Sound::Mob(Cry::Death, s) => Made::MobDeath(s),
@@ -226,7 +226,7 @@ fn make(s: Made) -> (Vec<f32>, f32) {
         Species::Zombie => voice(1.2 * cut, 88.0 * high, 66.0 * high, 620.0, 0.3, 0.3, 7),
         Species::Skeleton => (0..5).fold(Vec::new(), |a, i| after(a, 0.03 + i as f32 * 0.008, burst(0.035, 900.0, 2600.0, 0.0, 80 + i))),
         Species::Spider => with(burst(0.5 * cut, 2600.0 * high, 7000.0, 0.7, 9), voice(0.3 * cut, 240.0 * high, 190.0, 900.0, 1.0, 0.4, 9)),
-        Species::Puffer => with(burst(0.45 * cut, 200.0, 900.0 * high, 0.1, 10), voice(0.4 * cut, 210.0 * high, 320.0 * high, 700.0, 0.2, 0.2, 10)),
+        _ => with(burst(0.45 * cut, 200.0, 900.0 * high, 0.1, 10), voice(0.4 * cut, 210.0 * high, 320.0 * high, 700.0, 0.2, 0.2, 10)),
     };
     match s {
         Made::Dig(m) => (ground(m, 0.09, 21), 0.35),
@@ -296,7 +296,7 @@ impl Mixer {
     pub fn mix(&mut self, out: &mut [i16]) {
         let m = &mut self.music;
         let step = m.rate as f32 / OUT as f32;
-        for frame in out.chunks_exact_mut(2) {
+        for frame in out.as_chunks_mut::<2>().0 {
             let (mut l, mut r) = (0.0f32, 0.0f32);
             for v in &mut self.voices {
                 let i = v.at as usize;

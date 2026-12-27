@@ -271,6 +271,7 @@ pub fn run() {
             frame(&mut app, &Pad::default());
         }
     }
+    app.blind = has("--blind");
     let mut last = Pad::default();
     for press in text("--press").iter().flat_map(|p| p.split(',')) {
         let (name, seconds) = press.split_once(':').unwrap_or((press, "0.05"));
@@ -287,7 +288,7 @@ pub fn run() {
     if !has("--down") {
         last = Pad::default();
     }
-    for _ in 0..3 {
+    for _ in 0..if std::mem::take(&mut app.blind) { 90 } else { 3 } {
         frame(&mut app, &last);
     }
     if let Some(path) = text("--wav") {
@@ -299,7 +300,58 @@ pub fn run() {
         eprintln!("ticks: mean {:.3} ms, longest {most:.3} ms", ticks.iter().sum::<f32>() / ticks.len() as f32);
     }
     eprintln!("memory: {:.1} MB, at most {:.1}", HELD.load(Relaxed) as f32 / 1e6, MOST.load(Relaxed) as f32 / 1e6);
-    let stats = app.frame(&last, step, 0.0);
+    if let Some(s) = text("--meet") {
+        // Goes to one of a kind and looks at it, from where nothing is in the way.
+        let far = after("--from", 1).unwrap_or(5.0);
+        let me = app.sim.player.pos;
+        let near = |m: &&horizon_vita_core::mobs::Mob| (horizon_vita_core::mobs::distance2(m.at, me) * 100.0) as i64;
+        if let Some(m) = app.sim.mobs.iter().filter(|m| m.species.name() == s && m.alive()).min_by_key(near).cloned() {
+            let e = m.eye();
+            let place = (0..64).map(|i| {
+                let (a, up) = ((m.body_yaw as f64 + 35.0 + (i % 16) as f64 * 22.5).to_radians(), [0.35, 0.8, 0.0, -0.3][i / 16]);
+                [e[0] - a.sin() * far, e[1] + up * far, e[2] + a.cos() * far]
+            }).find(|p| horizon_vita_core::blocks::clear(&app.stream, *p, e));
+            let p = place.unwrap_or(me);
+            let d: [f64; 3] = std::array::from_fn(|i| e[i] - p[i]);
+            let q = &mut app.sim.player;
+            (q.pos, q.flying) = ([p[0], p[1] - 1.62, p[2]], true);
+            q.last = q.pos;
+            (q.yaw, q.pitch) = ((-d[0] as f32).atan2(d[2] as f32).rem_euclid(std::f32::consts::TAU), -(d[1] as f32).atan2(d[0].hypot(d[2]) as f32));
+            app.sim.survival = false;
+            for _ in 0..30 {
+                app.frame(&Pad::default(), 0.0, 0.0);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+    if let Some(page) = after("--zoo", 1) {
+        // Twelve kinds at a time against the sky, all as large as each other and still.
+        use horizon_vita_core::mobs::{self, Mob, Species};
+        let sim = &mut app.sim;
+        sim.mobs.clear();
+        let look = after("--look-of", 1);
+        let place = mobs::Place { biome: text("--biome").map_or("plains", |v| v) };
+        for (i, s) in Species::ALL.into_iter().skip(page as usize * 12).take(12).enumerate() {
+            let mut m = Mob::new(900 + i as u32, s, [0.0; 3], 0.0, 7 + page as u64);
+            mobs::finish(&mut m, &place, None);
+            m.growth = if has("--young") { -9000 } else { 0 };
+            if let Some(l) = look {
+                (m.look, m.second, m.color) = (l as u8, l as u8, l as u8);
+            }
+            m.flags |= after("--flags", 1).unwrap_or(0.0) as u32;
+            m.age = 45;
+            let (yaw, pitch) = (sim.player.yaw + (i as f32 % 4.0 - 1.5) * 0.44, sim.player.pitch + ((i / 4) as f32 - 1.12) * 0.36);
+            let far = (m.height().max(m.width() * 1.5) * 3.0 + 0.6) as f64;
+            let f = horizon_vita_core::math::forward(yaw, pitch).map(f64::from);
+            let eye = sim.player.eye(1.0);
+            m.at = std::array::from_fn(|k| eye[k] + f[k] * far - if k == 1 { m.height() as f64 / 2.0 } else { 0.0 });
+            m.yaw = yaw.to_degrees() + 150.0;
+            (m.body_yaw, m.head_yaw) = (m.yaw, m.yaw);
+            m.settle();
+            sim.mobs.push(m);
+        }
+    }
+    let stats = app.frame(&last, if has("--zoo") || has("--meet") { 0.0 } else { step }, 0.0);
     picture(&args[2]);
     let p = &app.sim.player;
     eprintln!("{stats:?} at {:?} health {} mobs {} drops {} hit {:?}", p.pos, app.sim.health, app.sim.mobs.len(), app.sim.drops.len(), app.sim.hit.map(|h| h.at));

@@ -23,7 +23,7 @@ fn right(d: usize) -> usize {
 fn left(d: usize) -> usize {
     right(d) ^ 1
 }
-fn at<'a>(w: &'a dyn World, p: At) -> Option<(u16, &'a Info)> {
+fn at(w: &dyn World, p: At) -> Option<(u16, &Info)> {
     let id = w.block(p[0], p[1], p[2])?;
     Some((id, w.blocks().get(id)))
 }

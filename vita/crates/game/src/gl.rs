@@ -9,6 +9,8 @@ pub type Size = i32;
 pub type Size = isize;
 
 pub const TRIANGLES: u32 = 4;
+pub const LESS: u32 = 0x201;
+pub const LEQUAL: u32 = 0x203;
 pub const SRC_ALPHA: u32 = 0x302;
 pub const ONE_MINUS_SRC_ALPHA: u32 = 0x303;
 pub const CULL_FACE: u32 = 0xb44;
@@ -53,6 +55,7 @@ unsafe extern "C" {
     pub fn glDisable(cap: u32);
     pub fn glBlendFunc(s: u32, d: u32);
     pub fn glDepthMask(on: u8);
+    pub fn glDepthFunc(func: u32);
     fn glCreateShader(kind: u32) -> u32;
     fn glShaderSource(s: u32, n: i32, text: *const *const c_char, len: *const i32);
     fn glCompileShader(s: u32);
@@ -126,7 +129,7 @@ impl Program {
 }
 
 /// Uploads square RGBA levels, largest first.
-pub fn texture(levels: &[Vec<u8>], size: usize, min: i32) -> u32 {
+pub fn texture(levels: &[Vec<u8>], [wide, high]: [usize; 2], min: i32) -> u32 {
     let mut id = 0;
     unsafe {
         glGenTextures(1, &mut id);
@@ -136,14 +139,14 @@ pub fn texture(levels: &[Vec<u8>], size: usize, min: i32) -> u32 {
         glTexParameteri(TEXTURE_2D, WRAP_S, CLAMP_TO_EDGE);
         glTexParameteri(TEXTURE_2D, WRAP_T, CLAMP_TO_EDGE);
         for (i, px) in levels.iter().enumerate() {
-            let (level, s, data) = (i as i32, (size >> i) as i32, px.as_ptr().cast());
+            let (level, w, h, data) = (i as i32, (wide >> i) as i32, (high >> i) as i32, px.as_ptr().cast());
             // vitaGL makes room for a further level only through glTexSubImage2D.
             #[cfg(target_os = "vita")]
             if level > 0 {
-                glTexSubImage2D(TEXTURE_2D, level, 0, 0, s, s, RGBA, UNSIGNED_BYTE, data);
+                glTexSubImage2D(TEXTURE_2D, level, 0, 0, w, h, RGBA, UNSIGNED_BYTE, data);
                 continue;
             }
-            glTexImage2D(TEXTURE_2D, level, RGBA as i32, s, s, 0, RGBA, UNSIGNED_BYTE, data);
+            glTexImage2D(TEXTURE_2D, level, RGBA as i32, w, h, 0, RGBA, UNSIGNED_BYTE, data);
         }
     }
     id

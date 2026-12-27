@@ -205,6 +205,9 @@ impl Flat {
 }
 /// How many blocks a face stands for from afar, each way. Its picture is stretched as much.
 const JOINED: usize = 2;
+/// How far such a face reaches over its edges. Where the corner of one lies on the edge of another the GPU's rounding
+/// would leave gaps between the two, through which the sky shines.
+const LIP: i16 = 1;
 
 struct Corner {
     sky: f32,
@@ -285,11 +288,11 @@ impl Mesher {
             let n = (wide * high) as u32;
             let mut out = first.corners;
             let low = [a, b].map(|axis| out.iter().map(|c| c.pos[axis]).min().unwrap_or(0));
+            // Water would show the strips where two lie over each other.
+            let lip = if (first.group as usize) < PLANT_GROUP { LIP } else { 0 };
             for c in &mut out {
                 for (i, (axis, blocks)) in [(a, wide), (b, high)].into_iter().enumerate() {
-                    if c.pos[axis] > low[i] {
-                        c.pos[axis] += (blocks as i16 - 1) * UNITS;
-                    }
+                    c.pos[axis] += if c.pos[axis] > low[i] { (blocks as i16 - 1) * UNITS + lip } else { -lip };
                 }
                 let [sky, block] = light.map(|l| (l / n as i32) as i16);
                 c.light = sky * 128 + block;
@@ -571,7 +574,7 @@ mod tests {
         Models::new(vec![State::default(), cube(OPAQUE), State { group: 2, fluid_height: 28, ..cube(FLUID | TRANSLUCENT) }], 64, Vec::new())
     }
     fn mesh(set: &[([usize; 3], u16)]) -> Mesh {
-        let mut c = Column { x: 0, z: 0, sections: vec![Some(Section::new(15)), Some(Section::new(15)), None], tints: [[[255; 3]; 3]; 16], loot: Vec::new() };
+        let mut c = Column { x: 0, z: 0, sections: vec![Some(Section::new(15)), Some(Section::new(15)), None], tints: [[[255; 3]; 3]; 16], ..Default::default() };
         for &([x, y, z], id) in set {
             c.sections[y / 16].as_mut().unwrap().blocks[index(x, y % 16, z)] = id;
         }
@@ -608,10 +611,10 @@ mod tests {
         let floor: Vec<_> = (0..30).map(|i| ([4 + i % 6, 20, 3 + i / 6], 1)).collect();
         let m = mesh(&floor);
         let top = |g: &[u32; GROUPS + 1]| m.vertices[g[1] as usize * 4..g[2] as usize * 4].to_vec();
-        let area = |v: &[Vertex]| v.chunks_exact(4).map(|q| (0..2).map(|i| [0, 2][i]).map(|a| q.iter().map(|c| c.pos[a] as i32).max().unwrap() - q.iter().map(|c| c.pos[a] as i32).min().unwrap()).product::<i32>()).sum::<i32>();
+        let area = |v: &[Vertex], lip: i16| v.chunks_exact(4).map(|q| [0, 2].map(|a| (q.iter().map(|c| c.pos[a]).max().unwrap() - q.iter().map(|c| c.pos[a]).min().unwrap() - 2 * lip) as i32).iter().product::<i32>()).sum::<i32>();
         let (near, far) = (top(&m.starts), top(&m.far));
-        assert_eq!((near.len() / 4, area(&near)), (30, 30 * 32 * 32));
-        assert_eq!((far.len() / 4, area(&far)), (9, 30 * 32 * 32));
+        assert_eq!((near.len() / 4, area(&near, 0)), (30, 30 * 32 * 32));
+        assert_eq!((far.len() / 4, area(&far, LIP)), (9, 30 * 32 * 32));
         // Different blocks stay apart.
         let mixed = mesh(&[([5, 20, 5], 1), ([6, 20, 5], 2)]);
         assert_eq!(mixed.far[GROUPS] - mixed.far[0], mixed.starts[GROUPS]);

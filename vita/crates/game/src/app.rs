@@ -16,7 +16,7 @@ use horizon_vita_core::hand::{self, Sway};
 use horizon_vita_core::items::{self, BAR, Thing};
 use horizon_vita_core::math::{self, Vec3};
 use horizon_vita_core::mesh::Models;
-use horizon_vita_core::mobs::Species;
+use horizon_vita_core::mobs::{Shot, Species, flag};
 use horizon_vita_core::models::{self, Frame};
 use horizon_vita_core::pack::{self, Pack, View, Where};
 use horizon_vita_core::player::{Input, TICK};
@@ -73,6 +73,9 @@ pub struct App {
     pub sim: Sim,
     ready: bool,
     lag: f32,
+    /// Lets time go by without a picture.
+    #[cfg(not(target_os = "vita"))]
+    pub blind: bool,
     pub radius: i32,
     pub numbers: bool,
     pub screen: Screen,
@@ -126,10 +129,10 @@ impl Meter {
 }
 
 /// The scenes a benchmark plays, with vsync off. The last only where new land can be made.
-pub const SCENES: [&str; 5] = ["Turn on the spot", "Fly over", "Look down from high", "Forty mobs around", "Land made on the way"];
+pub const SCENES: [&str; 6] = ["Turn on the spot", "Fly over", "Look down from high", "Forty mobs around", "Two of every kind", "Land made on the way"];
 const SCENE_TIME: f32 = 15.0;
 /// Seconds and place of the last: so far out that nobody has been there.
-const MAKING_TIME: f32 = 30.0;
+const MAKING_TIME: f32 = 60.0;
 const FAR_OUT: f64 = 200_000.0;
 pub struct Bench {
     pub scene: usize,
@@ -188,6 +191,7 @@ impl App {
         let land = header.seed.filter(|_| horizon_vita_land::fits(&header) && horizon_vita_land::tables::there(&tables)).map(|seed| Recipe { tables, seed, blocks: blocks.clone(), optics });
         let stream = Stream::new(&path, header.clone(), models.clone(), blocks.clone(), store, land).map_err(|e| e.to_string())?;
         let mut sim = Sim::new(header.spawn.map(f64::from), header.yaw);
+        sim.seed = header.seed.unwrap_or(0);
         if stream.saved_games().iter().any(|t| sim.load(&blocks, t).is_some()) {
             platform::log("start: saved game");
         } else {
@@ -207,6 +211,8 @@ impl App {
             sim,
             ready: false,
             lag: 0.0,
+            #[cfg(not(target_os = "vita"))]
+            blind: false,
             radius: 8,
             numbers: false,
             screen: Screen::Play,
@@ -291,6 +297,10 @@ impl App {
             }
         }
         self.play_sounds(dt);
+        #[cfg(not(target_os = "vita"))]
+        if self.blind {
+            return Stats::default();
+        }
         let part = if self.bench.as_ref().is_some_and(|b| b.scene < 3) { 1.0 } else { self.lag / TICK };
         let eye = self.sim.player.eye(part);
         // `AbstractClientPlayer.getFieldOfViewModifier`: running and flying widen the view.
@@ -302,6 +312,9 @@ impl App {
         let time = if self.bench.is_some() { 6000.0 } else { self.sim.time as f32 };
         let weather = if self.bench.is_some() { Weather::default() } else { self.sim.weather };
         let daylight = if weather.flash > 0 { 1.0 } else { (clock::daylight(time) - 0.2) / 0.8 * 0.87 * weather.light() + 0.13 };
+        // What the deep does to the eyes.
+        let seen = 1.0 - self.sim.blinded() * 0.85;
+        let daylight = daylight * seen;
         self.gather(eye, part, daylight);
         if weather.rain > 0.0 {
             self.shower(eye, part, daylight);
@@ -309,7 +322,7 @@ impl App {
         let still = self.bench.is_some() || self.sim.player.flying;
         let sway = if still { math::moved([0.0; 3]) } else { self.sway.view(part) };
         let p = &self.sim.player;
-        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, bright: self.bright as f32 / 10.0, time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
+        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, bright: self.bright as f32 / 10.0 * seen, time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
         let stats = self.render.draw(&scene);
         for (at, sections) in self.render.wanted.drain(..) {
             self.stream.fetch(at, sections);
@@ -499,7 +512,7 @@ impl App {
             Entry::Wild => {
                 s.wild = !s.wild;
                 if !s.wild {
-                    s.mobs.retain(|m| !m.kind().hostile);
+                    s.mobs.retain(|m| !m.hostile() || m.is(flag::KEEP));
                 }
             }
             Entry::Bright => self.bright = if press && self.bright == 10 { 0 } else { (self.bright as i32 + step).clamp(0, 10) as u8 },
@@ -653,9 +666,30 @@ impl App {
             math::dot(at, ahead) > -size && at[0] * at[0] + at[2] * at[2] < far * far
         };
         for m in &sim.mobs {
-            if shows(from_eye(m.at, m.at), 2.5) {
+            // `Entity.shouldRenderAtSqrDistance`: the smaller, the nearer it has to be.
+            let far = (m.width() * 2.0 + m.height()) / 3.0 * 64.0;
+            let at = from_eye(m.at, m.at);
+            if math::dot(at, at) < far * far && shows(at, 2.5 + m.width()) {
                 let e = m.eye();
-                models::mob(&mut mv.art, m, eye, part, light(e));
+                models::mob(&mut mv.art, &mut mv.glass, m, eye, part, light(e));
+            }
+            // `GuardianRenderer`: its look is a ray, the brighter the nearer to its end.
+            if matches!(m.species, Species::Guardian | Species::ElderGuardian) && m.count[0] > 0 {
+                let t = (m.count[0] as f32 + part) / if m.species == Species::Guardian { 80.0 } else { 60.0 };
+                let k = (t * t).min(1.0);
+                let color = [(64.0 + k * 191.0) as u8, (32.0 + k * 191.0) as u8, (128.0 - k * 64.0) as u8, 200];
+                let e = m.eye();
+                let (a, b) = (from_eye(e, e), from_eye(m.aim, m.aim));
+                let d: Vec3 = std::array::from_fn(|i| b[i] - a[i]);
+                let l = math::dot(d, d).sqrt().max(0.1);
+                // As seen from here it is always as wide.
+                let n = [d[1] * a[2] - d[2] * a[1], d[2] * a[0] - d[0] * a[2], d[0] * a[1] - d[1] * a[0]];
+                let n = n.map(|v| v / math::dot(n, n).sqrt().max(1e-3) * 0.09);
+                for i in 0..l.ceil() as i32 {
+                    let (p, q) = (i as f32 / l, ((i as f32 + 0.8) / l).min(1.0));
+                    let c = [(p, 1.0), (p, -1.0), (q, -1.0), (q, 1.0)].map(|(t, s): (f32, f32)| std::array::from_fn(|k| a[k] + d[k] * t + n[k] * s));
+                    models::card(&mut mv.glass, c, art::picture(Picture::White), color);
+                }
             }
         }
         let tints = |at: [f64; 3]| -> [Vec3; 4] {
@@ -726,9 +760,39 @@ impl App {
             }
             models::block(&mut mv.atlas, &look.states[f.id as usize].quads, uv, tints(f.at), &Frame::EYE.at(at, [0.0; 3], size), l);
         }
+        for f in sim.fangs.iter().filter(|f| f.wait < 0) {
+            let at = from_eye(f.at, f.at);
+            if shows(at, 1.0) {
+                let t = ((-f.wait - 1) as f32 + part) / 20.0;
+                let small = if t > 0.9 { ((1.0 - t) / 0.1).max(0.0) } else { 1.0 };
+                let space = models::space([at[0], at[1] + 1.5, at[2]], f.yaw).sized([small; 3]);
+                models::thing(&mut mv.art, "evoker_fangs#main", "illager/evoker_fangs", &space, light(f.at), |p| models::fangs(p, t.clamp(0.0, 1.0)));
+            }
+        }
         for a in &sim.arrows {
             let at = from_eye(a.last, a.at);
             let v = a.velocity;
+            // Some are things of their own shape, some a picture that always faces one.
+            let yaw = (-v[0]).atan2(v[2]).to_degrees();
+            let icon = match a.shot {
+                Shot::Spit | Shot::Wind => {
+                    let (model, skin) = if a.shot == Shot::Spit { ("llama_spit#main", "llama/llama_spit") } else { ("wind_charge#main", "projectiles/wind_charge") };
+                    let turn = if a.shot == Shot::Wind { (a.age as f32 + part) * 20.0 } else { yaw };
+                    models::thing(&mut mv.art, model, skin, &models::space(at, turn), light(a.at), |_| {});
+                    continue;
+                }
+                Shot::Ice => Some("ice_ball"),
+                Shot::Potion(_) | Shot::Harm => Some("splash_potion"),
+                Shot::Trident => Some("trident"),
+                Shot::Arrow | Shot::Slow | Shot::Poison | Shot::Weak => None,
+            };
+            if let Some(t) = icon {
+                if let Some(t) = Thing::named(t) {
+                    let c = models::facing(at, sim.player.yaw, sim.player.pitch, if a.shot == Shot::Trident { 0.9 } else { 0.5 });
+                    models::card(&mut mv.art, c, art::icon(t), models::tinted(light(a.at), 1.0, 255));
+                }
+                continue;
+            }
             let l = math::dot(v, v).sqrt().max(1e-4);
             // The game's own arrow is a flat strip, this project's a square picture.
             let (long, high) = if pack::pack().is_some() { (0.45, 0.14) } else { (0.4, 0.16) };
@@ -762,6 +826,7 @@ impl App {
                 Speck::Spark => models::card(&mut mv.art, c, art::picture(Picture::White), [255, 244, 190, 255]),
                 Speck::Splash => models::card(&mut mv.art, c, art::picture(Picture::White), [(90.0 * l[0]) as u8, (120.0 * l[1]) as u8, (200.0 * l[2]) as u8, 255]),
                 Speck::Growth => models::card(&mut mv.art, c, art::picture(Picture::White), [120, 230, 110, 255]),
+                Speck::Ash(k) => models::card(&mut mv.art, c, art::picture(Picture::White), [k[0], k[1], k[2], 255]),
                 Speck::Heart => models::card(&mut mv.art, c, art::picture(Picture::Love), [255; 4]),
             }
         }
@@ -861,7 +926,7 @@ impl App {
                 p.pos = [start[0], start[1] + 60.0, start[2]];
                 (p.yaw, p.pitch) = (t * 0.4, 0.75);
             }
-            3 => {
+            3 | 4 => {
                 p.pos = [start[0], start[1] + 3.0, start[2]];
                 (p.yaw, p.pitch) = (t * 0.6, 0.3);
             }
@@ -873,16 +938,20 @@ impl App {
             }
         }
         p.last = p.pos;
-        if b.scene == 3 {
+        if matches!(b.scene, 3 | 4) {
             if self.sim.mobs.is_empty() {
-                for i in 0..40 {
-                    let (a, r) = (i as f64 * 2.399, 5.0 + (i % 7) as f64 * 2.2);
+                // First as in every version, then as many as there are about at most.
+                let all: Vec<(Species, f64)> = if b.scene == 3 { (0..40).map(|i| (Species::ALL[i % 7], 5.0 + (i % 7) as f64 * 2.2)).collect() } else { (0..Species::ALL.len() * 2).map(|i| (Species::ALL[i / 2], 7.0 + (i * 37 % 60) as f64)).collect() };
+                for (i, (s, r)) in all.into_iter().enumerate() {
+                    let a = i as f64 * 2.399;
                     let (x, z) = (start[0] + a.cos() * r, start[2] + a.sin() * r);
                     let (lo, hi) = self.stream.heights();
                     let y = (lo..hi).rev().find(|&y| self.stream.info(x.floor() as i32, y, z.floor() as i32).is_some_and(|i| !i.boxes.is_empty())).unwrap_or(64);
-                    self.sim.birth(Species::ALL[i % 7], [x, y as f64 + 1.0, z], false);
+                    self.sim.birth(s, [x, y as f64 + 1.0, z], false);
                 }
             }
+            // Nobody dies of it.
+            self.sim.mobs.iter_mut().for_each(|m| m.health = m.most);
             self.lag += dt;
             while self.lag >= TICK {
                 self.lag -= TICK;
@@ -895,7 +964,7 @@ impl App {
             }
         }
         let Some(b) = &mut self.bench else { return };
-        if b.time < if b.scene == 4 { MAKING_TIME } else { SCENE_TIME } {
+        if b.time < if b.scene == 5 { MAKING_TIME } else { SCENE_TIME } {
             return;
         }
         let mut frames: Vec<f32> = b.frames.iter().map(|f| f.0 * 1000.0).collect();
@@ -913,7 +982,7 @@ impl App {
         let line = format!("{:<20} {:>5.1} FPS  1% low {:>5.1}  CPU {:>4.1} ms  {:>3.0} draws  {:>5.0} quads", SCENES[b.scene], 1000.0 / mean, 1000.0 / low, cpu, draws, quads);
         platform::log(&line);
         self.report.push(line);
-        if b.scene == 4 {
+        if b.scene == 5 {
             let ((n, grounds, s), old) = (self.stream.made(), b.made);
             let (n, grounds) = (n - old.0, grounds - old.1);
             let each = |i: usize, n: usize| (s[i] - old.2[i]) * 1000.0 / n.max(1) as f32;
@@ -927,6 +996,8 @@ impl App {
         }
         (b.scene, b.time, b.made) = (b.scene + 1, 0.0, self.stream.made());
         b.frames.clear();
+        self.sim.mobs.clear();
+        let b = self.bench.as_ref().expect("it is under way");
         if b.scene == self.scenes() {
             platform::log(&format!("terrain on the GPU: {:.1} MB", self.render.weight() as f32 / 1e6));
             self.end_bench(true);

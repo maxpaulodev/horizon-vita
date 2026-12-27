@@ -18,6 +18,10 @@ pub fn daylight(time: f32) -> f32 {
 pub fn darkness(time: f32, left: f32) -> u8 {
     ((1.0 - ((angle(time) * TAU).cos() * 2.0 + 0.5).clamp(0.0, 1.0) * left) * 11.0) as u8
 }
+/// How full the moon is on a day: `DimensionType.MOON_BRIGHTNESS_PER_PHASE`.
+pub fn moon(day: u32) -> f32 {
+    [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75][day as usize % 8]
+}
 pub fn stars(time: f32) -> f32 {
     let f = (1.0 - ((angle(time) * TAU).cos() * 2.0 + 0.25)).clamp(0.0, 1.0);
     f * f * 0.5

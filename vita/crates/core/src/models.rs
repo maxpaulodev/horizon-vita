@@ -1,10 +1,12 @@
-//! Mobs and loose things as boxes, posed by Minecraft's animation formulas (Horizon's `mobs/anim.rs`) and turned into
-//! triangles each frame.
+//! Mobs and loose things as boxes, posed by Minecraft's animation formulas ([`crate::anim`]) and turned into triangles
+//! each frame.
+use crate::anim::{Pose, Poses, State, key, setup};
 use crate::art::{self, Look, Patch, Picture};
-use crate::pack::{Cube, Layer, Part};
+use crate::items::Thing;
+use crate::looks::{self, Dress};
 use crate::math::Vec3;
-use crate::mobs::{Mob, Shown, Species, wrap};
-use std::f32::consts::PI;
+use crate::mobs::{Mob, Shown, Species, flag, wrap};
+use crate::pack::{Cube, Face, Model, Part};
 use std::sync::OnceLock;
 
 /// Moving things, 24 bytes a corner, relative to the eye.
@@ -14,35 +16,6 @@ pub struct Vertex {
     pub pos: Vec3,
     pub uv: [f32; 2],
     pub color: [u8; 4],
-}
-
-/// How a part moves, by its name.
-#[derive(Clone, Copy, Debug)]
-enum Role {
-    Still,
-    Head,
-    /// Swings with the step; the number is its place in the gait.
-    Leg(f32),
-    Arm(bool),
-    Wing(bool),
-    /// A spider's: its place in the gait, and which side.
-    Crawl(f32, bool),
-}
-fn role(s: Species, name: &str) -> Role {
-    let left = name.starts_with("left");
-    let half = if left { PI } else { 0.0 };
-    match name {
-        "head" => Role::Head,
-        "right_arm" | "left_arm" => Role::Arm(left),
-        "right_wing" | "left_wing" => Role::Wing(left),
-        _ if !name.ends_with("_leg") => Role::Still,
-        _ if s == Species::Spider => {
-            let place = if name.contains("middle_hind") { PI } else if name.contains("middle_front") { PI / 2.0 } else if name.contains("hind") { 0.0 } else { PI * 1.5 };
-            Role::Crawl(place, left)
-        }
-        "right_front_leg" | "left_front_leg" => Role::Leg(PI - half),
-        _ => Role::Leg(half),
-    }
 }
 
 /// Where a face lies in a box's net, and its size: top and bottom above, the four sides in a row under them.
@@ -57,14 +30,21 @@ pub fn net(face: usize, [w, h, d]: [i32; 3]) -> ([i32; 2], [i32; 2]) {
     }
 }
 
-/// A mob of this project's own make: its layers, and what each box is painted as.
+/// A box of this project's own mobs, y up and the front toward +z, with its net's corner on the skin.
+#[derive(Clone, Copy, Debug)]
+pub struct Box {
+    pub from: Vec3,
+    pub size: Vec3,
+    pub uv: [u16; 2],
+}
+/// A mob of this project's own make: its body and its wool, and what each box is painted as.
 pub struct Own {
-    layers: Vec<Layer>,
-    looks: Vec<Vec<Look>>,
+    models: [Model; 2],
+    boxes: Vec<(Box, Look)>,
 }
 impl Own {
-    pub fn cubes(&self) -> impl Iterator<Item = (&Cube, Look)> {
-        self.layers.iter().zip(&self.looks).flat_map(|(l, k)| l.parts.iter().flat_map(|p| &p.cubes).zip(k.iter().copied()))
+    pub fn cubes(&self) -> impl Iterator<Item = (&Box, Look)> {
+        self.boxes.iter().map(|b| (&b.0, b.1))
     }
 }
 struct Maker {
@@ -82,11 +62,14 @@ impl Maker {
                 // Equal boxes with equal looks share their paint.
                 let same = self.own.cubes().find(|b| b.0.size == size && b.1 == look).map(|b| b.0.uv);
                 let uv = same.unwrap_or_else(|| self.place([(size[0] + size[2]) as usize * 2, (size[1] + size[2]) as usize]).map(|v| v as u16));
-                cubes.push(Cube { from, size, grow: [if wool { 1.6 } else { 0.0 }; 3], uv, mirror: false });
-                self.own.looks[wool as usize].push(look);
+                let b = Box { from, size, uv };
+                self.own.boxes.push((b, look));
+                cubes.push(cube(&b, if wool { 1.6 } else { 0.0 }));
             }
             if !cubes.is_empty() {
-                self.own.layers[wool as usize].parts.push(Part { name: name.into(), parent: None, pivot, turn, cubes });
+                // From here to the game's own space.
+                let pose = [pivot[0], 24.0 - pivot[1], -pivot[2], turn[0], turn[1], -turn[2], 1.0, 1.0, 1.0];
+                self.own.models[wool as usize].parts.push(Part { key: key(name), parent: None, pose, cubes });
             }
         }
         self
@@ -112,14 +95,28 @@ impl Maker {
     }
 }
 
+/// A box of the net's paint as one of the game's kind.
+fn cube(b: &Box, grow: f32) -> Cube {
+    let size = b.size.map(|v| v as i32);
+    let lo: Vec3 = std::array::from_fn(|i| b.from[i] - grow);
+    let hi: Vec3 = std::array::from_fn(|i| b.from[i] + b.size[i] + grow);
+    let faces = (0..6).map(|d| {
+        let ([x, y], [w, h]) = net(d, size);
+        let (x0, y0) = ((b.uv[0] as i32 + x) as u16 * 16, (b.uv[1] as i32 + y) as u16 * 16);
+        let (x1, y1) = (x0 + w as u16 * 16, y0 + h as u16 * 16);
+        // Up and down and before and behind trade places in the game's space, and the corners with them.
+        Face { corners: FACES[d].map(|c| (c ^ 6) as u8), uv: [[x0, y0], [x0, y1], [x1, y1], [x1, y0]], dir: [1, 0, 3, 2, 4, 5][d] }
+    });
+    Cube { lo: [lo[0], -hi[1], -hi[2]], hi: [hi[0], -lo[1], -lo[2]], faces: faces.collect() }
+}
+
 pub fn own(s: Species) -> &'static Own {
     static MODELS: OnceLock<Vec<Own>> = OnceLock::new();
-    &MODELS.get_or_init(|| Species::ALL.into_iter().map(make).collect())[s as usize]
+    &MODELS.get_or_init(|| Species::ALL.into_iter().filter(|s| s.own()).map(make).collect())[s as usize]
 }
 fn make(s: Species) -> Own {
     use Look::*;
-    let layer = |wool| Layer { skin: art::skin(s), wool, parts: Vec::new() };
-    let mut m = Maker { own: Own { layers: vec![layer(false), layer(true)], looks: vec![Vec::new(); 2] }, shelf: [0; 3] };
+    let mut m = Maker { own: Own { models: [0, 1].map(|key| Model { key, parts: Vec::new() }), boxes: Vec::new() }, shelf: [0; 3] };
     match s {
         Species::Pig => {
             m.part("body", [0.0, 6.0, 0.0], &[([-5.0, 0.0, -8.0], [10.0, 8.0, 16.0], Hide)]);
@@ -171,11 +168,12 @@ fn make(s: Species) -> Own {
                 m.turned(&format!("right_{name}_leg"), [-3.0, 9.0, z], [0.0, -spread, -drop], &[([-15.0, -1.0, -1.0], [16.0, 2.0, 2.0], Leg)]);
             }
         }
-        Species::Puffer => {
+        Species::Creeper => {
             m.part("body", [0.0, 5.0, 0.0], &[([-4.0, 0.0, -4.0], [8.0, 8.0, 8.0], Stalk)]);
             m.part("head", [0.0, 12.0, 0.0], &[([-7.0, 0.0, -7.0], [14.0, 11.0, 14.0], Cap)]);
             m.four_legs(2.6, 3.0, -3.0, [4.0, 5.0, 4.0]);
         }
+        _ => unreachable!("{s:?} has no looks of this project's own"),
     }
     m.own
 }
@@ -190,6 +188,29 @@ impl Frame {
         let turned = |p: Vec3| std::array::from_fn(|i| self.0[0][i] * p[0] + self.0[1][i] * p[1] + self.0[2][i] * p[2]);
         let column = |c: usize| [m[c * 4], m[c * 4 + 1], m[c * 4 + 2]];
         Frame([turned(column(0)), turned(column(1)), turned(column(2))], self.apply(column(3)))
+    }
+
+    /// This frame with a part's place, turns and size in it, the game's way.
+    pub fn posed(&self, p: &Pose) -> Frame {
+        let [(sx, cx), (sy, cy), (sz, cz)] = [p[3], p[4], p[5]].map(f32::sin_cos);
+        let cols = [[cz * cy, sz * cy, -sy], [cz * sy * sx - sz * cx, sz * sy * sx + cz * cx, cy * sx], [cz * sy * cx + sz * sx, sz * sy * cx - cz * sx, cy * cx]];
+        let turned = |i: usize| {
+            let c = cols[i].map(|v| v * p[6 + i]);
+            std::array::from_fn(|k| self.0[0][k] * c[0] + self.0[1][k] * c[1] + self.0[2][k] * c[2])
+        };
+        Frame([turned(0), turned(1), turned(2)], self.apply([p[0], p[1], p[2]]))
+    }
+    pub fn shift(&self, by: Vec3) -> Frame {
+        Frame(self.0, self.apply(by))
+    }
+    /// Turned about one of its axes, in degrees.
+    pub fn turned(&self, axis: usize, degrees: f32) -> Frame {
+        let mut p = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        p[3 + axis] = degrees.to_radians();
+        self.posed(&p)
+    }
+    pub fn sized(&self, by: Vec3) -> Frame {
+        Frame(std::array::from_fn(|i| self.0[i].map(|v| v * by[i])), self.1)
     }
 
     fn apply(&self, p: Vec3) -> Vec3 {
@@ -247,130 +268,315 @@ fn cuboid(out: &mut Vec<Vertex>, f: &Frame, lo: Vec3, hi: Vec3, color: Vec3, uv:
     }
 }
 
-/// Adds a mob's triangles. `light` is the colour of the light it stands in.
-pub fn mob(out: &mut Vec<Vertex>, m: &Mob, eye: [f64; 3], part: f32, light: Vec3) {
-    let s = m.shown(part);
-    // The game's own young have models of their own, as small as they are.
-    let own_young = m.baby() && crate::pack::pack().is_none_or(|p| p.mobs[m.species as usize][1].is_empty());
-    let scale = if own_young { 0.5 } else { 1.0 };
-    let mut light = light;
-    if m.hurt > 0 || !m.alive() {
-        light = [light[0].max(0.3), light[1] * 0.45, light[2] * 0.45];
-    } else if m.fire > 0 {
-        light = [1.0, 0.75, 0.45];
-    } else if m.swell > 0 && (s.swell * 10.0) as i32 % 2 == 0 {
-        light = [1.0, 0.92, 0.7];
-    }
-    let fallen = ((m.dying as f32 + part) / 20.0 * 1.6).max(0.0).sqrt().min(1.0) * if m.alive() { 0.0 } else { PI / 2.0 };
-    let at: Vec3 = std::array::from_fn(|i| (s.at[i] - eye[i]) as f32);
-    let swollen = if crate::pack::pack().is_some() { 1.0 + s.swell * s.swell * 0.4 } else { 1.0 };
-    let k = scale * swollen / 16.0;
-    let ground = Frame([[k, 0.0, 0.0], [0.0, k, 0.0], [0.0, 0.0, k]], at).at([0.0; 3], [0.0, s.yaw.to_radians(), 0.0], 1.0).at([0.0; 3], [0.0, 0.0, fallen], 1.0);
-    let from_pack = crate::pack::pack().map(|p| &p.mobs[m.species as usize]);
-    let layers = match from_pack {
-        Some(both) if m.baby() && !both[1].is_empty() => &both[1],
-        Some(both) => &both[0],
-        None => &own(m.species).layers,
+/// Where a mob stands and how it is turned and sized: `LivingEntityRenderer.setupRotations` and `scale` of each kind. The
+/// frame it gives is the models' own, in sixteenths.
+fn stance(m: &Mob, s: &Shown, part: f32, at: Vec3) -> Frame {
+    use Species as S;
+    let mut f = Frame(Frame::EYE.0, at);
+    let age = m.age as f32 + part;
+    let turn = 180.0 - s.yaw;
+    f = match m.species {
+        S::Slime | S::SulfurCube => f.turned(1, turn).sized([m.size as f32; 3]),
+        S::Pufferfish => f.shift([0.0, (age * 0.05).cos() * 0.08, 0.0]).turned(1, turn),
+        S::Squid | S::GlowSquid => {
+            let (up, down) = if m.baby() { (0.25, -0.6) } else { (0.5, -1.2) };
+            f.shift([0.0, up, 0.0]).turned(1, turn).turned(0, s.v[2]).turned(1, s.v[3]).shift([0.0, down, 0.0])
+        }
+        S::Cod | S::Salmon | S::TropicalFish => {
+            let f = f.turned(1, turn).turned(1, 4.3 * (0.6 * age).sin());
+            if m.wet { f } else { f.shift([0.15, 0.1, 0.0]).turned(2, 90.0) }
+        }
+        // Asleep it lies on its back, the head where the bed's is.
+        S::Villager if m.is(flag::SLEEP) => {
+            let (sin, cos) = s.yaw.to_radians().sin_cos();
+            let head = 1.4;
+            f.shift([sin * head, 0.0, -cos * head]).turned(1, 180.0 - s.yaw).turned(0, -90.0).turned(1, 180.0)
+        }
+        _ => f.turned(1, turn),
     };
-    let sheet = art::size() as f32;
-    let mut frames: Vec<Frame> = Vec::with_capacity(16);
-    let mut arm = None;
-    for l in layers {
-        if l.wool && m.shorn {
-            continue;
-        }
-        const DYES: [Vec3; 5] = [[1.0, 1.0, 1.0], [0.6, 0.6, 0.62], [0.33, 0.33, 0.36], [0.56, 0.4, 0.28], [1.0, 0.72, 0.8]];
-        let color = if l.wool { std::array::from_fn(|i| light[i] * DYES[m.color as usize % 5][i]) } else { light };
-        frames.clear();
-        for p in &l.parts {
-            let role = role(m.species, &p.name);
-            let (turn, lift, mut size) = pose(m, &s, role, p.turn, part);
-            if own_young && matches!(role, Role::Head) {
-                size *= 1.6;
-            }
-            let f = p.parent.map_or(&ground, |i| &frames[i as usize]).at([p.pivot[0], p.pivot[1] + lift, p.pivot[2]], turn, size);
-            if matches!(role, Role::Arm(false)) {
-                arm = Some(f);
-            }
-            for b in &p.cubes {
-                skinned(out, &f, b, l.skin, sheet, color);
-            }
-            frames.push(f);
-        }
+    if m.dying > 0 && !m.alive() && m.species != S::Creaking {
+        let fallen = ((m.dying as f32 + part - 1.0).max(0.0) / 20.0 * 1.6).sqrt().min(1.0);
+        f = f.turned(2, fallen * if matches!(m.species, S::Spider | S::CaveSpider | S::Silverfish) { 180.0 } else { 90.0 });
     }
-    if let (Some(f), Species::Skeleton, Some(p)) = (arm, m.species, crate::pack::pack()) {
-        // From the arm's sixteenths to the bow's blocks.
-        let f = f.then(&crate::math::sized([16.0; 3])).then(&crate::hand::bow());
-        extruded(out, p.pictures[Picture::Bow as usize], &f, &crate::math::moved([0.0; 3]), light);
+    match m.species {
+        S::IronGolem if s.limb_speed >= 0.01 => {
+            let wave = (((s.limb + 6.0) % 13.0 - 6.5).abs() - 3.25) / 3.25;
+            f = f.turned(2, 6.5 * wave);
+        }
+        S::Drowned if s.v[0] > 0.0 => {
+            let h = m.height() / 2.0;
+            f = f.shift([0.0, h, 0.0]).turned(0, s.v[0] * (-10.0 - s.pitch)).shift([0.0, -h, 0.0]);
+        }
+        S::Fox if m.is(flag::POUNCE | flag::PLANTED) => f = f.turned(0, -s.pitch),
+        S::Phantom => f = f.turned(0, s.pitch),
+        S::Cat if s.v[0] > 0.0 => f = f.shift([0.4 * s.v[0], 0.15 * s.v[0], 0.1 * s.v[0]]).turned(2, 90.0 * s.v[0]),
+        S::Panda => f = panda(m, s, part, f),
+        _ => {}
     }
+    f = f.sized([-1.0, -1.0, 1.0]);
+    match m.species {
+        S::Creeper => {
+            let g = s.swell * FUSE_OVER;
+            let wobble = 1.0 + (g * 100.0).sin() * g * 0.01;
+            let k = g.clamp(0.0, 1.0).powi(4);
+            f = f.sized([(1.0 + k * 0.4) * wobble, (1.0 + k * 0.1) / wobble, (1.0 + k * 0.4) * wobble]);
+        }
+        S::Slime | S::SulfurCube => {
+            let squish = s.v[0] / (m.size as f32 * 0.5 + 1.0);
+            let k = 1.0 / (squish + 1.0);
+            f = f.sized([0.999 * k, 0.999 / k, 0.999 * k]);
+        }
+        S::Phantom => f = f.shift([0.0, 1.3125, 0.1875]),
+        _ => {}
+    }
+    f.shift([0.0, -1.501, 0.0]).sized([1.0 / 16.0; 3])
 }
-/// A box with its net's paint on it.
-fn skinned(out: &mut Vec<Vertex>, f: &Frame, b: &Cube, skin: [u16; 2], sheet: f32, color: Vec3) {
-    let lo = std::array::from_fn(|i| b.from[i] - b.grow[i]);
-    let hi: Vec3 = std::array::from_fn(|i| b.from[i] + b.size[i] + b.grow[i]);
-    let size = b.size.map(|v| v as i32);
-    cuboid(out, f, lo, hi, color, |d| {
-        // A mirrored box also trades the paint of its two sides.
-        let ([x, y], [w, h]) = net(if b.mirror && d > 3 { d ^ 1 } else { d }, size);
-        let (x, y) = ((skin[0] + b.uv[0]) as f32 + x as f32, (skin[1] + b.uv[1]) as f32 + y as f32);
-        let (mut x0, y0, mut x1, y1) = ((x + 0.02) / sheet, (y + 0.02) / sheet, (x + w as f32 - 0.02) / sheet, (y + h as f32 - 0.02) / sheet);
-        if b.mirror {
-            (x0, x1) = (x1, x0);
+/// `getSwelling` counts to two ticks before the end.
+const FUSE_OVER: f32 = 30.0 / 28.0;
+/// `PandaRenderer.setupRotations`: rolls, sits and lies on its back.
+fn panda(m: &Mob, s: &Shown, part: f32, mut f: Frame) -> Frame {
+    let baby = m.baby();
+    if m.count[1] > 0 {
+        let y = if baby { 0.3 } else { 0.8 };
+        let t = m.count[1] as f32 + part;
+        let quarter = (t / 8.0).floor().min(4.0);
+        if quarter < 4.0 {
+            let a = 90.0 * quarter + 90.0 * ((t - quarter * 8.0) / 7.0).min(1.0);
+            let lift = match quarter as i32 {
+                0 => (y + 0.2) * (a / 90.0),
+                1 => y + 0.2 + (y - 0.2) * (a - 90.0) / 90.0,
+                2 => y + y * (270.0 - a) / 90.0,
+                _ => y * (360.0 - a) / 90.0,
+            };
+            f = f.shift([0.0, lift, 0.0]).turned(0, -a);
         }
-        if d == 0 && crate::pack::pack().is_some() {
-            // Minecraft lays the underside the other way up.
-            return [[x0, y1], [x0, y0], [x1, y0], [x1, y1]];
-        }
-        [[x0, y0], [x0, y1], [x1, y1], [x1, y0]]
-    });
+    }
+    let (sit, back) = (s.v[0], s.v[1]);
+    if sit > 0.0 {
+        f = f.shift([0.0, 0.8 * sit, 0.0]).turned(0, s.pitch + 90.0 * sit).shift([0.0, -sit, 0.0]);
+    }
+    if back > 0.0 {
+        f = f.shift([0.0, if baby { 0.5 } else { 1.3 } * back, 0.0]).turned(0, s.pitch + 180.0 * back);
+    }
+    f
 }
 
-/// A part's turns, how far it is lifted, and its size.
-fn pose(m: &Mob, s: &Shown, role: Role, base: Vec3, part: f32) -> (Vec3, f32, f32) {
-    let step = s.limb * 0.6662 * if m.baby() { 3.0 } else { 1.0 };
-    let sp = s.limb_speed;
-    let bob = (m.age as f32 + part) * 0.09;
-    match role {
-        Role::Still => (base, 0.0, 1.0),
-        Role::Head => {
-            let turn = wrap(s.head_yaw - s.yaw).to_radians();
-            if s.graze > 0.0 {
-                // `Sheep.getHeadEatPositionScale` and `getHeadEatAngleScale`.
-                let t = s.graze - part;
-                let down = if t < 4.0 { t.max(0.0) / 4.0 } else if t > 36.0 { (40.0 - t).max(0.0) / 4.0 } else { 1.0 };
-                let nod = PI / 5.0 + if t > 4.0 && t < 36.0 { 0.22 * ((t - 4.0) / 32.0 * 28.7).sin() } else { 0.0 };
-                return ([nod, turn, base[2]], -9.0 * down * if m.baby() { 0.5 } else { 1.0 }, 1.0);
-            }
-            if m.species == Species::Puffer && crate::pack::pack().is_none() {
-                return ([sp * 0.1 * step.sin(), turn, 0.0], 0.0, 1.0 + s.swell * 0.35);
-            }
-            ([s.pitch.to_radians(), turn, base[2]], 0.0, 1.0)
+/// What a drawing works with, kept from one mob to the next.
+#[derive(Default)]
+struct Desk {
+    dress: Vec<Dress>,
+    poses: Poses,
+    frames: Vec<Frame>,
+}
+thread_local! {
+    static DESK: std::cell::RefCell<Desk> = std::cell::RefCell::default();
+}
+
+/// Adds a mob's triangles. `light` is the colour of the light it stands in.
+pub fn mob(out: &mut Vec<Vertex>, glass: &mut Vec<Vertex>, m: &Mob, eye: [f64; 3], part: f32, light: Vec3) {
+    DESK.with_borrow_mut(|desk| draw(desk, out, glass, m, eye, part, light));
+}
+/// One of the game's models by itself, as `pose` has it.
+pub fn thing(out: &mut Vec<Vertex>, model: &str, skin: &str, ground: &Frame, light: Vec3, pose: impl FnOnce(&mut Poses)) {
+    let Some(p) = crate::pack::pack() else { return };
+    let (Some(model), Some(skin)) = (p.model(key(model)), p.skin(key(skin))) else { return };
+    DESK.with_borrow_mut(|Desk { poses, frames, .. }| {
+        poses.reset(&model.parts);
+        pose(poses);
+        frame(model, poses, ground, frames);
+        wear(out, model, poses, frames, [skin.0, skin.1], art::size().map(|v| v as f32), light, 255);
+    });
+}
+/// The space of the game's models where a thing is, sixteenths of a block with y down.
+pub fn space(at: Vec3, yaw: f32) -> Frame {
+    Frame([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], at).turned(1, -yaw).sized([-1.0 / 16.0, -1.0 / 16.0, 1.0 / 16.0])
+}
+/// `EvokerFangsModel`: they rise and snap, `t` from 0 to 1.
+pub fn fangs(p: &mut Poses, t: f32) {
+    let open = 1.0 - (t * 2.0).min(1.0).powi(3);
+    p.get("upper_jaw")[5] = std::f32::consts::PI - open * 0.35 * std::f32::consts::PI;
+    p.get("lower_jaw")[5] = std::f32::consts::PI + open * 0.35 * std::f32::consts::PI;
+    p.get("base")[1] -= (t + (t * 2.7).sin()) * 7.2;
+}
+fn draw(desk: &mut Desk, out: &mut Vec<Vertex>, glass: &mut Vec<Vertex>, m: &Mob, eye: [f64; 3], part: f32, light: Vec3) {
+    let s = m.shown(part);
+    let hurt = m.hurt > 0 || !m.alive() && m.species != Species::Creaking;
+    let mood = |light: Vec3| {
+        if hurt {
+            [light[0].max(0.3), light[1] * 0.45, light[2] * 0.45]
+        } else if m.fire > 0 {
+            [1.0, 0.75, 0.45]
+        } else if m.swell > 0 && (s.swell * 10.0) as i32 % 2 == 0 {
+            [1.0, 0.92, 0.7]
+        } else {
+            light
         }
-        Role::Leg(phase) => ([(step + phase).cos() * 1.4 * sp, base[1], base[2]], 0.0, 1.0),
-        Role::Arm(left) => {
-            let side = if left { 1.0 } else { -1.0 };
-            let sway = [(bob * 0.744).sin() * 0.05, 0.0, side * (bob.cos() * 0.05 + 0.05)];
-            let blow = ((1.0 - (1.0 - s.swing).powi(2)) * PI).sin();
-            if m.species == Species::Skeleton && m.raised {
-                // `ArmPose.BOW_AND_ARROW`: both arms toward what it aims at.
-                let aim = [-PI / 2.0 + s.pitch.to_radians(), wrap(s.head_yaw - s.yaw).to_radians() + if left { 0.5 } else { -0.1 }, 0.0];
-                return (aim, 0.0, 1.0);
+    };
+    let at: Vec3 = std::array::from_fn(|i| (s.at[i] - eye[i]) as f32);
+    let ground = stance(m, &s, part, at);
+    let state = State {
+        pos: (s.limb - s.limb_speed * (1.0 - part)) * if m.baby() { 3.0 } else { 1.0 },
+        speed: if m.alive() && m.mount.is_none() { s.limb_speed } else { 0.0 },
+        age: m.age as f32 + part,
+        y_rot: wrap(s.head_yaw - s.yaw),
+        x_rot: s.pitch,
+        swing: if s.swing > 0.0 { 1.0 - s.swing } else { 0.0 },
+        baby: m.baby(),
+        partial: part,
+        v: s.v,
+    };
+    let sheet = art::size().map(|v| v as f32);
+    let Desk { dress, poses, frames } = desk;
+    dress.clear();
+    let mut hand = None;
+    if let Some(p) = crate::pack::pack() {
+        looks::dress(m, dress);
+        let mut posed = 0;
+        for (i, d) in dress.iter().enumerate() {
+            let (Some(model), Some(skin)) = (p.model(d.model), p.skin(d.skin)) else { continue };
+            // Layers on one model share its pose.
+            if posed != d.model {
+                poses.reset(&model.parts);
+                setup(m, &state, poses);
+                frame(model, poses, &ground, frames);
+                posed = d.model;
+                let arm = key("right_arm");
+                hand = hand.or_else(|| poses.keys.iter().position(|&k| k == arm).map(|i| frames[i]));
             }
-            if m.species == Species::Zombie {
-                let up = if m.raised { PI / 1.5 } else { PI / 2.25 };
-                return ([-up - blow * 0.6 + sway[0], side * 0.1, sway[2]], 0.0, 1.0);
+            let light = if d.bright { [1.0; 3] } else { mood(light) };
+            // What one sees through comes after all else.
+            let through = d.alpha < 255 || i == 1 && matches!(m.species, Species::Slime | Species::SulfurCube | Species::Breeze);
+            let out = if through { &mut *glass } else { &mut *out };
+            wear(out, model, poses, frames, [skin.0, skin.1], sheet, std::array::from_fn(|i| light[i] * d.color[i]), d.alpha);
+        }
+        if m.species == Species::Mooshroom && !m.baby() {
+            mushrooms(out, m, poses, frames, light);
+        }
+        if let Some(h) = m.held {
+            held(out, m, h, hand, poses, frames, light, p);
+        }
+    } else if m.species.own() {
+        let own = own(m.species);
+        for (i, model) in own.models.iter().enumerate() {
+            if i == 1 && m.is(flag::SHORN) {
+                continue;
             }
-            ([(step + if left { 0.0 } else { PI }).cos() * sp + sway[0], 0.0, sway[2]], 0.0, 1.0)
+            poses.reset(&model.parts);
+            setup(m, &state, poses);
+            let small = if m.baby() { 0.5 } else { 1.0 };
+            let ground = ground.shift([0.0, 24.0 * (1.0 - small), 0.0]).sized([small; 3]);
+            frame(model, poses, &ground, frames);
+            let light = mood(light);
+            let color = if i == 1 { looks::wool(m.color) } else { [1.0; 3] };
+            wear(out, model, poses, frames, art::skin(m.species), sheet, std::array::from_fn(|k| light[k] * color[k]), 255);
         }
-        Role::Wing(left) => {
-            let a = (s.flap.sin() + 1.0) * s.flap_speed;
-            ([base[0], base[1], base[2] + if left { a } else { -a }], 0.0, 1.0)
+    }
+}
+fn frame(model: &Model, poses: &Poses, ground: &Frame, frames: &mut Vec<Frame>) {
+    frames.clear();
+    for (p, pose) in model.parts.iter().zip(&poses.all) {
+        let on = p.parent.map_or(ground, |i| &frames[i as usize]);
+        frames.push(on.posed(pose));
+    }
+}
+/// A model's boxes with a skin on them.
+#[allow(clippy::too_many_arguments)]
+fn wear(out: &mut Vec<Vertex>, model: &Model, poses: &Poses, frames: &[Frame], skin: [u16; 2], sheet: [f32; 2], light: Vec3, alpha: u8) {
+    if alpha == 0 {
+        return;
+    }
+    // What hangs on a hidden part is hidden with it.
+    let mut hidden = poses.hidden;
+    for (i, p) in model.parts.iter().enumerate() {
+        if p.parent.is_some_and(|k| hidden >> k & 1 != 0) {
+            hidden |= 1 << i;
         }
-        Role::Crawl(place, left) => {
-            let swing = -((step * 2.0 + place).cos() * 0.4) * sp;
-            let lift = ((step + place).sin() * 0.4).abs() * sp;
-            let side = if left { 1.0 } else { -1.0 };
-            ([base[0], base[1] - side * swing, base[2] + side * lift], 0.0, 1.0)
+        if p.cubes.is_empty() || (hidden | poses.bare) >> i & 1 != 0 || poses.all[i][6] == 0.0 {
+            continue;
+        }
+        let f = &frames[i];
+        let colors: [[u8; 4]; 6] = std::array::from_fn(|d| tinted(light, shade(f.0[[1, 1, 2, 2, 0, 0][d]].map(|v| if d & 1 == 0 { -v } else { v })), alpha));
+        for c in &p.cubes {
+            let corners: [Vec3; 8] = std::array::from_fn(|i| f.apply([if i & 1 == 0 { c.lo[0] } else { c.hi[0] }, if i & 2 == 0 { c.lo[1] } else { c.hi[1] }, if i & 4 == 0 { c.lo[2] } else { c.hi[2] }]));
+            for q in &c.faces {
+                // A hair inside its paint, so that rounding never takes the neighbour's.
+                let mid = [(q.uv[0][0] as f32 + q.uv[2][0] as f32) * 0.5, (q.uv[0][1] as f32 + q.uv[2][1] as f32) * 0.5];
+                out.extend((0..4).map(|i| {
+                    let uv = std::array::from_fn(|k| {
+                        let v = q.uv[i][k] as f32;
+                        (skin[k] as f32 + (v + (mid[k] - v).signum() * 0.3) / 16.0) / sheet[k]
+                    });
+                    Vertex { pos: corners[q.corners[i] as usize], uv, color: colors[q.dir as usize] }
+                }));
+            }
+        }
+    }
+}
+/// `MushroomCowMushroomLayer`: two on its back and one on its head.
+fn mushrooms(out: &mut Vec<Vertex>, m: &Mob, poses: &Poses, frames: &[Frame], light: Vec3) {
+    let Some(patch) = art::flat(if m.look == 1 { "brown_mushroom" } else { "red_mushroom" }) else { return };
+    let head = key("head");
+    let on_head = poses.keys.iter().position(|&k| k == head).map(|i| frames[i].shift([0.0, -11.2, -3.2]).turned(1, -78.0));
+    let ground = frames[0];
+    let spots = [Some(ground.shift([3.2, -5.6, 8.0]).turned(1, -48.0)), Some(ground.shift([3.2, -5.6, 8.0]).turned(1, 42.0).shift([1.6, 0.0, -9.6]).turned(1, -48.0)), on_head];
+    let color = tinted(light, 1.0, 255);
+    for f in spots.into_iter().flatten() {
+        for turn in [45.0, -45.0] {
+            let f = f.turned(1, turn);
+            let q = [[-8.0, -8.0, 0.0], [-8.0, 8.0, 0.0], [8.0, 8.0, 0.0], [8.0, -8.0, 0.0]].map(|p| f.apply(p));
+            card(out, q, patch, color);
+            card(out, [q[3], q[2], q[1], q[0]], patch, color);
+        }
+    }
+}
+/// What a mob has in its hand, or in its mouth.
+#[allow(clippy::too_many_arguments)]
+fn held(out: &mut Vec<Vertex>, m: &Mob, h: Thing, hand: Option<Frame>, poses: &Poses, frames: &[Frame], light: Vec3, p: &crate::pack::Pack) {
+    use Species as S;
+    let still = crate::math::moved([0.0; 3]);
+    let part = |name: &str| poses.keys.iter().position(|&k| k == key(name)).map(|i| frames[i]);
+    // The frames here are the models': y down and before behind. The hand's own space is ours.
+    let ours = |f: Frame| f.sized([-1.0, -1.0, 1.0]);
+    match m.species {
+        S::Fox => {
+            if let Some(f) = part("head") {
+                let f = ours(f.shift(if m.baby() { [0.0, 2.0, -5.0] } else { [0.96, 2.2, -8.0] })).turned(0, 90.0).sized([8.0; 3]);
+                extruded(out, art::icon(h), &f, &still, light);
+            }
+        }
+        S::Panda | S::Dolphin => {
+            if let Some(f) = part("head").or(part("body")) {
+                let f = ours(f.shift([0.0, 4.0, -9.0])).sized([8.0; 3]);
+                extruded(out, art::icon(h), &f, &still, light);
+            }
+        }
+        S::Allay => {
+            if let Some(f) = part("body") {
+                let f = ours(f.shift([0.0, 5.0, -4.5])).sized([5.0; 3]);
+                extruded(out, art::icon(h), &f, &still, light);
+            }
+        }
+        // Folded arms hide what they hold.
+        S::Vindicator if m.foe.is_none() => {}
+        S::Witch => {
+            if let Some(f) = part("nose") {
+                let f = ours(f.shift([1.0, 2.0, -4.0])).sized([7.0; 3]);
+                extruded(out, art::icon(h), &f, &still, light);
+            }
+        }
+        _ => {
+            let Some(f) = hand else { return };
+            // `VexModel.translateToHand`.
+            let f = if m.species == S::Vex { f.sized([0.55; 3]).shift([0.75, -2.5, 1.25]) } else { f };
+            if h.name() == "bow" {
+                // From the arm's sixteenths to the bow's blocks.
+                let f = f.sized([1.0, -1.0, -1.0]).then(&crate::math::sized([16.0; 3])).then(&crate::hand::bow());
+                return extruded(out, p.pictures[Picture::Bow as usize], &f, &still, light);
+            }
+            // `thirdperson_righthand` of what is held upright, and of crossbows.
+            let f = f.shift([-1.0, 10.0, -2.0]).turned(0, -90.0).turned(1, 180.0);
+            let f = if h.name() == "crossbow" { f.shift([2.0, 0.1, -3.0]).turned(0, -90.0).turned(2, -60.0).sized([14.4; 3]) } else { f.shift([0.0, 4.0, 0.5]).turned(1, -90.0).turned(2, 55.0).sized([13.6; 3]) };
+            extruded(out, art::icon(h), &f, &still, light);
         }
     }
 }
@@ -463,6 +669,19 @@ pub fn facing(at: Vec3, yaw: f32, pitch: f32, size: f32) -> [Vec3; 4] {
     let (r, u) = ([m[0], m[4], m[8]], [m[1], m[5], m[9]]);
     [(-0.5, 0.5), (-0.5, -0.5), (0.5, -0.5), (0.5, 0.5)].map(|(a, b): (f32, f32)| std::array::from_fn(|i| at[i] + (r[i] * a + u[i] * b) * size))
 }
+/// A box with its net's paint on it.
+fn skinned(out: &mut Vec<Vertex>, f: &Frame, b: &Box, skin: [u16; 2], color: Vec3) {
+    let sheet = art::size().map(|v| v as f32);
+    let hi: Vec3 = std::array::from_fn(|i| b.from[i] + b.size[i]);
+    let size = b.size.map(|v| v as i32);
+    cuboid(out, f, b.from, hi, color, |d| {
+        let ([x, y], [w, h]) = net(d, size);
+        let (x, y) = ((skin[0] + b.uv[0]) as f32 + x as f32, (skin[1] + b.uv[1]) as f32 + y as f32);
+        let (x0, y0, x1, y1) = ((x + 0.02) / sheet[0], (y + 0.02) / sheet[1], (x + w as f32 - 0.02) / sheet[0], (y + h as f32 - 0.02) / sheet[1]);
+        // Minecraft lays the underside the other way up.
+        if d == 0 { [[x0, y1], [x0, y0], [x1, y0], [x1, y1]] } else { [[x0, y0], [x0, y1], [x1, y1], [x1, y0]] }
+    });
+}
 /// A plain box from `lo` to `hi`, relative to the eye.
 pub fn plain(out: &mut Vec<Vertex>, lo: Vec3, hi: Vec3, color: [u8; 4]) {
     let uv = art::picture(Picture::White).uv(0.5, 0.5);
@@ -474,11 +693,11 @@ pub fn plain(out: &mut Vec<Vertex>, lo: Vec3, hi: Vec3, color: [u8; 4]) {
 pub fn arm(out: &mut Vec<Vertex>, m: &crate::math::Mat4, light: Vec3) {
     // The arm's box in the player's model hangs at (-5, 2, 0) from -3 to 1 across; y and z are turned round to ours.
     let f = Frame::EYE.then(m).then(&crate::math::sized([1.0 / 16.0, -1.0 / 16.0, -1.0 / 16.0]));
-    let cube = Cube { from: [-8.0, -12.0, -2.0], size: [4.0, 12.0, 4.0], grow: [0.0; 3], uv: [0, 0], mirror: false };
+    let cube = Box { from: [-8.0, -12.0, -2.0], size: [4.0, 12.0, 4.0], uv: [0, 0] };
     match crate::pack::pack() {
         Some(p) => {
             let at = p.pictures[Picture::Arm as usize];
-            skinned(out, &f, &cube, [at.0, at.1], p.size as f32, light);
+            skinned(out, &f, &cube, [at.0, at.1], light);
         }
         None => {
             let uv = art::picture(Picture::White).uv(0.5, 0.5);
@@ -506,10 +725,10 @@ mod tests {
     /// Every mob stands on the ground, looks where its yaw says, and is about as large as what mobs bump into.
     #[test]
     fn mobs_stand_as_large_as_their_boxes() {
-        for s in Species::ALL {
+        for s in Species::ALL.into_iter().filter(|s| s.own()) {
             let m = Mob::new(1, s, [10.0, 64.0, 10.0], 0.0, 1);
             let mut out = Vec::new();
-            mob(&mut out, &m, [10.0, 64.0, 10.0], 1.0, [1.0; 3]);
+            mob(&mut out, &mut Vec::new(), &m, [10.0, 64.0, 10.0], 1.0, [1.0; 3]);
             let most = |i: usize| out.iter().map(|v| v.pos[i]).fold(f32::MIN, f32::max);
             let least = out.iter().map(|v| v.pos[1]).fold(f32::MAX, f32::min);
             assert!(least.abs() < 0.25, "{s:?} stands at {least}");
@@ -540,7 +759,7 @@ mod tests {
         m.head_yaw = 60.0;
         m.pitch = 30.0;
         let mut out = Vec::new();
-        mob(&mut out, &m, [0.0; 3], 1.0, [1.0; 3]);
+        mob(&mut out, &mut Vec::new(), &m, [0.0; 3], 1.0, [1.0; 3]);
         // The snout is the second box of the second part: yaw 60 looks along (-sin, cos).
         let snout = &out[48..72];
         let mean = |i: usize| snout.iter().map(|v| v.pos[i]).sum::<f32>() / 24.0;

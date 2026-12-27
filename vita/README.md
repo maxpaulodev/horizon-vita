@@ -15,7 +15,11 @@ For **Minecraft's looks and rules** (textures, mobs, over 800 blocks and 600 ite
 
 ```sh
 JAR=.minecraft/versions/26.4.1/26.4.1.jar
-cargo run --release -p horizon-vita-convert -- pack $JAR game.hvp
+# In the folder above this one: Horizon's own preparation reads the mobs' shapes and the land's tables out of your game.
+# It needs the version's server jar and Java 25, and takes about half a minute.
+cargo run --release -p horizon-prepare -- --prepare --server-jar server.jar --minecraft-dir ~/.minecraft --root . --output vita/prepared
+# Here:
+cargo run --release -p horizon-vita-convert -- pack $JAR prepared game.hvp
 cargo run --release -p horizon-vita-convert -- demo world.hvw --jar $JAR
 ```
 
@@ -24,10 +28,6 @@ Copy both to `ux0:data/HorizonVita/`. The two go together, and with the version 
 For **Minecraft's own land**, biomes, caves, villages and all, without end:
 
 ```sh
-# In the folder above this one: Horizon's own preparation computes the generator's tables from your game.
-# It needs the version's server jar and Java 25, and takes about half a minute.
-cargo run --release -p horizon-prepare -- --prepare --server-jar server.jar --minecraft-dir ~/.minecraft --root . --output vita/prepared
-# Here:
 cargo run --release -p horizon-vita-convert -- land prepared $JAR out
 ```
 
@@ -56,8 +56,9 @@ The jar is your own game's, `.minecraft/versions/<version>/<version>.jar`. Copy 
 - **Two modes:** creative (every block and item in lists, flying) and survival.
 - **Moving** as the game does, by Horizon's port of its code: running, sneaking along edges, swimming, currents, ladders, ice, honey, cobwebs and slime.
 - **Survival** with the game's own data: mining times and the tool each block wants, drops, 1000 crafting recipes, furnace, blast furnace, smoker, stonecutter, hunger, armour, wear, blows that need time to gather, bow, bucket, fields and crops, bone meal, saplings that become trees, fire, TNT, sleep, experience. Beside the crafting grid is a list of all that can be made of what one has.
-- **Eight mobs:** pig, cow, sheep, chicken, zombie, skeleton, spider and the puffer, this project's own creature that swells and bursts (with Minecraft's looks, the creeper). They find their way, wander, panic, breed, graze, hunt, shoot and burn by day.
-- **Day and night** in twenty minutes, with sun, moon, stars and dusk. Monsters appear in the dark in survival. Rain, snow and thunder come and go.
+- **Seventy mobs:** all that Minecraft's Overworld has by itself, with your own game's shapes, coats, motions, voices and loot, from pigs and foxes to guardians, the warden and the villagers. They find their way on land, in water and in the air, wander, panic, breed, hunt in packs, shoot, cast spells, carry blocks off, sleep, make honey, and some can be tamed; villagers use their doors and sleep at night. Without `game.hvp` there are eight, drawn by this project, one of them a creature of its own in the creeper's place.
+- **Each in its place:** who appears goes by the biome, the light, the ground and the building, as in the game: witches in their huts, guardians in monuments, villagers, golems and cats in villages, creakings at night in pale gardens. Spawners, trial spawners, bee nests and shriekers do their work; phantoms, traders and patrols come by themselves.
+- **Day and night** in twenty minutes, with sun, moon, stars and dusk. Rain, snow and thunder come and go.
 - **Saving:** changed blocks after three seconds, the player and mobs every fifteen, and both when the menu opens. Each world has its folder in `ux0:data/HorizonVita/saves`; delete it to start over.
 - **Sound:** the game's own, with its music, from your copy; without it some made from noise and tones.
 
@@ -78,7 +79,7 @@ The jar is your own game's, `.minecraft/versions/<version>/<version>.jar`. Copy 
 
 In a window: ✕ takes or puts all, □ half or one, △ sends it to the other side, ◯ closes; touch works too. Left of the slots are the recipes.
 
-The menu has the mode, a new survival with empty hands, render distance (2 to 8 chunks), time, mobs, brightness, sound, music and the benchmark: four scenes in a minute and one that makes new land, vsync off, every frame saved to `ux0:data/HorizonVita/bench-r<chunks>.csv`. `log.txt` beside it holds the results and any error.
+The menu has the mode, a new survival with empty hands, render distance (2 to 8 chunks), time, mobs, brightness, sound, music and the benchmark: five scenes of a quarter of a minute each and one that makes new land for a whole one, vsync off, every frame saved to `ux0:data/HorizonVita/bench-r<chunks>.csv`. `log.txt` beside it holds the results and any error.
 
 ## Build
 
@@ -115,18 +116,19 @@ cargo run --release -p horizon-vita -- world.hvw out.png --mobs --press r:0.5,ri
 - Sections hidden behind solid ground are skipped by a walk through open sections, as Minecraft does.
 - Leaves are Minecraft's "fast" ones. The opaque pass has no alpha test, which would switch off the GPU's hidden surface removal.
 - What lies wholly in the haze is not drawn, nor is far grass seen from high above.
-- `game.hvp` is one sheet of pictures and the mobs' boxes. Minecraft has no file for a mob's shape, only a method that builds it; the converter reads the class file and runs the few instructions such a method uses (`convert/src/classfile.rs`), so no Java is needed.
+- `game.hvp` is one sheet of pictures, the mobs' boxes and motions, and who lives where. The boxes and motions come from the tables of Horizon's preparation (`entity-models.json`, `mob-data.json`); faces with nothing on them are left out. `core/src/looks.rs` says who wears what, `anim.rs` how it moves, both after Horizon's `mobs/render.rs` and `mobs/anim.rs`.
 - The hand's place, swing and sway are Minecraft's own chain of moves (`core/src/hand.rs`), after Horizon's `first_person.rs`.
 - A changed block mends the light around it in place (`core/src/edit.rs`); the sections it touches go to the workers before anything else.
-- Mob behaviour is ported from Horizon's `horizon-client/src/mobs`: goal selector and goals, path search, move, look and body control, walking physics and leg swing. Water and lava are `horizon-world`'s `level/fluids.rs`, mining `horizon-items`' `mining.rs`. At most two paths are searched for in a tick.
+- Mob behaviour is ported from Horizon's `horizon-client/src/mobs`: goal selector and goals (`core/src/mobs/goals`), path search on land, in water and in the air, move, look and body control, the physics of each way to move (`travel.rs`), and what only one kind does (`ways.rs`). Those the game gives a brain have goals of the same effect. `sim/wild.rs` holds who appears where. There are up to 140 at a time; past 56 blocks one with nobody in mind takes a turn in four. Water and lava are `horizon-world`'s `level/fluids.rs`, mining `horizon-items`' `mining.rs`. At most two paths are searched for in a tick.
 - What blocks and items do goes by the player's own jar: `convert/src/facts.rs` reads hardness from the code that lists the blocks, and tags, recipes and loot tables from its data. `core/src/loot.rs`, `recipes.rs` and `window.rs` play by them; `place.rs` holds how blocks are put down and join.
 - The sides of grass blocks come in the greens of all biomes, a texture each: tinting a second layer would cost every hillside its speed.
+- A column knows its biomes, who its buildings came with, and the boxes of those buildings that have inhabitants of their own (`Column` in `core/src/format.rs`). Animals and villagers are put on a column once, when somebody first comes near; far from the player they are kept as they would be saved.
 - Things grow in the 7 by 7 chunks around the player, three blocks a section each tick as in the game.
 - Saves name blocks, not numbers, so they survive a new version of the world file.
 - Shaders are compiled on the console at start.
 
 ## Not there yet
 
-Villagers and the other mobs, redstone, rails, signs, pots, enchanting, brewing, boats, lightning bolts, other dimensions. Items for these can be made or had, but do nothing. Without `game.hvp` there are no recipes. Imports cover the Overworld from y -64 to 319, without the mobs saved in it.
+Riding, trading, raids, redstone, rails, signs, pots, enchanting, brewing, boats, lightning bolts, other dimensions. Items for these can be made or had, but do nothing. Without `game.hvp` there are no recipes. Imports cover the Overworld from y -64 to 319, without the mobs saved in it.
 
 LGPL-3.0-or-later, as Horizon. Drawn with Rinnegatamante's [vitaGL](https://github.com/Rinnegatamante/vitaGL).

@@ -252,8 +252,8 @@ impl Renderer {
         let models_at = [models.uniform(c"viewproj"), models.uniform(c"fog"), models.uniform(c"fogColor")];
         let index: Vec<u16> = (0..MAX_QUADS).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| (q * 4 + i) as u16)).collect();
         let quads = buffer(ELEMENT_ARRAY_BUFFER, &index, STATIC_DRAW);
-        let atlas = texture(&mips(&h.atlas, h.atlas_size as usize), h.atlas_size as usize, LINEAR_MIPMAP_NEAREST);
-        let font = texture(&[font::sheet()], font::side(), NEAREST);
+        let atlas = texture(&mips(&h.atlas, h.atlas_size as usize), [h.atlas_size as usize; 2], LINEAR_MIPMAP_NEAREST);
+        let font = texture(&[font::sheet()], [font::side(); 2], NEAREST);
         let art = texture(&[art::sheet()], art::size(), NEAREST);
         crate::platform::log("start: textures");
         let (mut hud_buffer, mut moving_buffers) = (0, [0; 6]);
@@ -467,7 +467,10 @@ impl Renderer {
                     glDisableVertexAttribArray(3);
                     self.use_models(&m, fog, color);
                     glDisable(CULL_FACE);
+                    // A mob's eyes and clothes lie right on its skin.
+                    glDepthFunc(LEQUAL);
                     self.batch(1, counts[1], Sheet::Art);
+                    glDepthFunc(LESS);
                     self.batch(2, counts[2], Sheet::Atlas);
                     glEnableVertexAttribArray(3);
                     glBindTexture(TEXTURE_2D, self.atlas);
@@ -543,7 +546,9 @@ impl Renderer {
             glDisableVertexAttribArray(3);
             self.use_models(&m, fog, color);
             glDepthMask(0);
+            glDepthFunc(LEQUAL);
             self.batch(3, counts[3], Sheet::Art);
+            glDepthFunc(LESS);
             glDepthMask(1);
             if counts[4] + counts[5] > 0 {
                 // The hand is all outer faces of one shape: it needs no depth, only its back faces left out.

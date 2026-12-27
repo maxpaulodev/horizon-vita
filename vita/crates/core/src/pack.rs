@@ -6,39 +6,64 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::OnceLock;
 
-pub const MAGIC: [u8; 4] = *b"HVG4";
+pub const MAGIC: [u8; 4] = *b"HVG5";
 
 /// A rectangle on the sheet: left, top, width and height in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Patch(pub u16, pub u16, pub u16, pub u16);
 
-/// A box of a mob, in 1/16 block; the mob looks along +z, y is up.
+/// A side of a box: its corners by the bits 1, 2 and 4 for the far end of x, y and z, where each lies on the skin in
+/// 1/16 pixel, and the way it looks: down, up, north, south, west or east in the model's own space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Face {
+    pub corners: [u8; 4],
+    pub uv: [[u16; 2]; 4],
+    pub dir: u8,
+}
+/// A box of a mob, in 1/16 block, y down and the front toward -z, as the game has its models.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cube {
-    pub from: [f32; 3],
-    pub size: [f32; 3],
-    pub grow: [f32; 3],
-    /// Its net's corner on the mob's skin.
-    pub uv: [u16; 2],
-    pub mirror: bool,
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+    pub faces: Vec<Face>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
-    pub name: String,
+    /// Its name, as `anim::key` has it.
+    pub key: u32,
     /// An earlier part it hangs on.
     pub parent: Option<u8>,
-    pub pivot: [f32; 3],
-    /// Turns about x, y and z, in the sense of `models::Frame`.
-    pub turn: [f32; 3],
+    pub pose: crate::anim::Pose,
     pub cubes: Vec<Cube>,
 }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Layer {
-    /// Where its skin lies on the sheet.
-    pub skin: [u16; 2],
-    /// Dyed, and gone when shorn.
-    pub wool: bool,
+pub struct Model {
+    pub key: u32,
     pub parts: Vec<Part>,
+}
+/// A motion of the game's `AnimationDefinition`s.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Motion {
+    pub key: u32,
+    /// Seconds.
+    pub length: f32,
+    pub looping: bool,
+    pub channels: Vec<Channel>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Channel {
+    pub part: u32,
+    /// What it changes: 0 the place, 1 the turn, 2 the size.
+    pub what: u8,
+    pub frames: Vec<Still>,
+}
+/// A moment of a channel: what it comes to and what it goes on from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Still {
+    pub time: f32,
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+    pub smooth: bool,
 }
 
 /// What the game says of a block, by its name.
@@ -142,8 +167,8 @@ pub const PICTURES: usize = 43;
 pub struct Pack {
     /// How items are seen, for those that differ from [`View::usual`].
     pub views: Vec<(String, [View; 3])>,
-    /// The sheet's side, and its RGBA pixels.
-    pub size: u32,
+    /// The sheet's width and height, and its RGBA pixels.
+    pub size: [u32; 2],
     pub sheet: Vec<u8>,
     pub pictures: Vec<Patch>,
     pub cracks: Vec<Patch>,
@@ -151,8 +176,12 @@ pub struct Pack {
     pub items: Vec<(String, Patch)>,
     /// Blocks that are held and shown as a flat picture, by name.
     pub flat: Vec<(String, Patch)>,
-    /// For each species the layers of a grown one, then of a young one.
-    pub mobs: Vec<[Vec<Layer>; 2]>,
+    /// What mobs are made of and wear, each in the order of its key.
+    pub models: Vec<Model>,
+    pub skins: Vec<(u32, Patch)>,
+    pub motions: Vec<Motion>,
+    /// Which mobs appear in each biome.
+    pub biomes: Vec<Biome>,
     pub facts: Vec<Fact>,
     /// Items that will do for one another.
     pub sets: Vec<Vec<String>>,
@@ -165,6 +194,13 @@ pub struct Pack {
     /// The font: 16×16 characters of 8×8 pixels, RGBA, and how far each moves the pen.
     pub font: Vec<u8>,
     pub widths: Vec<u8>,
+}
+
+/// Who appears in a biome: species, weight, and the least and the most at once.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Biome {
+    pub name: String,
+    pub list: Vec<(u8, u16, u8, u8)>,
 }
 
 /// How an item's model is laid: turned, moved by sixteenths of a block, and sized (`ItemTransform`).
@@ -215,10 +251,16 @@ pub fn use_pack(p: Pack) {
 }
 
 impl Pack {
+    pub fn model(&self, key: u32) -> Option<&Model> {
+        self.models.binary_search_by_key(&key, |m| m.key).ok().map(|i| &self.models[i])
+    }
+    pub fn skin(&self, key: u32) -> Option<Patch> {
+        self.skins.binary_search_by_key(&key, |s| s.0).ok().map(|i| self.skins[i].1)
+    }
     pub fn encode(&self) -> Vec<u8> {
         let mut o = Out(Vec::new());
         let patch = |o: &mut Out, p: &Patch| [p.0, p.1, p.2, p.3].iter().for_each(|&v| o.u16(v));
-        o.u32(self.size);
+        self.size.iter().for_each(|&v| o.u32(v));
         for list in [&self.pictures, &self.cracks] {
             o.u16(list.len() as u16);
             list.iter().for_each(|p| patch(&mut o, p));
@@ -230,24 +272,57 @@ impl Pack {
                 patch(&mut o, p);
             }
         }
-        o.u16(self.mobs.len() as u16);
-        for layers in self.mobs.iter().flatten() {
-            o.u8(layers.len() as u8);
-            for l in layers {
-                l.skin.iter().for_each(|&v| o.u16(v));
-                o.u8(l.wool as u8);
-                o.u8(l.parts.len() as u8);
-                for p in &l.parts {
-                    o.text(&p.name);
-                    o.u8(p.parent.unwrap_or(255));
-                    p.pivot.iter().chain(&p.turn).for_each(|&v| o.f32(v));
-                    o.u8(p.cubes.len() as u8);
-                    for c in &p.cubes {
-                        c.from.iter().chain(&c.size).chain(&c.grow).for_each(|&v| o.f32(v));
-                        c.uv.iter().for_each(|&v| o.u16(v));
-                        o.u8(c.mirror as u8);
+        o.u16(self.models.len() as u16);
+        for m in &self.models {
+            o.u32(m.key);
+            o.u8(m.parts.len() as u8);
+            for p in &m.parts {
+                o.u32(p.key);
+                o.u8(p.parent.unwrap_or(255));
+                p.pose.iter().for_each(|&v| o.f32(v));
+                o.u8(p.cubes.len() as u8);
+                for c in &p.cubes {
+                    c.lo.iter().chain(&c.hi).for_each(|&v| o.f32(v));
+                    o.u8(c.faces.len() as u8);
+                    for f in &c.faces {
+                        o.u8(f.dir);
+                        f.corners.iter().for_each(|&v| o.u8(v));
+                        f.uv.iter().flatten().for_each(|&v| o.u16(v));
                     }
                 }
+            }
+        }
+        o.u16(self.skins.len() as u16);
+        for (key, p) in &self.skins {
+            o.u32(*key);
+            patch(&mut o, p);
+        }
+        o.u16(self.motions.len() as u16);
+        for m in &self.motions {
+            o.u32(m.key);
+            o.f32(m.length);
+            o.u8(m.looping as u8);
+            o.u8(m.channels.len() as u8);
+            for c in &m.channels {
+                o.u32(c.part);
+                o.u8(c.what);
+                o.u8(c.frames.len() as u8);
+                for f in &c.frames {
+                    o.f32(f.time);
+                    f.from.iter().chain(&f.to).for_each(|&v| o.f32(v));
+                    o.u8(f.smooth as u8);
+                }
+            }
+        }
+        o.u16(self.biomes.len() as u16);
+        for b in &self.biomes {
+            o.text(&b.name);
+            o.u8(b.list.len() as u8);
+            for &(s, weight, least, most) in &b.list {
+                o.u8(s);
+                o.u16(weight);
+                o.u8(least);
+                o.u8(most);
             }
         }
         o.u16(self.views.len() as u16);
@@ -303,14 +378,14 @@ impl Pack {
         }
         let raw = lz4_flex::block::decompress_size_prepended(body).map_err(|_| bad("damaged pack"))?;
         let mut i = In(&raw);
-        let mut p = Pack { size: i.u32()?, ..Default::default() };
-        if !p.size.is_power_of_two() || !(64..=2048).contains(&p.size) {
+        let mut p = Pack { size: [i.u32()?, i.u32()?], ..Default::default() };
+        if p.size.iter().any(|s| !s.is_power_of_two() || !(64..=2048).contains(s)) {
             return Err(bad("bad sheet"));
         }
         let size = p.size;
         let patch = move |i: &mut In| -> io::Result<Patch> {
             let p = Patch(i.u16()?, i.u16()?, i.u16()?, i.u16()?);
-            if p.0 as u32 + p.2 as u32 > size || p.1 as u32 + p.3 as u32 > size { Err(bad("a picture lies outside the sheet")) } else { Ok(p) }
+            if p.0 as u32 + p.2 as u32 > size[0] || p.1 as u32 + p.3 as u32 > size[1] { Err(bad("a picture lies outside the sheet")) } else { Ok(p) }
         };
         for _ in 0..i.u16()? {
             p.pictures.push(patch(&mut i)?);
@@ -323,28 +398,63 @@ impl Pack {
                 list.push((i.text()?, patch(&mut i)?));
             }
         }
+        fn three(i: &mut In) -> io::Result<[f32; 3]> {
+            Ok([i.f32()?, i.f32()?, i.f32()?])
+        }
         for _ in 0..i.u16()? {
-            let mut both: [Vec<Layer>; 2] = Default::default();
-            for layers in &mut both {
+            let mut m = Model { key: i.u32()?, parts: Vec::new() };
+            for at in 0..i.u8()? {
+                let key = i.u32()?;
+                let parent = Some(i.u8()?).filter(|&v| v != 255);
+                if parent.is_some_and(|v| v >= at) || at >= 128 {
+                    return Err(bad("bad mob"));
+                }
+                let (a, b, c) = (three(&mut i)?, three(&mut i)?, three(&mut i)?);
+                let mut part = Part { key, parent, pose: std::array::from_fn(|i| [a, b, c][i / 3][i % 3]), cubes: Vec::new() };
                 for _ in 0..i.u8()? {
-                    let mut l = Layer { skin: [i.u16()?, i.u16()?], wool: i.u8()? != 0, parts: Vec::new() };
-                    for at in 0..i.u8()? {
-                        let name = i.text()?;
-                        let parent = Some(i.u8()?).filter(|&v| v != 255);
-                        if parent.is_some_and(|v| v >= at) {
+                    let mut cube = Cube { lo: three(&mut i)?, hi: three(&mut i)?, faces: Vec::new() };
+                    for _ in 0..i.u8()? {
+                        let mut f = Face { dir: i.u8()?, corners: i.take(4)?.try_into().unwrap(), uv: [[0; 2]; 4] };
+                        for v in f.uv.iter_mut().flatten() {
+                            *v = i.u16()?;
+                        }
+                        if f.dir > 5 || f.corners.iter().any(|&c| c > 7) {
                             return Err(bad("bad mob"));
                         }
-                        let three = |i: &mut In| -> io::Result<[f32; 3]> { Ok([i.f32()?, i.f32()?, i.f32()?]) };
-                        let mut part = Part { name, parent, pivot: three(&mut i)?, turn: three(&mut i)?, cubes: Vec::new() };
-                        for _ in 0..i.u8()? {
-                            part.cubes.push(Cube { from: three(&mut i)?, size: three(&mut i)?, grow: three(&mut i)?, uv: [i.u16()?, i.u16()?], mirror: i.u8()? != 0 });
-                        }
-                        l.parts.push(part);
+                        cube.faces.push(f);
                     }
-                    layers.push(l);
+                    part.cubes.push(cube);
                 }
+                m.parts.push(part);
             }
-            p.mobs.push(both);
+            p.models.push(m);
+        }
+        for _ in 0..i.u16()? {
+            p.skins.push((i.u32()?, patch(&mut i)?));
+        }
+        for _ in 0..i.u16()? {
+            let mut m = Motion { key: i.u32()?, length: i.f32()?, looping: i.u8()? != 0, channels: Vec::new() };
+            for _ in 0..i.u8()? {
+                let mut c = Channel { part: i.u32()?, what: i.u8()?, frames: Vec::new() };
+                for _ in 0..i.u8()? {
+                    c.frames.push(Still { time: i.f32()?, from: three(&mut i)?, to: three(&mut i)?, smooth: i.u8()? != 0 });
+                }
+                if c.what > 2 || c.frames.is_empty() {
+                    return Err(bad("bad motion"));
+                }
+                m.channels.push(c);
+            }
+            p.motions.push(m);
+        }
+        for _ in 0..i.u16()? {
+            let mut b = Biome { name: i.text()?, list: Vec::new() };
+            for _ in 0..i.u8()? {
+                b.list.push((i.u8()?, i.u16()?, i.u8()?, i.u8()?));
+            }
+            if b.list.iter().any(|m| m.0 as usize >= crate::mobs::Species::ALL.len()) {
+                return Err(bad("bad biome"));
+            }
+            p.biomes.push(b);
         }
         for _ in 0..i.u16()? {
             let name = i.text()?;
@@ -382,8 +492,8 @@ impl Pack {
         }
         p.widths = i.take(256)?.to_vec();
         p.font = i.take(128 * 128 * 4)?.to_vec();
-        p.sheet = i.take(size as usize * size as usize * 4)?.to_vec();
-        let whole = p.pictures.len() == PICTURES && !p.cracks.is_empty() && !p.items.is_empty() && p.mobs.len() == crate::mobs::Species::ALL.len() && p.spoils.len() == p.mobs.len();
+        p.sheet = i.take(size[0] as usize * size[1] as usize * 4)?.to_vec();
+        let whole = p.pictures.len() == PICTURES && !p.cracks.is_empty() && !p.items.is_empty() && p.spoils.len() == crate::mobs::Species::ALL.len();
         if whole { Ok(p) } else { Err(bad("made for another version of Horizon Vita; prepare it again")) }
     }
 }
@@ -393,11 +503,13 @@ mod tests {
     use super::*;
     #[test]
     fn a_pack_reads_back_as_written_and_a_wrong_one_is_refused() {
-        let part = Part { name: "head".into(), parent: Some(0), pivot: [1.0, 2.0, 3.0], turn: [0.5, 0.0, -0.5], cubes: vec![Cube { from: [-4.0, 0.0, 1.5], size: [8.0; 3], grow: [0.25; 3], uv: [16, 8], mirror: true }] };
-        let layer = Layer { skin: [64, 0], wool: true, parts: vec![Part { parent: None, ..part.clone() }, part] };
+        let face = Face { corners: [0, 1, 3, 2], uv: [[0, 16], [32, 16], [32, 48], [0, 48]], dir: 2 };
+        let part = Part { key: 7, parent: Some(0), pose: [1.0, 2.0, 3.0, 0.5, 0.0, -0.5, 1.0, 1.0, 1.0], cubes: vec![Cube { lo: [-4.0, 0.0, 1.5], hi: [8.0; 3], faces: vec![face; 6] }] };
+        let model = Model { key: 5, parts: vec![Part { parent: None, ..part.clone() }, part] };
+        let still = Still { time: 0.5, from: [1.0; 3], to: [2.0; 3], smooth: true };
         let p = Pack {
-            size: 64,
-            sheet: vec![9; 64 * 64 * 4],
+            size: [128, 64],
+            sheet: vec![9; 128 * 64 * 4],
             pictures: vec![Patch(1, 2, 3, 4); PICTURES],
             cracks: vec![Patch(0, 0, 16, 16); 10],
             items: vec![("stick".into(), Patch(0, 0, 16, 16))],
@@ -409,7 +521,10 @@ mod tests {
             spoils: vec![vec![]; crate::mobs::Species::ALL.len()],
             chests: vec![("chests/igloo".into(), vec![])],
             flat: vec![("torch".into(), Patch(16, 0, 16, 16))],
-            mobs: vec![[vec![layer.clone()], vec![layer.clone(), layer]]; crate::mobs::Species::ALL.len()],
+            models: vec![model],
+            skins: vec![(9, Patch(0, 0, 64, 32))],
+            motions: vec![Motion { key: 3, length: 1.5, looping: true, channels: vec![Channel { part: 7, what: 2, frames: vec![still] }] }],
+            biomes: vec![Biome { name: "swamp".into(), list: vec![(2, 100, 1, 4)] }],
             font: vec![3; 128 * 128 * 4],
             widths: vec![6; 256],
         };
@@ -418,7 +533,7 @@ mod tests {
         assert!(Pack::decode(&bytes[..bytes.len() / 2]).is_err() && Pack::decode(b"HVG0").is_err());
         let short = Pack { items: Vec::new(), ..p.clone() };
         assert!(Pack::decode(&short.encode()).is_err());
-        let outside = Pack { cracks: vec![Patch(60, 0, 16, 16)], ..p };
+        let outside = Pack { cracks: vec![Patch(120, 0, 16, 16)], ..p };
         assert!(Pack::decode(&outside.encode()).is_err());
     }
 }

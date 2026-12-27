@@ -10,7 +10,7 @@ use horizon_core::nbt::{Limits, Tag};
 use horizon_core::position::ChunkPos;
 use horizon_vita_core::blocks::{ITEM, Kind, kind, plain, split};
 use horizon_vita_core::edit::light;
-use horizon_vita_core::format::*;
+use horizon_vita_core::format::{self, *};
 use horizon_vita_core::mesh::box_quads;
 use horizon_world::region::RegionFile;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -763,7 +763,7 @@ fn spawn(world: &Path) -> Option<[i32; 3]> {
 
 /// A chunk as a column, and whether it came with its light.
 fn column(blocks: &mut Blocks, biomes: &mut Biomes, root: &Tag, x: i32, z: i32) -> Result<(Column, bool), String> {
-    let mut c = Column { x, z, sections: vec![None; SECTIONS], tints: [[[124, 189, 107], [72, 181, 24], [63, 118, 228]]; 16], loot: Vec::new() };
+    let mut c = Column { x, z, sections: vec![None; SECTIONS], tints: [[[124, 189, 107], [72, 181, 24], [63, 118, 228]]; 16], ..Default::default() };
     let lit = number(root.get("isLightOn")).unwrap_or(0) != 0;
     let mut skies: Vec<Option<Vec<u8>>> = vec![None; SECTIONS + 1];
     let mut found: Vec<Option<(Vec<String>, Vec<usize>)>> = vec![None; SECTIONS];
@@ -833,18 +833,24 @@ fn column(blocks: &mut Blocks, biomes: &mut Biomes, root: &Tag, x: i32, z: i32) 
             _ => {}
         }
     }
+    // The biome of a block, counted from the column's own corner.
+    let named = |x: usize, y: usize, z: usize| -> Option<&str> {
+        let (names, cells) = found[y / S].as_ref()?;
+        let cell = if cells.len() == 64 { (y % S / 4 * 4 + z / 4) * 4 + x / 4 } else { index(x, y % S, z) };
+        Some(names.get(cells[cell])?)
+    };
+    let number = |x, y, z| named(x, y, z).map_or(format::NOWHERE, |n| format::biome(bare(n)));
+    let mut of = format::Biomes { top: [format::NOWHERE; 16], deep: (0..SECTIONS).map(|s| std::array::from_fn(|i| number((i & 1) * 8 + 4, s * S + (i >> 2) * 8 + 4, (i >> 1 & 1) * 8 + 4))).collect() };
     for (i, t) in c.tints.iter_mut().enumerate() {
         let (bx, bz) = (i % 4 * 4 + 2, i / 4 * 4 + 2);
         // The biome at the surface.
         let top = (0..SECTIONS * S).rev().find(|&y| c.sections[y / S].as_ref().is_some_and(|s| s.blocks[index(bx, y % S, bz)] != 0)).unwrap_or(0);
-        if let Some((names, cells)) = &found[top / S] {
-            let y = top % S;
-            let cell = if cells.len() == 64 { (y / 4 * 4 + bz / 4) * 4 + bx / 4 } else { index(bx, y, bz) };
-            if let Some(name) = names.get(cells[cell]) {
-                *t = biomes.tint(&blocks.jar, name);
-            }
+        of.top[i] = number(bx, top, bz);
+        if let Some(name) = named(bx, top, bz) {
+            *t = biomes.tint(&blocks.jar, name);
         }
     }
+    c.biomes = Some(of);
     Ok((c, lit))
 }
 fn palette_len(t: &Tag) -> usize {

@@ -209,7 +209,7 @@ mod tests {
         for i in 0..256 {
             s.blocks[index(i % 16, 8, i / 16)] = 1;
         }
-        let mut c = vec![Column { x: 0, z: 0, sections: vec![Some(s), None], tints: [[[0; 3]; 3]; 16], loot: Vec::new() }];
+        let mut c = vec![Column { x: 0, z: 0, sections: vec![Some(s), None], tints: [[[0; 3]; 3]; 16], ..Default::default() }];
         c[0].sections[0].as_mut().unwrap().blocks[index(0, 8, 0)] = 0;
         c[0].sections[0].as_mut().unwrap().blocks[index(15, 2, 15)] = 2;
         light(&mut c, &[(0, 0), (15, 0), (15, 14)]);
@@ -225,7 +225,7 @@ mod tests {
         let optics: Vec<(u8, u8)> = states.iter().map(|s| (s.opacity, s.glow)).collect();
         let id = |n: &str| blocks.state(n).unwrap();
         let kinds = [0, 0, 0, id("stone"), id("stone"), id("torch"), id("water[level=0]"), id("oak_fence")];
-        let mut columns: Vec<Column> = (0..9).map(|i| Column { x: i % 3 - 1, z: i / 3 - 1, sections: vec![Some(Section::new(0)), Some(Section::new(0)), None], tints: [[[0; 3]; 3]; 16], loot: Vec::new() }).collect();
+        let mut columns: Vec<Column> = (0..9).map(|i| Column { x: i % 3 - 1, z: i / 3 - 1, sections: vec![Some(Section::new(0)), Some(Section::new(0)), None], tints: [[[0; 3]; 3]; 16], ..Default::default() }).collect();
         for c in &mut columns {
             c.sections[0].as_mut().unwrap().blocks.fill(id("stone"));
         }
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn a_change_on_an_edge_stales_the_sections_it_touches() {
         let blocks = Blocks::new(&crate::blocks::tests::states());
-        let column = |i: i32| Some(Arc::new(Column { x: i % 3, z: i / 3, sections: vec![Some(Section::new(15)); 2], tints: [[[0; 3]; 3]; 16], loot: Vec::new() }));
+        let column = |i: i32| Some(Arc::new(Column { x: i % 3, z: i / 3, sections: vec![Some(Section::new(15)); 2], tints: [[[0; 3]; 3]; 16], ..Default::default() }));
         let mut a = Area::new(std::array::from_fn(|i| column(i as i32)), (1, 1), 0, 32);
         // Same light in and out, so that only the block itself counts.
         assert!(a.set(&blocks, 16, 15, 20, blocks.state("oak_fence").unwrap()));

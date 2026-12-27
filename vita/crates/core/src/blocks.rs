@@ -413,7 +413,7 @@ impl Info {
     }
     /// Whether it holds up a plant or a torch and stops water: a whole block.
     pub fn solid(&self) -> bool {
-        self.opaque || self.boxes.iter().any(|b| *b == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        self.opaque || self.boxes.contains(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
     }
 }
 
@@ -438,6 +438,18 @@ pub trait World {
     /// The colour of grass there, which tells the climate.
     fn grass(&self, _x: i32, _z: i32) -> Option<[u8; 3]> {
         None
+    }
+    /// The biome of a place, by its number in `format::BIOMES`.
+    fn biome(&self, _p: [i32; 3]) -> u8 {
+        crate::format::NOWHERE
+    }
+    /// The building of its own inhabitants that a place is in.
+    fn built(&self, _p: [i32; 3]) -> Option<&str> {
+        None
+    }
+    /// Who and what the buildings of a column came with.
+    fn dwellers(&self, _x: i32, _z: i32) -> &[crate::format::Dweller] {
+        &[]
     }
     fn info(&self, x: i32, y: i32, z: i32) -> Option<&Info> {
         self.block(x, y, z).map(|b| self.blocks().get(b))

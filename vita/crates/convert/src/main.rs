@@ -24,7 +24,7 @@ const USAGE: &str = "Prepares a world for Horizon Vita.
   horizon-vita-convert demo <out.hvw> [--size CHUNKS] [--jar <game jar>]
       The demo world that comes with the game; with a jar, in that game's textures and with many more blocks.
 
-  horizon-vita-convert pack <game jar> <out.hvp>
+  horizon-vita-convert pack <game jar> <prepared folder> <out.hvp>
       The mobs, items, recipes, screens and font of your own game.
 
   horizon-vita-convert sounds <prepared folder> <assets folder> <out folder> [--list]
@@ -52,11 +52,11 @@ fn main() {
             let o = land::Options { prepared: PathBuf::from(&args[1]), jar: PathBuf::from(&args[2]), seed, center: after("--center", 1).zip(after("--center", 2)), radius: after("--radius", 1).unwrap_or(20).clamp(4, 128), tables: out.join("land") };
             land::build(&o).and_then(|w| save(w, &out.join("world.hvw").to_string_lossy()))
         }
-        (Some("pack"), 3..) => pack::build(Path::new(&args[1])).and_then(|p| {
+        (Some("pack"), 4..) => pack::build(Path::new(&args[1]), Path::new(&args[2])).and_then(|p| {
             let bytes = p.encode();
             horizon_vita_core::pack::Pack::decode(&bytes).map_err(|e| e.to_string())?;
-            println!("{}: {} mobs, {} items, {} flat blocks, {} recipes, {} for the fire and the saw, {:.1} KB", args[2], p.mobs.len(), p.items.len(), p.flat.len(), p.recipes.len(), p.cooking.len(), bytes.len() as f64 / 1e3);
-            std::fs::write(&args[2], bytes).map_err(|e| format!("{}: {e}", args[2]))
+            println!("{}: {} models, {} skins, {} motions, {} biomes, {} items, {} flat blocks, {} recipes, {} for the fire and the saw, {:.1} KB", args[3], p.models.len(), p.skins.len(), p.motions.len(), p.biomes.len(), p.items.len(), p.flat.len(), p.recipes.len(), p.cooking.len(), bytes.len() as f64 / 1e3);
+            std::fs::write(&args[3], bytes).map_err(|e| format!("{}: {e}", args[3]))
         }),
         (Some("sounds"), 4..) => sounds::build(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]), args.iter().any(|a| a == "--list")),
         _ => Err(USAGE.into()),

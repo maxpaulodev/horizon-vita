@@ -7,7 +7,7 @@ use crate::clock;
 use crate::items::{self, Inventory, Stack, Thing};
 use crate::math::{self, Vec3};
 use crate::mobs::goals::Cx;
-use crate::mobs::{self, Event, Mob, Prey, Seen, Species, distance2, path};
+use crate::mobs::{self, Event, Ill, Mob, Prey, Seen, Shot, Species, distance2};
 use crate::player::{Input, Player, WIDTH, sweep};
 use crate::random::Random;
 use crate::place;
@@ -23,8 +23,10 @@ mod hands;
 mod hum;
 mod needs;
 mod weather;
+mod wild;
 mod worth;
 pub use weather::{Falls, Weather, falls};
+pub use wild::{Fang, Hive};
 pub use worth::{Levels, Orb};
 
 /// What the player's hands do this tick.
@@ -71,6 +73,10 @@ pub struct Arrow {
     /// Shot by the player, and with the bow fully drawn.
     pub own: bool,
     pub full: bool,
+    pub shot: Shot,
+    /// The mob that sent it, and how hard it hits.
+    pub by: Option<u32>,
+    pub damage: f32,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Speck {
@@ -83,6 +89,8 @@ pub enum Speck {
     Spark,
     Growth,
     Splash,
+    /// A puff of a colour.
+    Ash([u8; 3]),
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Particle {
@@ -99,8 +107,6 @@ pub const HEALTH: f32 = 20.0;
 pub const AIR: i32 = 300;
 const REACH: f64 = 4.5;
 const PARTICLES: usize = 220;
-const HOSTILE_CAP: usize = 14;
-const ANIMAL_CAP: usize = 16;
 
 pub struct Sim {
     pub time: u32,
@@ -172,7 +178,28 @@ pub struct Sim {
     /// Leaves whose tree may be gone.
     bare: BTreeSet<[i32; 3]>,
     walked: f32,
-    settling: i32,
+    /// What ails the player.
+    pub ills: Vec<Ill>,
+    pub hives: BTreeMap<[i32; 3], Hive>,
+    lairs: Vec<wild::Lair>,
+    pub fangs: Vec<Fang>,
+    /// Mobs far away, as they are saved, by the column they are in.
+    asleep: BTreeMap<(i32, i32), Vec<String>>,
+    /// The columns that were given their animals, a bit each, sixteen by sixteen together.
+    peopled: BTreeMap<(i32, i32), [u64; 4]>,
+    round: u32,
+    pub days: u32,
+    pub seed: i64,
+    /// Whom the player struck last and who struck the player, and when: tame wolves care.
+    quarry: Option<(u32, u32)>,
+    bane: Option<(u32, u32)>,
+    /// Until the next phantoms, trader, patrol and cat.
+    waits: [i32; 4],
+    luck: i32,
+    /// Ticks since the player slept.
+    awake: i32,
+    /// How often the deep has been woken.
+    warned: i32,
 }
 
 impl Sim {
@@ -230,7 +257,21 @@ impl Sim {
             rising: VecDeque::new(),
             bare: BTreeSet::new(),
             walked: 0.0,
-            settling: 60,
+            ills: Vec::new(),
+            hives: BTreeMap::new(),
+            lairs: Vec::new(),
+            fangs: Vec::new(),
+            asleep: BTreeMap::new(),
+            peopled: BTreeMap::new(),
+            round: 0,
+            days: 0,
+            seed: 0,
+            quarry: None,
+            bane: None,
+            waits: [1200, 24000, 12000, 1200],
+            luck: 0,
+            awake: 0,
+            warned: 0,
         }
     }
     pub fn dead(&self) -> bool {
@@ -256,14 +297,16 @@ impl Sim {
         new.book = std::mem::take(&mut self.book);
         new.stores = std::mem::take(&mut self.stores);
         (new.survival, new.wild, new.clock_runs) = (true, self.wild, self.clock_runs);
-        new.random = self.random.clone();
+        (new.random, new.seed, new.hives) = (self.random.clone(), self.seed, std::mem::take(&mut self.hives));
         *self = new;
     }
     pub fn respawn(&mut self) {
         self.player = Player::new(self.spawn, self.player.yaw);
         (self.health, self.hurt, self.air, self.calm) = (HEALTH, 0, AIR, 0);
         (self.needs, self.fire, self.eating, self.drawing) = (Needs::default(), 0, 0, 0);
-        self.mobs.iter_mut().for_each(|m| m.hunting = false);
+        (self.awake, self.warned) = (0, 0);
+        self.ills.clear();
+        self.mobs.iter_mut().filter(|m| m.foe == Some(mobs::Who::Player)).for_each(|m| m.foe = None);
     }
     /// Has a sound heard, a little higher or lower each time.
     fn sound(&mut self, s: Sound, at: [f64; 3]) {
@@ -283,6 +326,7 @@ impl Sim {
         self.ticks = self.ticks.wrapping_add(1);
         if self.clock_runs {
             self.time = (self.time + 1) % clock::DAY;
+            self.days += (self.time == 0) as u32;
         }
         self.hurt = (self.hurt - 1).max(0);
         self.swing = (self.swing - 1).max(0);
@@ -292,6 +336,7 @@ impl Sim {
         self.sneaking = input.sneak;
         let under = self.player.under;
         if !self.dead() {
+            self.ail();
             self.walk(land, input);
             self.point(land.world());
             self.hands(land, act);
@@ -300,7 +345,7 @@ impl Sim {
         self.live(land);
         self.things(land);
         self.weather(land);
-        self.nature(land.world());
+        self.nature(land);
         self.hum(land.world(), under);
         self.grow(land);
         self.cook(land);
@@ -308,7 +353,8 @@ impl Sim {
 
     fn walk(&mut self, land: &mut dyn Land, input: &Input) {
         let was_wet = self.player.wet;
-        let input = &Input { hungry: self.survival && self.needs.food <= 6, ..*input };
+        let slow = self.slowed();
+        let input = &Input { hungry: self.survival && self.needs.food <= 6 || slow < 1.0, walk: input.walk.map(|v| v * slow), ..*input };
         self.player.tick(input, &Dyn(land.world()));
         self.sprinting = self.player.sprinting;
         let p = &self.player;
@@ -447,28 +493,6 @@ impl Sim {
         }
     }
 
-    pub fn birth(&mut self, species: Species, at: [f64; 3], baby: bool) -> u32 {
-        let yaw = self.random.float() * 360.0;
-        let seed = self.random.int(i32::MAX) as u64;
-        let mut m = Mob::new(self.next_id, species, at, yaw, seed);
-        self.next_id += 1;
-        if baby {
-            m.growth = -mobs::CHILDHOOD;
-        }
-        if species == Species::Sheep {
-            // `SheepColorSpawnRules`: mostly white, some grey, black or brown, rarely pink.
-            m.color = match self.random.int(1000) {
-                0..50 => 1,
-                50..100 => 2,
-                100..130 => 3,
-                130..133 => 4,
-                _ => 0,
-            };
-        }
-        self.mobs.push(m);
-        self.next_id - 1
-    }
-
     /// Water, sand, and what has lost its footing.
     fn blocks(&mut self, land: &mut dyn Land) {
         for _ in 0..16 {
@@ -558,106 +582,6 @@ impl Sim {
         booms.into_iter().for_each(|at| self.explode(land, at, 4.0));
     }
 
-    /// Mobs' turns, and what comes of them.
-    fn live(&mut self, land: &mut dyn Land) {
-        let held = self.inventory.hand();
-        let prey = Prey { at: self.player.pos, eye: self.eye(), alive: !self.dead(), hunted: self.survival, holds: (!held.empty()).then(|| Thing::of(held.item)).flatten() };
-        let dark = clock::darkness(self.time as f32, self.weather.light());
-        let rain = self.weather.rain > 0.2;
-        let mut mobs = std::mem::take(&mut self.mobs);
-        let mut events = Vec::new();
-        let there = |m: &Mob| land.block(m.at[0].floor() as i32, m.at[1].floor().max(land.heights().0 as f64) as i32, m.at[2].floor() as i32).is_some();
-        // Those on land that is not loaded wait for it.
-        let seen: Vec<Seen> = mobs.iter().filter(|m| m.alive() && there(m)).map(Mob::seen).collect();
-        let count = mobs.len().max(1);
-        let first = self.ticks as usize % count;
-        let mut paths = 2;
-        for i in 0..mobs.len() {
-            // Another one is first each tick, so that all get their turn at looking for a way.
-            let m = &mut mobs[(first + i) % count];
-            if !there(m) {
-                continue;
-            }
-            let mut cx = Cx { w: land.world(), player: &prey, others: &seen, dark, rain, paths, events: &mut events };
-            m.tick(&mut cx);
-            paths = cx.paths;
-            // Monsters do not stay where nobody is.
-            let far = distance2(m.at, prey.at);
-            if m.kind().hostile {
-                m.idle = if far > 32.0 * 32.0 { m.idle + 1 } else { 0 };
-                if far > 96.0 * 96.0 || m.idle > 600 && self.random.int(800) == 0 {
-                    (m.health, m.dying) = (0.0, 100);
-                }
-            }
-            if m.fire > 0 && self.random.int(3) == 0 {
-                let at = [m.at[0] + self.random.triangle() as f64 * 0.4, m.at[1] + self.random.double() * m.height() as f64, m.at[2] + self.random.triangle() as f64 * 0.4];
-                self.speck(Speck::Flame, at, [0.0, 0.05, 0.0], 12, 0.3);
-            }
-        }
-        for m in mobs.iter().filter(|m| m.dying == 20 && !m.alive()) {
-            for _ in 0..12 {
-                let at = [m.at[0] + self.random.triangle() as f64 * 0.7, m.at[1] + self.random.double() * m.height() as f64, m.at[2] + self.random.triangle() as f64 * 0.7];
-                self.speck(Speck::Smoke, at, [0.0, 0.02, 0.0], 16, 0.35);
-            }
-            if self.survival && !m.baby() && m.swell < mobs::FUSE {
-                let at = [m.at[0], m.at[1] + 0.3, m.at[2]];
-                if m.by_player {
-                    // `Animal` and `Monster.getBaseExperienceReward`.
-                    let points = if m.kind().hostile { 5 } else { 1 + self.random.int(3) };
-                    self.reward(points, at);
-                }
-                for (name, count) in self.remains(m) {
-                    if let Some(item) = items::by_name(land.blocks(), &name) {
-                        self.drop(Stack::new(item, count), at);
-                    }
-                }
-            }
-        }
-        mobs.retain(|m| m.alive() || m.dying < 20);
-        mobs.append(&mut self.mobs);
-        self.mobs = mobs;
-        self.carry_out(land, events);
-    }
-
-    fn carry_out(&mut self, land: &mut dyn Land, events: Vec<Event>) {
-        for e in events {
-            match e {
-                Event::Hurt { damage, from } => self.harm(damage, Cause::Blow(from)),
-                Event::Shoot { from, velocity } => self.arrows.push(Arrow { at: from, last: from, velocity, age: 0, stuck: false, own: false, full: false }),
-                Event::Explode { at, power } => self.explode(land, at, power),
-                Event::Baby { species, at, color, partner } => {
-                    let id = self.birth(species, at, true);
-                    for m in &mut self.mobs {
-                        if m.id == id {
-                            m.color = color;
-                        } else if m.id == partner {
-                            m.rested();
-                        }
-                    }
-                    let points = 1 + self.random.int(7);
-                    self.reward(points, at);
-                }
-                Event::Graze { at } => {
-                    let (grass, dirt) = (land.blocks().grass, land.blocks().dirt);
-                    if land.block(at[0], at[1], at[2]) == Some(grass) {
-                        self.crumbs(land.blocks(), grass, [at[0] as f64 + 0.5, at[1] as f64 + 1.0, at[2] as f64 + 0.5], 8, 0.08);
-                        self.sound(Sound::Block(Deed::Break, grass), middle(at));
-                        self.change(land, at, dirt);
-                    }
-                }
-                Event::Sound { sound: Sound::Mob(Cry::Step, Species::Puffer), at, .. } => {
-                    if let Some(id) = trodden(land.world(), at) {
-                        self.sound(Sound::Block(Deed::Step, id), at);
-                    }
-                }
-                Event::Sound { sound, at, high } => {
-                    let pitch = high + self.random.triangle() * 0.2;
-                    self.hear(sound, at, sound.volume(), pitch);
-                }
-            }
-        }
-    }
-
     /// `Explosion`: rays from the middle, each spent on the blocks it passes.
     pub fn explode(&mut self, land: &mut dyn Land, at: [f64; 3], power: f32) {
         let pitch = (1.0 + self.random.triangle() * 0.2) * 0.7;
@@ -712,7 +636,7 @@ impl Sim {
         for m in &mut self.mobs {
             let c = [m.at[0], m.at[1] + m.height() as f64 / 2.0, m.at[2]];
             if let Some(i) = blow(c, land.world()) {
-                m.damage(hurt(i), Some(at), false, &mut events);
+                m.damage(hurt(i), Some(at), None, &mut events);
             }
         }
         self.carry_out(land, events);
@@ -770,64 +694,6 @@ impl Sim {
         });
     }
 
-    /// `NaturalSpawner`: monsters in the dark, animals on bright grass, never within 24 blocks of the player.
-    fn nature(&mut self, w: &dyn World) {
-        if !self.wild {
-            return;
-        }
-        let near = |m: &&Mob| distance2(m.at, self.player.pos) < 110.0 * 110.0;
-        let (hostile, tame) = self.mobs.iter().filter(near).fold((0, 0), |a, m| if m.kind().hostile { (a.0 + 1, a.1) } else { (a.0, a.1 + 1) });
-        // A new world is given its animals quickly; later they are rare.
-        self.settling = (self.settling - 1).max(0);
-        if tame < ANIMAL_CAP && self.mobs.len() < 60 && (self.settling > 0 || self.ticks % 400 == 0) {
-            let s = Species::ALL[self.random.int(4) as usize];
-            self.pack(w, s, 3 + self.random.clone().int(2));
-        }
-        if self.survival && hostile < HOSTILE_CAP && self.ticks % 4 == 0 {
-            // Zombies, skeletons, spiders and puffers are equally common.
-            let s = Species::ALL[4 + self.random.int(4) as usize];
-            self.pack(w, s, 2);
-        }
-    }
-    fn pack(&mut self, w: &dyn World, s: Species, count: i32) {
-        let me = self.player.pos;
-        let mut x = me[0].floor() as i32 + self.random.int(129) - 64;
-        let mut z = me[2].floor() as i32 + self.random.int(129) - 64;
-        let (lo, hi) = w.heights();
-        let y = if s.kind().hostile {
-            let top = (lo..hi.min(me[1] as i32 + 48)).rev().find(|&y| w.block(x, y, z) != Some(0)).unwrap_or(lo);
-            lo + self.random.int((top + 2 - lo).max(1))
-        } else {
-            match (lo..hi).rev().find(|&y| w.block(x, y, z) != Some(0)) {
-                Some(y) if w.block(x, y, z).is_some() => y + 1,
-                _ => return,
-            }
-        };
-        for _ in 0..count * 2 {
-            let at = [x as f64 + 0.5, y as f64, z as f64 + 0.5];
-            let (dx, dz) = (at[0] - me[0], at[2] - me[2]);
-            let far = distance2(at, me);
-            if far > 24.0 * 24.0 && dx.abs().max(dz.abs()) < 72.0 && self.fits(w, s, [x, y, z]) {
-                let baby = !s.kind().hostile && self.random.int(20) == 0;
-                self.birth(s, at, baby);
-            }
-            x += self.random.int(6) - self.random.int(6);
-            z += self.random.int(6) - self.random.int(6);
-        }
-    }
-    /// `SpawnPlacements.checkSpawnRules` and room for its box.
-    fn fits(&mut self, w: &dyn World, s: Species, [x, y, z]: [i32; 3]) -> bool {
-        if !matches!(path::kind(w, x, y, z), path::Kind::Walkable) || !w.info(x, y - 1, z).is_some_and(|i| i.solid()) {
-            return false;
-        }
-        let k = s.kind();
-        let r = (k.width / 2.0).ceil() as i32 - (k.width <= 1.0) as i32;
-        let clear = (-r..=r).all(|a| (-r..=r).all(|b| (0..k.height.ceil() as i32).all(|c| w.info(x + a, y + c, z + b).is_some_and(|i| i.boxes.is_empty() && !i.fluid))));
-        let (sky, block) = w.light(x, y, z);
-        let now = sky.saturating_sub(clock::darkness(self.time as f32, self.weather.light())).max(block);
-        clear && if k.hostile { block == 0 && (sky as i32) <= self.random.int(32) && (now as i32) <= self.random.int(8) } else { w.block(x, y - 1, z) == Some(w.blocks().grass) && now > 8 }
-    }
-
     /// Everything but the blocks, a line each. The last line tells a whole file from one cut short.
     pub fn save(&self, blocks: &Blocks) -> String {
         let p = &self.player;
@@ -850,8 +716,18 @@ impl Sim {
             o += &format!("drop {} {} {} {} {} {}\n", p.pos[0], p.pos[1], p.pos[2], s.count, items::name(blocks, s.item), s.worn);
         }
         for m in self.mobs.iter().filter(|m| m.alive()) {
-            o += &format!("mob {} {} {} {} {} {} {} {} {}\n", m.species.name(), m.at[0], m.at[1], m.at[2], m.yaw, m.health, m.growth, m.color, m.shorn as u8);
+            o += &format!("mob {}\n", wild::mob_line(m, blocks));
         }
+        for l in self.asleep.values().flatten() {
+            o += &format!("mob {l}\n");
+        }
+        for (r, p) in &self.peopled {
+            o += &format!("peopled {} {} {:x} {:x} {:x} {:x}\n", r.0, r.1, p[0], p[1], p[2], p[3]);
+        }
+        for (p, h) in &self.hives {
+            o += &format!("hive {} {} {} {} {}\n", p[0], p[1], p[2], h.bees, h.honey);
+        }
+        o += &format!("wild {} {} {} {}\n", self.days, self.awake, self.luck, self.waits.map(|w| w.to_string()).join(" "));
         for d in &self.drops {
             o += &format!("drop {} {} {} {} {} {}\n", d.at[0], d.at[1], d.at[2], d.stack.count, items::name(blocks, d.stack.item), d.stack.worn);
         }
@@ -866,7 +742,7 @@ impl Sim {
             return None;
         }
         let mut new = Self::new(self.spawn, self.player.yaw);
-        new.settling = 0;
+        new.seed = self.seed;
         let mut last = None;
         for line in text.lines() {
             let mut words = line.split(' ');
@@ -914,13 +790,22 @@ impl Sim {
                     last = Some(p);
                 }
                 "mob" => {
-                    if let Some(s) = Species::by_name(words.first()?) {
-                        new.birth(s, [n(1)?, n(2)?, n(3)?], false);
-                        let m = new.mobs.last_mut()?;
-                        (m.yaw, m.health) = (n(4)? as f32, n(5)? as f32);
-                        (m.body_yaw, m.head_yaw) = (m.yaw, m.yaw);
-                        (m.growth, m.color, m.shorn) = (n(6)? as i32, n(7)? as u8, n(8)? != 0.0);
+                    // Those far away stay asleep.
+                    let far = (n(1)? - new.player.pos[0]).abs().max((n(3)? - new.player.pos[2]).abs()) > 150.0;
+                    if far && words.len() > 9 {
+                        new.asleep.entry((n(1)?.floor() as i32 >> 4, n(3)?.floor() as i32 >> 4)).or_default().push(words.join(" "));
+                    } else {
+                        new.take_mob(blocks, &words.join(" "));
                     }
+                }
+                "peopled" => {
+                    let bits = |i: usize| words.get(i).and_then(|w| u64::from_str_radix(w, 16).ok()).unwrap_or(0);
+                    new.peopled.insert((n(0)? as i32, n(1)? as i32), [bits(2), bits(3), bits(4), bits(5)]);
+                }
+                "hive" => _ = new.hives.insert([n(0)? as i32, n(1)? as i32, n(2)? as i32], Hive { bees: n(3)? as u8, honey: n(4)? as u8, wait: 200 }),
+                "wild" => {
+                    (new.days, new.awake, new.luck) = (n(0)? as u32, n(1)? as i32, n(2)? as i32);
+                    new.waits = std::array::from_fn(|i| n(3 + i).unwrap_or(1200.0) as i32);
                 }
                 "drop" => {
                     if let Some(item) = words.get(4).and_then(|w| items::by_name(blocks, w)) {
@@ -994,7 +879,7 @@ mod tests {
     /// On the grass at the origin, looking down at a block in front.
     fn sim(survival: bool) -> (Sim, Field) {
         let mut s = Sim::new([0.5, 64.0, 0.5], 0.0);
-        (s.survival, s.wild, s.settling) = (survival, false, 0);
+        (s.survival, s.wild) = (survival, false);
         s.player.pitch = 0.9;
         (s, Field::new())
     }
@@ -1093,7 +978,7 @@ mod tests {
         }
     }
     #[test]
-    fn a_puffer_leaves_a_crater_but_bedrock_stands() {
+    fn a_creeper_leaves_a_crater_but_bedrock_stands() {
         let (mut s, mut w) = sim(true);
         w.put([3, 63, 3], "bedrock");
         s.explode(&mut w, [3.5, 64.0, 3.5], 3.0);
@@ -1106,15 +991,15 @@ mod tests {
     #[test]
     fn animals_come_by_day_and_monsters_by_night() {
         let (mut s, mut w) = sim(true);
-        (s.wild, s.settling) = (true, 60);
+        s.wild = true;
         s.player.pos = [0.5, 64.0, 0.5];
-        run(&mut s, &mut w, 100, Act::default());
-        assert!(s.mobs.len() > 5 && s.mobs.iter().all(|m| !m.kind().hostile), "{}", s.mobs.len());
+        run(&mut s, &mut w, 160, Act::default());
+        assert!(s.mobs.len() > 5 && s.mobs.iter().all(|m| !m.hostile()), "{}", s.mobs.len());
         s.health = 1e9;
         s.time = 17000;
         run(&mut s, &mut w, 1500, Act::default());
-        let hostile = s.mobs.iter().filter(|m| m.kind().hostile).count();
-        assert!((1..=HOSTILE_CAP + 4).contains(&hostile), "{hostile}");
+        let hostile = s.mobs.iter().filter(|m| m.hostile()).count();
+        assert!((8..=40).contains(&hostile), "{hostile}");
     }
     #[test]
     fn a_saved_game_comes_back() {
@@ -1123,14 +1008,28 @@ mod tests {
         s.inventory.held = 7;
         s.time = 12345;
         s.birth(Species::Sheep, [4.25, 64.0, -9.5], true);
-        (s.mobs[0].shorn, s.mobs[0].color) = (true, 3);
+        s.mobs[0].set(mobs::flag::SHORN, true);
+        s.mobs[0].color = 12;
+        s.birth(Species::Enderman, [3.0, 64.0, 3.0], false);
+        s.mobs[1].carries = w.id("sand");
+        s.birth(Species::Slime, [900.0, 64.0, 3.0], false);
+        mobs::grow(&mut s.mobs[2], 2);
         s.drop(Stack::new(w.id("sand"), 5), [1.0, 65.0, 2.0]);
         let text = s.save(&w.blocks);
         let mut t = Sim::new([0.0; 3], 0.0);
         t.load(&w.blocks, &text).unwrap();
         assert_eq!((t.time, t.survival, &t.inventory, t.player.pos), (12345, true, &s.inventory, s.player.pos));
         let m = &t.mobs[0];
-        assert_eq!((m.species, m.at, m.shorn, m.color, m.baby()), (Species::Sheep, [4.25, 64.0, -9.5], true, 3, true));
+        assert_eq!((m.species, m.at, m.is(mobs::flag::SHORN), m.color, m.baby()), (Species::Sheep, [4.25, 64.0, -9.5], true, 12, true));
+        assert_eq!((t.mobs.len(), t.mobs[1].carries), (2, w.id("sand")));
+        // The one far away sleeps until somebody comes, and is saved again.
+        assert_eq!(t.save(&w.blocks).lines().filter(|l| l.starts_with("mob ")).count(), 3);
+        t.take_mob(&w.blocks, "slime 1 64 1 0 4 0 0 0 0 0 2 4 0.4 0 0 0 0 - -").unwrap();
+        assert_eq!((t.mobs[2].size, t.mobs[2].health), (2, 4.0));
+        // As 0.6 wrote them: wool had numbers of its own.
+        t.take_mob(&w.blocks, "sheep 1 64 1 0 8 0 3 1").unwrap();
+        t.take_mob(&w.blocks, "puffer 1 64 1 0 20 0 0 0").unwrap();
+        assert_eq!((t.mobs[3].color, t.mobs[3].is(mobs::flag::SHORN), t.mobs[4].species), (12, true, Species::Creeper));
         assert_eq!(t.drops[0].stack, Stack::new(w.id("sand"), 5));
         // One cut short is refused and changes nothing.
         assert!(t.load(&w.blocks, &text[..text.len() - 9]).is_none() && t.time == 12345);

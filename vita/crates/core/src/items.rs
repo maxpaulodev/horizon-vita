@@ -122,7 +122,7 @@ fn table() -> &'static Table {
     TABLE.get_or_init(|| {
         let names: Vec<String> = match crate::pack::pack() {
             Some(p) => p.items.iter().map(|i| i.0.clone()).collect(),
-            None => OWN.iter().map(|n| n.to_string()).chain(Species::ALL.iter().map(|s| format!("{}_spawn_egg", s.name()))).collect(),
+            None => OWN.iter().map(|n| n.to_string()).chain(Species::ALL.iter().filter(|s| s.own()).map(|s| format!("{}_spawn_egg", s.name()))).collect(),
         };
         Table { list: names.iter().map(|n| Item::new(n)).collect(), names: names.into_iter().enumerate().map(|(i, n)| (n, i as u16)).collect() }
     })
@@ -156,7 +156,7 @@ impl Thing {
     /// The mob an egg holds.
     pub fn egg(self) -> Option<Species> {
         let s = self.name().strip_suffix("_spawn_egg")?;
-        Species::by_name(if s == "creeper" { "puffer" } else { s })
+        Species::by_name(s)
     }
 }
 /// How many of an item go on one place.

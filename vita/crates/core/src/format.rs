@@ -77,6 +77,46 @@ impl State {
     }
 }
 
+/// The game's biomes; columns have them by their place here, so new ones go to the end.
+pub const BIOMES: [&str; 68] = [
+    "badlands", "bamboo_jungle", "basalt_deltas", "beach", "birch_forest", "cherry_grove", "cold_ocean",
+    "crimson_forest", "dappled_forest", "dark_forest", "deep_cold_ocean", "deep_dark", "deep_frozen_ocean",
+    "deep_lukewarm_ocean", "deep_ocean", "desert", "dripstone_caves", "end_barrens", "end_highlands", "end_midlands",
+    "eroded_badlands", "flower_forest", "forest", "frozen_ocean", "frozen_peaks", "frozen_river", "grove",
+    "ice_caves", "ice_spikes", "jagged_peaks", "jungle", "lukewarm_ocean", "lush_caves", "mangrove_swamp", "meadow",
+    "mushroom_fields", "nether_wastes", "ocean", "old_growth_birch_forest", "old_growth_pine_taiga",
+    "old_growth_spruce_taiga", "pale_garden", "plains", "river", "savanna", "savanna_plateau", "small_end_islands",
+    "snowy_beach", "snowy_plains", "snowy_slopes", "snowy_taiga", "soul_sand_valley", "sparse_jungle", "stony_peaks",
+    "stony_shore", "sulfur_caves", "sunflower_plains", "swamp", "taiga", "the_end", "the_void", "warm_ocean",
+    "warped_forest", "windswept_forest", "windswept_gravelly_hills", "windswept_hills", "windswept_savanna",
+    "wooded_badlands",
+];
+pub fn biome(name: &str) -> u8 {
+    BIOMES.iter().position(|b| *b == name).map_or(NOWHERE, |i| i as u8)
+}
+/// What a column has where nobody has said what biome it is.
+pub const NOWHERE: u8 = 255;
+/// The biomes of a column: of its surface four by four, and below it two by two by two for each section.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Biomes {
+    pub top: [u8; 16],
+    pub deep: Vec<[u8; 8]>,
+}
+/// Somebody or something that a building or a tree came with: a villager, a spawner, a nest of bees.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dweller {
+    /// What it is, and what more there is to say, with colons between.
+    pub what: String,
+    pub at: [i32; 3],
+}
+/// The box of a building with inhabitants of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Built {
+    pub what: String,
+    pub lo: [i32; 3],
+    pub hi: [i32; 3],
+}
+
 /// Grass, foliage and water colours of a 4×4 block cell.
 pub type Tint = [[u8; 3]; 3];
 
@@ -96,7 +136,7 @@ pub const fn index(x: usize, y: usize, z: usize) -> usize {
     y << 8 | z << 4 | x
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Column {
     pub x: i32,
     pub z: i32,
@@ -105,6 +145,10 @@ pub struct Column {
     pub tints: [Tint; 16],
     /// Chests that nobody has opened yet, and the table that says what is in them.
     pub loot: Vec<([i32; 3], String)>,
+    /// None for land made before 0.7.
+    pub biomes: Option<Biomes>,
+    pub dwellers: Vec<Dweller>,
+    pub built: Vec<Built>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -127,6 +171,16 @@ pub struct Header {
     pub seed: Option<i64>,
     /// The colours that `TURF` textures come in, the most usual first.
     pub greens: Vec<[u8; 3]>,
+}
+impl Column {
+    /// The biome of a block, `min` being the lowest section. Those of caves count only where they are.
+    pub fn biome(&self, p: [i32; 3], min: i32) -> u8 {
+        let Some(b) = &self.biomes else { return NOWHERE };
+        let [x, z] = [p[0] & 15, p[2] & 15].map(|v| v as usize);
+        let deep = b.deep.get(((p[1] >> 4) - min).max(0) as usize).map(|d| d[(p[1] >> 3 & 1) as usize * 4 + z / 8 * 2 + x / 8]);
+        let cave = |b: &u8| matches!(BIOMES.get(*b as usize), Some(&("lush_caves" | "dripstone_caves" | "deep_dark" | "sulfur_caves" | "ice_caves")));
+        deep.filter(cave).unwrap_or(b.top[z / 4 * 4 + x / 4])
+    }
 }
 impl Header {
     pub fn slot(&self, x: i32, z: i32) -> Option<usize> {
@@ -332,17 +386,35 @@ pub fn encode_column(c: &Column) -> Vec<u8> {
         o.u16(at[1] as i16 as u16);
         o.text(table);
     }
+    // What came later goes by the same form, with a sign before its name that no table has.
+    let head = |o: &mut Out, at: [i32; 3], name: &str| {
+        o.u8((at[0] & 15) as u8 | ((at[2] & 15) as u8) << 4);
+        o.u16(at[1] as i16 as u16);
+        o.text(name);
+    };
+    if let Some(b) = &c.biomes {
+        head(&mut o, [0; 3], "+biomes");
+        o.0.extend(b.top);
+        o.0.extend(b.deep.iter().flatten());
+    }
+    for d in &c.dwellers {
+        head(&mut o, d.at, &format!("@{}", d.what));
+    }
+    for b in &c.built {
+        head(&mut o, [0; 3], &format!("#{}", b.what));
+        b.lo.iter().chain(&b.hi).for_each(|&v| o.u32(v as u32));
+    }
     lz4_flex::block::compress_prepend_size(&o.0)
 }
 
 pub fn decode_column(bytes: &[u8], x: i32, z: i32, sections: usize, states: usize) -> io::Result<Column> {
-    let most = 144 + sections * (1 + SECTION * 3) + (64 << 10);
+    let most = 144 + sections * (1 + SECTION * 3) + (96 << 10);
     if bytes.len() < 4 || u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize > most {
         return Err(bad("column too large"));
     }
     let raw = lz4_flex::block::decompress_size_prepended(bytes).map_err(|_| bad("damaged column"))?;
     let mut i = In(&raw);
-    let mut c = Column { x, z, sections: Vec::with_capacity(sections), tints: [[[0; 3]; 3]; 16], loot: Vec::new() };
+    let mut c = Column { x, z, sections: Vec::with_capacity(sections), ..Default::default() };
     for v in c.tints.iter_mut().flatten().flatten() {
         *v = i.u8()?;
     }
@@ -375,7 +447,22 @@ pub fn decode_column(bytes: &[u8], x: i32, z: i32, sections: usize, states: usiz
     }
     while !i.0.is_empty() {
         let (at, y) = (i.u8()? as i32, i.u16()? as i16);
-        c.loot.push(([x * 16 + (at & 15), y as i32, z * 16 + (at >> 4)], i.text()?));
+        let (at, name) = ([x * 16 + (at & 15), y as i32, z * 16 + (at >> 4)], i.text()?);
+        if name == "+biomes" {
+            let top = i.take(16)?.try_into().unwrap();
+            let deep = i.take(8 * sections)?.as_chunks::<8>().0.to_vec();
+            c.biomes = Some(Biomes { top, deep });
+        } else if let Some(what) = name.strip_prefix('@') {
+            c.dwellers.push(Dweller { what: what.into(), at });
+        } else if let Some(what) = name.strip_prefix('#') {
+            let mut six = [0; 6];
+            for v in &mut six {
+                *v = i.u32()? as i32;
+            }
+            c.built.push(Built { what: what.into(), lo: [six[0], six[1], six[2]], hi: [six[3], six[4], six[5]] });
+        } else {
+            c.loot.push((at, name));
+        }
     }
     Ok(c)
 }
@@ -448,7 +535,7 @@ mod tests {
         for (i, b) in wide.blocks.iter_mut().enumerate() {
             *b = (i % 300) as u16;
         }
-        let c = Column { x: -3, z: 5, sections: vec![Some(s), None, Some(wide)], tints: [[[1, 2, 3], [4, 5, 6], [7, 8, 9]]; 16], loot: vec![([-35, -9, 92], "chests/igloo".into())] };
+        let c = Column { x: -3, z: 5, sections: vec![Some(s), None, Some(wide)], tints: [[[1, 2, 3], [4, 5, 6], [7, 8, 9]]; 16], loot: vec![([-35, -9, 92], "chests/igloo".into())], biomes: Some(Biomes { top: [7; 16], deep: vec![[1, 2, 3, 4, 5, 6, 7, 8]; 3] }), dwellers: vec![Dweller { what: "villager:plains:farmer".into(), at: [-40, 12, 95] }], built: vec![Built { what: "swamp_hut".into(), lo: [-60, 3, 4], hi: [1, 2, 300] }] };
         let state = State { name: "oak_log[axis=y]".into(), opacity: 15, glow: 3, flags: OPAQUE, group: 9, fluid_height: 28, quads: vec![Quad { cull: 6, tile: 4, ..Default::default() }], boxes: vec![[0, 0, 0, 32, 32, -1]] };
         let h = Header { min_section: -4, sections: 3, min_x: -4, min_z: 4, size_x: 3, size_z: 2, atlas_size: 32, atlas: vec![7; 4096], states: vec![state; 300], seed: Some(-5), greens: vec![[1, 2, 3]], ..Default::default() };
         let mut file = io::Cursor::new(Vec::new());
@@ -458,7 +545,7 @@ mod tests {
         assert_eq!((r.min_section, r.atlas, r.states, r.seed, r.greens), (-4, h.atlas.clone(), h.states.clone(), Some(-5), vec![[1, 2, 3]]));
         let h = Header { index: r.index, ..h };
         let b = read_column(&mut file, &h, -3, 5).unwrap().unwrap();
-        assert_eq!((b.tints, &b.loot), (c.tints, &c.loot));
+        assert_eq!((b.tints, &b.loot, &b.biomes, &b.dwellers, &b.built), (c.tints, &c.loot, &c.biomes, &c.dwellers, &c.built));
         for (a, b) in c.sections.iter().zip(&b.sections) {
             assert_eq!(a.as_ref().map(|s| (&s.blocks, &s.light)), b.as_ref().map(|s| (&s.blocks, &s.light)));
         }

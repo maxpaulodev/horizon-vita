@@ -464,6 +464,16 @@ impl World for Stream {
             _ => (15, 0),
         }
     }
+    fn biome(&self, p: [i32; 3]) -> u8 {
+        self.column(p[0] >> 4, p[2] >> 4).map_or(format::NOWHERE, |c| c.biome(p, self.shared.header.min_section))
+    }
+    fn built(&self, p: [i32; 3]) -> Option<&str> {
+        let c = self.column(p[0] >> 4, p[2] >> 4)?;
+        c.built.iter().find(|b| (0..3).all(|i| (b.lo[i]..=b.hi[i]).contains(&p[i]))).map(|b| b.what.as_str())
+    }
+    fn dwellers(&self, x: i32, z: i32) -> &[format::Dweller] {
+        self.column(x, z).map_or(&[], |c| &c.dwellers)
+    }
     fn grass(&self, x: i32, z: i32) -> Option<[u8; 3]> {
         Some(self.column(x >> 4, z >> 4)?.tints[((z & 15) >> 2) as usize * 4 + ((x & 15) >> 2) as usize][0])
     }
@@ -540,6 +550,10 @@ fn work(shared: &Shared, send: &Sender<Done>, file: File) {
                     // The land's greens are the world file's to say: a new one may have others.
                     if let Ok(Some(fresh)) = format::read_column(&mut file, h, at.0, at.1) {
                         c.tints = fresh.tints;
+                        // What was changed before 0.7 does not know who lives there.
+                        if c.biomes.is_none() {
+                            (c.biomes, c.dwellers, c.built) = (fresh.biomes, fresh.dwellers, fresh.built);
+                        }
                     }
                     Ok(Some(c))
                 }

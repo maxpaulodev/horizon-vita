@@ -1,4 +1,5 @@
 //! The platform-independent half of the Vita client. Everything here runs and is tested on a PC.
+pub mod anim;
 pub mod art;
 pub mod blocks;
 pub mod clock;
@@ -10,6 +11,7 @@ pub mod format;
 pub mod math;
 pub mod hand;
 pub mod items;
+pub mod looks;
 pub mod loot;
 pub mod mesh;
 pub mod mobs;

@@ -139,7 +139,18 @@ impl Store {
     }
     /// The changed column, if it was changed, or one made here before.
     pub fn load(&self, x: i32, z: i32, h: &Header, tables: &mut Tables) -> Option<Column> {
-        let body = read(&self.column(x, z)).or_else(|| h.seed.and_then(|_| self.kept(x, z)))?;
+        let Some(body) = read(&self.column(x, z)) else {
+            // Land as 0.6 made it does not know its biomes: it is made again, the same as it was.
+            let made = h.seed.and_then(|_| self.kept(x, z))?;
+            let made = self.unpack(&made, x, z, h, tables).filter(|c| c.biomes.is_some());
+            if made.is_none() {
+                self.region(&mut self.land.lock().unwrap(), x, z).1.columns.remove(&(x, z));
+            }
+            return made;
+        };
+        self.unpack(&body, x, z, h, tables)
+    }
+    fn unpack(&self, body: &[u8], x: i32, z: i32, h: &Header, tables: &mut Tables) -> Option<Column> {
         let (table, packed) = body.split_at_checked(8)?;
         let table = u64::from_le_bytes(table.try_into().ok()?);
         if table == self.table {
@@ -205,7 +216,7 @@ mod tests {
     fn column() -> Column {
         let mut s = Section::new(3);
         (s.blocks[0], s.blocks[1], s.blocks[2]) = (1, 2, 3);
-        Column { x: 1, z: 2, sections: vec![Some(s), None], tints: [[[9; 3]; 3]; 16], loot: Vec::new() }
+        Column { x: 1, z: 2, sections: vec![Some(s), None], tints: [[[9; 3]; 3]; 16], ..Default::default() }
     }
     #[test]
     fn changes_survive_new_block_numbers_and_a_lost_write() {
@@ -237,7 +248,8 @@ mod tests {
         let root = root.to_str().unwrap();
         let h = Header { seed: Some(9), ..header(&["air", "stone", "dirt", "sand"]) };
         let open = || Store::open(root, &h, Arc::new(Blocks::new(&h.states))).unwrap();
-        let at = |x, z| Column { x, z, ..column() };
+        let biomes = Some(format::Biomes { top: [1; 16], deep: vec![[2; 8]; 2] });
+        let at = |x, z| Column { x, z, biomes: biomes.clone(), ..column() };
         let store = open();
         store.keep(&at(-1, 20)).unwrap();
         store.keep(&at(-3, 17)).unwrap();
@@ -256,5 +268,10 @@ mod tests {
         store.save(&dug).unwrap();
         let store = open();
         assert_eq!((there(&store, -3, 17), there(&store, -4, 18)), (Some(0), Some(2)));
+        // Land of before 0.7 does not say what lives there: it is made and kept anew.
+        store.keep(&Column { x: -5, z: 16, ..column() }).unwrap();
+        assert_eq!(there(&store, -5, 16), None);
+        store.keep(&at(-5, 16)).unwrap();
+        assert_eq!((there(&store, -5, 16), there(&open(), -5, 16)), (Some(2), Some(2)));
     }
 }

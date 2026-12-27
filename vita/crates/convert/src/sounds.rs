@@ -1,5 +1,6 @@
 //! The game's sounds, from the player's own copy: `.minecraft/assets` has them under names that are sums.
 use crate::facts::bare;
+use horizon_vita_core::mobs::Species;
 use horizon_vita_core::recordings::{Book, Clip, Take, Tone, squeeze};
 use horizon_vita_ogg::Ogg;
 use serde_json::Value;
@@ -9,19 +10,19 @@ use std::path::{Path, PathBuf};
 /// Samples a second in the file: as much as the console's speaker gives back.
 const RATE: u32 = 24000;
 /// What is taken along besides what every block is walked on, dug and placed with: names that begin so.
-const WANTED: [&str; 80] = [
+const WANTED: [&str; 62] = [
     "ambient.cave", "ambient.underwater.enter", "ambient.underwater.exit", "enchant.thorns", "item.", "ui.", "weather.rain",
     // Blocks that do something.
     "block.anvil.", "block.bamboo_wood_", "block.barrel.", "block.beehive.", "block.bell.", "block.blastfurnace.", "block.brewing_stand.", "block.bubble_column.", "block.campfire.", "block.cherry_wood_", "block.chest.", "block.composter.",
     "block.copper_door.", "block.copper_trapdoor.", "block.dispenser.", "block.enchantment_table.", "block.fence_gate.", "block.fire.", "block.furnace.", "block.iron_door.", "block.iron_trapdoor.", "block.lava.", "block.lever.", "block.metal_pressure_plate.",
     "block.nether_wood_", "block.note_block.", "block.piston.", "block.pumpkin.", "block.redstone_torch.", "block.smoker.", "block.stone_button.", "block.stone_pressure_plate.", "block.sweet_berry_bush.", "block.tripwire.", "block.water.", "block.wooden_",
-    // Who lives in the land above.
-    "entity.arrow.", "entity.boat.", "entity.cat.", "entity.chicken.", "entity.cod.", "entity.cow.", "entity.creeper.", "entity.drowned.", "entity.enderman.", "entity.experience_", "entity.fish", "entity.generic.", "entity.horse.", "entity.husk.",
-    "entity.iron_golem.", "entity.item.", "entity.lightning_bolt.", "entity.pig.", "entity.player.", "entity.rabbit.", "entity.salmon.", "entity.sheep.", "entity.skeleton.", "entity.slime.", "entity.snowball.", "entity.spider.",
-    "entity.splash_potion.", "entity.squid.", "entity.stray.", "entity.tnt.", "entity.villager.", "entity.witch.", "entity.wolf.", "entity.zombie.", "entity.zombie_villager.", "entity.painting.", "entity.item_frame.",
+    "block.creaking_heart.", "block.sculk_shrieker.", "block.trial_spawner.", "block.sculk.charge",
+    // Who and what moves about besides the mobs, which are all taken.
+    "entity.arrow.", "entity.boat.", "entity.evoker_fangs.", "entity.experience_", "entity.fish", "entity.generic.", "entity.item.", "entity.lightning_bolt.", "entity.player.", "entity.snowball.", "entity.splash_potion.", "entity.tnt.",
+    "entity.painting.", "entity.item_frame.", "item.trident.hit",
 ];
 /// Of those the ones that are large and never heard here.
-const UNWANTED: [&str; 7] = ["item.goat_horn", "item.elytra.flying", "item.trident", "item.mace", "item.armor.equip_wolf", "ui.hud", "ui.toast"];
+const UNWANTED: [&str; 9] = ["item.goat_horn", "item.elytra.flying", "item.trident.r", "item.trident.t", "entity.villager.work_", "item.mace", "item.armor.equip_wolf", "ui.hud", "ui.toast"];
 /// The old pieces of the game's own music, which it plays now and then.
 const MUSIC: [&str; 12] = ["clark", "danny", "dry_hands", "haggstrom", "key", "living_mice", "mice_on_venus", "minecraft", "oxygene", "subwoofer_lullaby", "sweden", "wet_hands"];
 
@@ -101,7 +102,10 @@ pub fn build(prepared: &Path, assets: &Path, out: &Path, list: bool) -> Result<(
     let (tones, blocks) = tones(prepared)?;
     let mut names: BTreeSet<&str> = all.as_object().into_iter().flat_map(|o| o.keys()).map(String::as_str).collect();
     let of_blocks: BTreeSet<&str> = tones.iter().flat_map(|t| &t.events).map(String::as_str).collect();
-    names.retain(|n| of_blocks.contains(n) || WANTED.iter().any(|w| n.starts_with(w)) && !UNWANTED.iter().any(|w| n.starts_with(w)));
+    let of_mobs: BTreeSet<&str> = Species::ALL.iter().flat_map(|s| s.kind().voice.into_iter().chain([s.kind().step])).collect();
+    // What a mob says beyond its usual cries goes by its name.
+    let mob = |n: &str| n.strip_prefix("entity.").and_then(|n| n.split('.').next()).is_some_and(|n| Species::by_name(n).is_some());
+    names.retain(|n| of_blocks.contains(n) || of_mobs.contains(n) || (mob(n) || WANTED.iter().any(|w| n.starts_with(w))) && !UNWANTED.iter().any(|w| n.starts_with(w)));
     let mut events: Vec<(&str, Vec<_>)> = names.into_iter().map(|n| (n, takes(&all, n, 0))).filter(|e| !e.1.is_empty()).collect();
     events.iter_mut().for_each(|e| e.1.truncate(255));
     if list {

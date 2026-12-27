@@ -32,7 +32,7 @@ impl Finisher {
             let corner = i / 3 * S * W + i % 3 * S;
             for (sy, s) in c.sections[..high].iter().enumerate() {
                 let Some(s) = s else { continue };
-                for (row, blocks) in s.blocks.chunks_exact(S).enumerate() {
+                for (row, blocks) in s.blocks.as_chunks::<S>().0.iter().enumerate() {
                     let start = (sy * S + row / S) * W * W + corner + row % S * W;
                     for (x, (o, &b)) in self.optics[start..start + S].iter_mut().zip(blocks).enumerate() {
                         let (opacity, glow) = optics[b as usize];
@@ -49,14 +49,14 @@ impl Finisher {
         self.sky(high * S);
         self.flood(0, high * S);
 
-        let mut c = Column { x: middle.x, z: middle.z, sections: Vec::with_capacity(middle.sections.len()), tints: greens(&nine), loot: middle.loot.clone() };
+        let mut c = Column { x: middle.x, z: middle.z, sections: Vec::with_capacity(middle.sections.len()), tints: greens(&nine), loot: middle.loot.clone(), biomes: middle.biomes.clone(), dwellers: middle.dwellers.clone(), built: middle.built.clone() };
         for (sy, s) in middle.sections.iter().enumerate() {
             if sy >= high {
                 c.sections.push(None);
                 continue;
             }
             let mut light = [0u8; S * S * S];
-            for (row, out) in light.chunks_exact_mut(S).enumerate() {
+            for (row, out) in light.as_chunks_mut::<S>().0.iter_mut().enumerate() {
                 let start = (sy * S + row / S) * W * W + (S + row % S) * W + S;
                 let (sky, glow) = (&self.light[0][start..start + S], &self.light[1][start..start + S]);
                 out.iter_mut().zip(sky.iter().zip(glow)).for_each(|(o, (s, g))| *o = s << 4 | g);
@@ -163,7 +163,7 @@ mod tests {
         };
         let mut raw = Vec::new();
         for i in 0..25 {
-            let mut c = Column { x: i % 5, z: i / 5, sections: vec![Some(Section::new(0)), Some(Section::new(0)), None, None], tints: [[[i as u8 * 10; 3]; 3]; 16], loot: Vec::new() };
+            let mut c = Column { x: i % 5, z: i / 5, sections: vec![Some(Section::new(0)), Some(Section::new(0)), None, None], tints: [[[i as u8 * 10; 3]; 3]; 16], ..Default::default() };
             for z in 0..S {
                 for x in 0..S {
                     let height = 12 + ((c.x as usize * S + x) / 7 * 5 + (c.z as usize * S + z) / 9 * 3) % 17;

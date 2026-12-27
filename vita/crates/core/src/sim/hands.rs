@@ -1,9 +1,9 @@
 //! What the player's hands do: blows, digging, putting blocks down, and what each thing does when it is used.
 use super::*;
 use crate::blocks::{Tool, point};
+use crate::mobs::{Class, Who, flag};
+use crate::looks::COLORS;
 use crate::window;
-
-const SHEEP: [&str; 5] = ["white_wool", "light_gray_wool", "gray_wool", "brown_wool", "pink_wool"];
 
 impl Sim {
     pub(super) fn hands(&mut self, land: &mut dyn Land, act: &Act) {
@@ -126,7 +126,7 @@ impl Sim {
         let (damage, pause) = thing.map_or((1.0, 5.0), |t| (t.item().damage, t.item().pause));
         let full = ((self.rested as f32 + 0.5) / pause).clamp(0.0, 1.0);
         self.rested = 0;
-        let mut damage = damage * (0.2 + full * full * 0.8);
+        let mut damage = (damage * (0.2 + full * full * 0.8) - self.weakened()).max(0.0);
         let p = &self.player;
         let (from, yaw) = (p.pos, p.yaw);
         let hard = full > 0.9 && p.fall > 0.0 && !p.on_ground && !p.wet && !p.climbing && !self.sprinting;
@@ -136,7 +136,7 @@ impl Sim {
         let push = self.sprinting && full > 0.9;
         let mut events = Vec::new();
         let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) else { return };
-        let struck = m.damage(damage, Some(from), true, &mut events);
+        let struck = m.damage(damage, Some(from), Some(Who::Player), &mut events);
         if struck && push {
             m.knock(0.5, yaw.sin() as f64, -yaw.cos() as f64);
         }
@@ -155,6 +155,7 @@ impl Sim {
             self.say("entity.player.attack.knockback", from, 1.0, 1.0);
         }
         if struck {
+            self.quarry = Some((id, self.ticks));
             self.tire(0.1);
             if hard {
                 for _ in 0..8 {
@@ -186,13 +187,13 @@ impl Sim {
             }
             return;
         }
-        let part = items::mining(info, thing, self.player.on_ground, self.player.under);
+        let part = items::mining(info, thing, self.player.on_ground, self.player.under) * if self.tired_arms() { 0.027 } else { 1.0 };
         let progress = self.mining.filter(|m| m.at == h.at).map_or(0.0, |m| m.progress) + part;
         self.mining = Some(Mining { at: h.at, progress });
         if self.swing == 0 {
             self.swing = 6;
         }
-        if self.ticks % 4 == 0 {
+        if self.ticks.is_multiple_of(4) {
             self.sound(Sound::Block(Deed::Dig, id), at);
             self.crumbs(land.blocks(), id, h.point, 1, 0.05);
         }
@@ -227,7 +228,7 @@ impl Sim {
         let mut from = self.eye();
         from[1] -= 0.1;
         let velocity = std::array::from_fn(|i| dir[i] * power * 3.0 + self.random.triangle() * 0.0172);
-        self.arrows.push(Arrow { at: from, last: from, velocity, age: 0, stuck: false, own: true, full: power >= 1.0 });
+        self.arrows.push(Arrow { at: from, last: from, velocity, age: 0, stuck: false, own: true, full: power >= 1.0, shot: Shot::Arrow, by: None, damage: 2.0 });
         let pitch = 1.0 / (self.random.float() * 0.4 + 1.2) + power * 0.5;
         self.say("entity.arrow.shoot", from, 1.0, pitch);
     }
@@ -323,7 +324,7 @@ impl Sim {
     /// `ServerPlayer.startSleepInBed`, without the wait.
     fn sleep(&mut self, p: [i32; 3]) {
         let at = middle(p);
-        let near = |m: &Mob| m.kind().hostile && m.alive() && (m.at[0] - at[0]).abs() < 8.0 && (m.at[2] - at[2]).abs() < 8.0 && (m.at[1] - at[1]).abs() < 5.0;
+        let near = |m: &Mob| m.hostile() && m.kind().class == Class::Monster && m.alive() && (m.at[0] - at[0]).abs() < 8.0 && (m.at[2] - at[2]).abs() < 8.0 && (m.at[1] - at[1]).abs() < 5.0;
         let fresh = self.spawn != self.player.pos;
         self.spawn = self.player.pos;
         // By day only a thunderstorm lets one sleep.
@@ -334,7 +335,8 @@ impl Sim {
         } else {
             (self.time, self.slept) = (0, 20);
             self.weather.clear();
-            self.mobs.retain(|m| !m.kind().hostile);
+            (self.awake, self.days) = (0, self.days + 1);
+            self.mobs.retain(|m| m.kind().class != Class::Monster || m.is(flag::KEEP));
             "Good morning"
         });
     }
@@ -371,8 +373,11 @@ impl Sim {
                 self.put(land, state, h);
             }
         } else if let (Some(s), true) = (t.egg(), fresh) {
-            let baby = self.random.int(12) == 0 && !s.kind().hostile;
-            self.birth(s, [beside[0] as f64 + 0.5, beside[1] as f64, beside[2] as f64 + 0.5], baby);
+            let baby = self.random.int(12) == 0 && s.kind().class != Class::Monster && !matches!(s.kind().young, mobs::Young::None);
+            let id = self.appear(land.world(), s, [beside[0] as f64 + 0.5, beside[1] as f64, beside[2] as f64 + 0.5], baby, None);
+            if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+                m.set(flag::KEEP, true);
+            }
             self.swing = 6;
             self.swap("");
         } else if matches!(t.item().tool, Tool::Hoe | Tool::Shovel | Tool::Axe) {
@@ -462,30 +467,133 @@ impl Sim {
 
     /// Offers what is held to a mob. Returns whether it answered.
     fn use_on(&mut self, id: u32, thing: Option<Thing>, land: &dyn Land) -> bool {
-        let Some(t) = thing else { return false };
-        let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) else { return false };
-        let (at, top) = (m.at, m.height() as f64);
-        if t.name() == "shears" && m.species == Species::Sheep && !m.shorn && !m.baby() && m.alive() {
-            m.shorn = true;
-            let wool = land.blocks().item(SHEEP[m.color as usize % 5]).or_else(|| land.blocks().item("white_wool"));
-            self.say("entity.sheep.shear", at, 1.0, 1.0);
-            if let Some(w) = wool {
-                let n = 1 + self.random.int(3) as u8;
-                self.drop(Stack::new(w, n), [at[0], at[1] + 1.0, at[2]]);
+        use Species as S;
+        let name = thing.map_or("", |t| t.name());
+        let Some(m) = self.mobs.iter_mut().find(|m| m.id == id && m.alive()) else { return false };
+        let (at, top, s) = (m.at, m.height() as f64, m.species);
+        let above = [at[0], at[1] + top * 0.8, at[2]];
+        let grown = !m.baby();
+        let item = |n: &str| items::by_name(land.blocks(), n);
+        let tame = m.is(flag::TAME);
+        let dye = name.strip_suffix("_dye").and_then(|n| COLORS.iter().position(|d| *d == n)).map(|i| i as u8);
+        // What tames those that can be, and how often it takes one try.
+        let tamed = match s {
+            S::Wolf => Some((name == "bone" && !m.is(flag::ANGRY), 3)),
+            S::Cat => Some((matches!(name, "cod" | "salmon"), 3)),
+            S::Parrot => Some((name.ends_with("_seeds"), 10)),
+            _ => None,
+        };
+        match (name, s) {
+            ("shears", S::Sheep) if !m.is(flag::SHORN) && grown => {
+                m.set(flag::SHORN, true);
+                let wool = item(&format!("{}_wool", COLORS[m.color as usize % 16]));
+                self.say("entity.sheep.shear", at, 1.0, 1.0);
+                if let Some(w) = wool {
+                    let n = 1 + self.random.int(3) as u8;
+                    self.drop(Stack::new(w, n), [at[0], at[1] + 1.0, at[2]]);
+                }
+                self.wear(1);
             }
-            self.wear(1);
-        } else if t.name() == "bucket" && m.species == Species::Cow && !m.baby() {
-            self.say("entity.cow.milk", at, 1.0, 1.0);
-            self.swap("milk_bucket");
-        } else if m.feed(t) {
-            self.swap("");
-            self.sound(Sound::Named("entity.generic.eat"), at);
-            for _ in 0..7 {
-                let p = [at[0] + self.random.triangle() as f64 * 0.6, at[1] + top * 0.6 + self.random.double() * 0.6, at[2] + self.random.triangle() as f64 * 0.6];
-                self.speck(Speck::Heart, p, [0.0, 0.03, 0.0], 24, 0.28);
+            ("shears", S::Mooshroom) if grown => {
+                m.becomes = Some(S::Cow);
+                let mushroom = item(if m.look == 0 { "red_mushroom" } else { "brown_mushroom" });
+                self.say("entity.mooshroom.shear", at, 1.0, 1.0);
+                self.dust(mobs::Dust::Smoke, above, 0.5, 8);
+                if let Some(i) = mushroom {
+                    self.drop(Stack::new(i, 5), above);
+                }
+                self.wear(1);
             }
-        } else {
-            return false;
+            ("shears", S::Bogged) if !m.is(flag::SHORN) => {
+                m.set(flag::SHORN, true);
+                self.say("entity.bogged.shear", at, 1.0, 1.0);
+                for n in ["red_mushroom", "brown_mushroom"] {
+                    if let Some(i) = item(n) {
+                        self.drop(Stack::new(i, 1), above);
+                    }
+                }
+                self.wear(1);
+            }
+            ("brush", S::Armadillo) if grown => {
+                self.say("entity.armadillo.brush", at, 1.0, 1.0);
+                if let Some(i) = item("armadillo_scute") {
+                    self.drop(Stack::new(i, 1), above);
+                }
+                self.wear(16);
+            }
+            ("bucket", S::Cow | S::Mooshroom | S::Goat) if grown => {
+                self.say(if s == S::Goat { "entity.goat.milk" } else { "entity.cow.milk" }, at, 1.0, 1.0);
+                self.swap("milk_bucket");
+            }
+            ("bowl", S::Mooshroom) if grown => {
+                self.say("entity.mooshroom.milk", at, 1.0, 1.0);
+                self.swap("mushroom_stew");
+            }
+            ("iron_ingot", S::IronGolem) if m.health < m.most => {
+                m.health = (m.health + 25.0).min(m.most);
+                self.say("entity.iron_golem.repair", at, 1.0, 1.0);
+                self.swap("");
+            }
+            (_, S::Allay) if thing.is_some() && m.held.is_none() => {
+                m.held = thing;
+                m.set(flag::KEEP, true);
+                self.say("entity.allay.item_given", at, 2.0, 1.0);
+                self.swap("");
+            }
+            ("", S::Allay) if m.held.is_some() => {
+                let t = m.held.take().expect("it holds something");
+                self.say("entity.allay.item_taken", at, 2.0, 1.0);
+                self.drop(Stack::new(t.id(), 1), above);
+            }
+            (_, S::Sheep) if dye.is_some_and(|d| d != m.color) && !m.is(flag::SHORN) => {
+                m.color = dye.expect("just looked at");
+                self.say("item.dye.use", at, 1.0, 1.0);
+                self.swap("");
+            }
+            (_, S::Wolf | S::Cat) if tame && dye.is_some_and(|d| d != m.color) => {
+                m.color = dye.expect("just looked at");
+                self.swap("");
+            }
+            _ if !tame && tamed.is_some_and(|t| t.0) => {
+                let lucky = m.random.int(tamed.expect("just looked at").1) == 0;
+                if lucky {
+                    m.set(flag::TAME | flag::KEEP, true);
+                    m.set(flag::SIT, s != S::Parrot);
+                    m.foe = None;
+                    m.stop();
+                    if s == S::Wolf {
+                        (m.most, m.health, m.might, m.color) = (40.0, 40.0, 4.0, 14);
+                    } else if s == S::Cat {
+                        m.color = 14;
+                    }
+                }
+                self.swap("");
+                self.dust(if lucky { mobs::Dust::Heart } else { mobs::Dust::Smoke }, above, 0.5, 7);
+            }
+            _ => {
+                let eats = thing.is_some_and(|t| m.eats(t));
+                if eats && tame && m.health < m.most {
+                    let t = thing.expect("it eats it");
+                    m.health = (m.health + t.item().food.map_or(2.0, |f| f.0 as f32 * 2.0)).min(m.most);
+                } else if eats && m.feed(thing.expect("it eats it")) {
+                    self.dust(mobs::Dust::Heart, [at[0], at[1] + top * 0.8, at[2]], 0.6, 7);
+                } else if tame && matches!(s, S::Wolf | S::Cat | S::Parrot) {
+                    let sits = m.is(flag::SIT);
+                    m.set(flag::SIT, !sits);
+                    m.foe = None;
+                    m.stop();
+                    return true;
+                } else if matches!(s, S::Villager | S::WanderingTrader) && grown {
+                    // Nobody trades yet: he shakes his head.
+                    m.count[2] = 40;
+                    self.say(if s == S::Villager { "entity.villager.no" } else { "entity.wandering_trader.no" }, at, 1.0, 1.0);
+                    return true;
+                } else {
+                    return false;
+                }
+                self.swap("");
+                self.sound(Sound::Named("entity.generic.eat"), at);
+            }
         }
         true
     }
@@ -517,38 +625,115 @@ impl Sim {
             let dir = v.map(|v| v / l);
             let wall = aim(land.world(), a.at, dir, l).filter(|h| land.info(h.at[0], h.at[1], h.at[2]).is_none_or(|i| !i.boxes.is_empty()));
             let far = wall.map_or(l, |h| h.distance);
-            if a.own {
-                let near = self.mobs.iter_mut().filter(|m| m.alive()).filter_map(|m| enter(a.at, dir, m.bounds(0.3)).filter(|e| e.0 <= far).map(|e| (e.0, m)));
-                if let Some((_, m)) = near.min_by(|x, y| x.0.total_cmp(&y.0)) {
-                    let mut damage = (l as f32 * 2.0).ceil();
-                    if a.full {
-                        damage += self.random.int(damage as i32 / 2 + 2) as f32;
+            // The player and mobs alike stand in its way, but not whoever sent it.
+            let r = WIDTH as f64 / 2.0 + 0.3;
+            let mine = if a.own || !alive { None } else { enter(a.at, dir, [me[0] - r, me[1] - 0.1, me[2] - r, me[0] + r, me[1] + tall + 0.1, me[2] + r]).map(|e| e.0) };
+            let near = self.mobs.iter().filter(|m| m.alive() && Some(m.id) != a.by && m.mount != a.by.or(Some(0))).filter_map(|m| enter(a.at, dir, m.bounds(0.3)).map(|e| (e.0, Some(m.id))));
+            let first = near.chain(mine.map(|d| (d, None))).filter(|e| e.0 <= far).min_by(|x, y| x.0.total_cmp(&y.0));
+            let splashes = matches!(a.shot, Shot::Potion(_) | Shot::Harm);
+            if splashes && (first.is_some() || wall.is_some()) {
+                let d = first.map_or(far, |f| f.0);
+                self.splash(land, std::array::from_fn(|i| a.at[i] + dir[i] * d), a);
+                return false;
+            }
+            if let Some((_, who)) = first {
+                let straight = matches!(a.shot, Shot::Arrow | Shot::Slow | Shot::Poison | Shot::Weak);
+                let mut damage = if straight { (l as f32 * a.damage).ceil() } else { a.damage };
+                if a.full {
+                    damage += self.random.int(damage as i32 / 2 + 2) as f32;
+                }
+                let ill = match a.shot {
+                    Shot::Slow => Some(Ill::Slow(600)),
+                    Shot::Poison => Some(Ill::Poison(100)),
+                    Shot::Weak => Some(Ill::Weak(600)),
+                    Shot::Ice => Some(Ill::Freeze(100)),
+                    _ => None,
+                };
+                let push = if a.shot == Shot::Wind { 1.1 } else { 0.0 };
+                let from = a.at;
+                let mut events = Vec::new();
+                match who {
+                    None => events.push(Event::Hurt { who: Who::Player, damage, from, by: a.by.unwrap_or(0), ill, push }),
+                    Some(id) => {
+                        let by = if a.own { Some(Who::Player) } else { a.by.map(Who::Mob) };
+                        if a.own {
+                            self.quarry = Some((id, self.ticks));
+                        }
+                        let m = self.mobs.iter_mut().find(|m| m.id == id).expect("it was just hit");
+                        // `Breeze.hurtServer` and an enderman that is gone before it arrives.
+                        if m.species == Species::Breeze || m.species == Species::Enderman {
+                            m.hurt_at = m.age;
+                            return false;
+                        }
+                        if m.damage(damage, Some([m.at[0] - dir[0], 0.0, m.at[2] - dir[2]]), by, &mut events) {
+                            if let Some(ill) = ill {
+                                m.sicken(ill);
+                            }
+                            if push > 0.0 {
+                                m.knock(push, -dir[0], -dir[2]);
+                            }
+                        }
                     }
-                    let mut events = Vec::new();
-                    m.damage(damage, Some([m.at[0] - dir[0], 0.0, m.at[2] - dir[2]]), true, &mut events);
-                    let pitch = 1.2 / (self.random.float() * 0.2 + 0.9);
-                    self.say("entity.arrow.hit", a.at, 1.0, pitch);
-                    self.carry_out(land, events);
-                    return false;
                 }
-            } else {
-                let r = WIDTH as f64 / 2.0 + 0.3;
-                if alive && enter(a.at, dir, [me[0] - r, me[1] - 0.1, me[2] - r, me[0] + r, me[1] + tall + 0.1, me[2] + r]).is_some_and(|e| e.0 <= far) {
-                    self.harm((l as f32 * 2.0).ceil(), Cause::Blow(a.at));
-                    return false;
-                }
+                self.land_shot(a, from);
+                self.carry_out(land, events);
+                return false;
             }
             (0..3).for_each(|i| a.at[i] += dir[i] * far);
             if wall.is_some() {
                 (a.stuck, a.age) = (true, 0);
-                let pitch = 1.2 / (self.random.float() * 0.2 + 0.9);
-                self.say("entity.arrow.hit", a.at, 1.0, pitch);
+                let at = a.at;
+                self.land_shot(a, at);
+                if !matches!(a.shot, Shot::Arrow | Shot::Slow | Shot::Poison | Shot::Weak | Shot::Trident) {
+                    return false;
+                }
             }
-            a.velocity = [a.velocity[0] * 0.99, a.velocity[1] * 0.99 - 0.05, a.velocity[2] * 0.99];
+            let (keep, fall) = match a.shot {
+                Shot::Wind => (1.0, 0.0),
+                Shot::Spit => (0.99, 0.06),
+                Shot::Ice => (0.99, 0.03),
+                _ => (0.99, 0.05),
+            };
+            a.velocity = [a.velocity[0] * keep, a.velocity[1] * keep - fall, a.velocity[2] * keep];
             a.age < 1200
         });
         arrows.append(&mut self.arrows);
         self.arrows = arrows;
+    }
+
+    /// What is heard and seen where something that was sent arrives.
+    fn land_shot(&mut self, a: &Arrow, at: [f64; 3]) {
+        let pitch = 1.2 / (self.random.float() * 0.2 + 0.9);
+        match a.shot {
+            Shot::Trident => self.say("item.trident.hit", at, 1.0, 1.0),
+            Shot::Wind => {
+                self.say("entity.breeze.wind_burst", at, 1.0, 1.0);
+                self.dust(mobs::Dust::Boom, at, 0.6, 3);
+            }
+            Shot::Ice | Shot::Spit => self.dust(mobs::Dust::Snow, at, 0.2, 8),
+            _ => self.say("entity.arrow.hit", at, 1.0, pitch),
+        }
+    }
+    /// `ThrownSplashPotion`: all within four blocks have some of it.
+    fn splash(&mut self, land: &mut dyn Land, at: [f64; 3], a: &Arrow) {
+        self.say("entity.splash_potion.break", at, 1.0, 1.0);
+        self.dust(mobs::Dust::Spell, at, 1.2, 24);
+        let by = a.by.unwrap_or(0);
+        let share = |p: [f64; 3]| 1.0 - distance2(p, at).sqrt() as f32 / 4.0;
+        let mut on = vec![(Who::Player, share(self.player.pos))];
+        on.extend(self.mobs.iter().filter(|m| m.alive() && m.species != Species::Witch).map(|m| (Who::Mob(m.id), share(m.at))));
+        let events = on.into_iter().filter(|o| o.1 > 0.0).map(|(who, part)| {
+            let some = |t: i32| ((t as f32 * part) as i32).max(20);
+            let (damage, ill) = match a.shot {
+                Shot::Harm => (6.0 * part, None),
+                Shot::Potion(Ill::Poison(t)) => (0.0, Some(Ill::Poison(some(t)))),
+                Shot::Potion(Ill::Slow(t)) => (0.0, Some(Ill::Slow(some(t)))),
+                Shot::Potion(Ill::Weak(t)) => (0.0, Some(Ill::Weak(some(t)))),
+                _ => (0.0, None),
+            };
+            Event::Hurt { who, damage, from: at, by, ill, push: 0.0 }
+        }).collect();
+        self.carry_out(land, events);
     }
 
     /// The furnaces' fires.
@@ -561,7 +746,7 @@ impl Sim {
             if lit != (land.blocks().property(id, "lit") == Some("true")) {
                 turned.push((p, land.blocks().alter(id, &[("lit", if lit { "true" } else { "false" })])));
             }
-            if lit && self.ticks % 20 == 0 {
+            if lit && self.ticks.is_multiple_of(20) {
                 self.particles.push(Particle { kind: Speck::Smoke, at: [p[0] as f64 + 0.5, p[1] as f64 + 1.05, p[2] as f64 + 0.5], last: middle(p), velocity: [0.0, 0.03, 0.0], age: 0, life: 24, size: 0.3 });
             }
         }
@@ -604,11 +789,11 @@ impl Sim {
     pub(super) fn remains(&mut self, m: &Mob) -> Vec<(String, u8)> {
         let (fire, player) = (m.fire > 0, m.by_player);
         if let Some(p) = crate::pack::pack() {
-            let color = ["white", "light_gray", "gray", "brown", "pink"][m.color as usize % 5];
+            let color = COLORS[m.color as usize % 16];
             let is = |k: &str| match k {
                 "fire" => Some(if fire { "true" } else { "false" }),
                 "player" => Some(if player { "true" } else { "false" }),
-                "sheared" => Some(if m.shorn { "true" } else { "false" }),
+                "sheared" => Some(if m.is(flag::SHORN) { "true" } else { "false" }),
                 "color" => Some(color),
                 _ => None,
             };

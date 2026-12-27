@@ -74,7 +74,7 @@ impl Sim {
         }
         // Five ticks a step for water, thirty for lava.
         let pace = if lava { 30 } else { 5 };
-        if self.ticks % pace != 0 {
+        if !self.ticks.is_multiple_of(pace) {
             self.later.insert((self.ticks.next_multiple_of(pace), p));
             return;
         }

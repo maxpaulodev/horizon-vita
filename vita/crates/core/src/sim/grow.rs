@@ -295,7 +295,7 @@ impl Sim {
             return;
         }
         // The first look only sets the time of the next.
-        if self.ticks % 32 != 0 {
+        if !self.ticks.is_multiple_of(32) {
             self.later.insert((self.ticks.next_multiple_of(32), p));
             return;
         }

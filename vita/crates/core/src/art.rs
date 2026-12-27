@@ -9,16 +9,17 @@ pub type Color = [u8; 4];
 pub use crate::pack::{Patch, Picture};
 use crate::pack::pack;
 
-/// The side of the sheet in use.
-pub fn size() -> usize {
-    pack().map_or(SIZE, |p| p.size as usize)
+/// The width and height of the sheet in use.
+pub fn size() -> [usize; 2] {
+    pack().map_or([SIZE; 2], |p| p.size.map(|v| v as usize))
 }
 impl Patch {
     /// The sheet coordinates of a point of the patch, 0..1 each way.
     pub fn uv(self, u: f32, v: f32) -> [f32; 2] {
         // A hair inside, so that rounding never takes the neighbour's edge.
-        let k = |at: u16, side: u16, t: f32| (at as f32 + 0.02 + t * (side as f32 - 0.04)) / size() as f32;
-        [k(self.0, self.2, u), k(self.1, self.3, v)]
+        let k = |at: u16, side: u16, t: f32, whole: usize| (at as f32 + 0.02 + t * (side as f32 - 0.04)) / whole as f32;
+        let [w, h] = size();
+        [k(self.0, self.2, u, w), k(self.1, self.3, v, h)]
     }
 }
 const CRACKS: usize = 8;
@@ -66,7 +67,7 @@ pub fn flat(block: &str) -> Option<Patch> {
 pub fn solid(p: Patch, x: i32, y: i32) -> bool {
     static OWN: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let px = pack().map_or_else(|| OWN.get_or_init(own_sheet), |p| &p.sheet);
-    (0..16).contains(&x) && (0..16).contains(&y) && px[((p.1 as usize + y as usize) * size() + p.0 as usize + x as usize) * 4 + 3] > 25
+    (0..16).contains(&x) && (0..16).contains(&y) && px[((p.1 as usize + y as usize) * size()[0] + p.0 as usize + x as usize) * 4 + 3] > 25
 }
 /// The sheet to draw from.
 pub fn sheet() -> Vec<u8> {
@@ -112,7 +113,7 @@ impl Canvas {
 
 fn own_sheet() -> Vec<u8> {
     let mut c = Canvas(vec![0; SIZE * SIZE * 4]);
-    for s in Species::ALL {
+    for s in Species::ALL.into_iter().filter(|s| s.own()) {
         let [sx, sy] = skin(s);
         for (i, (b, look)) in crate::models::own(s).cubes().enumerate() {
             let size = b.size.map(|v| v as i32);
@@ -170,7 +171,7 @@ fn own_sheet() -> Vec<u8> {
         });
     }
     c.patch(square(208, 176), |_, _| Some([255; 4]));
-    c.patch(own(Picture::Smoke), |x, y| (round(x, y) < 160 && hash(x, y, 5) % 5 != 0).then(|| lit([225, 225, 225], (hash(x, y, 6) % 30) as i32)));
+    c.patch(own(Picture::Smoke), |x, y| (round(x, y) < 160 && !hash(x, y, 5).is_multiple_of(5)).then(|| lit([225, 225, 225], (hash(x, y, 6) % 30) as i32)));
     c.patch(own(Picture::Arrow), |x, y| match (x, y) {
         (0..=2, 6 | 9) | (1..=3, 7..=8) => Some([226, 226, 220, 255]),
         (4..=12, 7..=8) => Some(lit([128, 92, 54], (x % 3) * 6)),
@@ -286,7 +287,7 @@ fn paint(s: Species, look: Look, face: usize, x: i32, y: i32, [w, h]: [i32; 2], 
         (Species::Spider, Face) if front && matches!((x.min(w - 1 - x), y), (1, 2..=3) | (3, 1) | (2, 5)) => [255, 190, 70, 255],
         (Species::Spider, Hide) if face == 1 && (x - w / 2).abs() < 2 && y % 4 < 2 => noise([170, 92, 50], x, y, 14, salt),
         (Species::Spider, _) => noise([72, 58, 54], x, y, 26, salt),
-        (Species::Puffer, Cap) => {
+        (Species::Creeper, Cap) => {
             if eye(3, 5, 2) {
                 [40, 26, 34, 255]
             } else if face == 1 && blotch(3, 24) || face > 1 && y < 6 && blotch(3, 18) {
@@ -295,8 +296,10 @@ fn paint(s: Species, look: Look, face: usize, x: i32, y: i32, [w, h]: [i32; 2], 
                 noise([202, 96, 52], x, y, 22, salt).map_rgb(|v| if face > 1 { v - y * 4 } else { v })
             }
         }
-        (Species::Puffer, Stalk) => noise([232, 212, 174], x, y, 18, salt).map_rgb(|v| if x % 3 == 0 { v - 14 } else { v }),
-        (Species::Puffer, _) => noise([186, 154, 112], x, y, 18, salt),
+        (Species::Creeper, Stalk) => noise([232, 212, 174], x, y, 18, salt).map_rgb(|v| if x % 3 == 0 { v - 14 } else { v }),
+        (Species::Creeper, _) => noise([186, 154, 112], x, y, 18, salt),
+        // The others are only there with the game's own pictures.
+        _ => [0; 4],
     }
 }
 trait MapRgb {
@@ -328,7 +331,7 @@ fn thing(t: Thing, x: i32, y: i32) -> Option<Color> {
         }
         "iron_pickaxe" => {
             let r = (x - 2).pow(2) + (13 - y).pow(2);
-            if (118..=176).contains(&r) && x > 2 && y < 14 { return Some(iron(r < 130 || r > 164)); }
+            if (118..=176).contains(&r) && x > 2 && y < 14 { return Some(iron(!(130..=164).contains(&r))); }
             handle(2, 22)
         }
         "iron_axe" => {
@@ -347,7 +350,7 @@ fn thing(t: Thing, x: i32, y: i32) -> Option<Color> {
             if blade { Some(iron((x + y) % 5 == 0)) } else if ring { Some([150, 60, 50, 255]) } else { None }
         }
         "wheat" => {
-            let stalk = [-3, 0, 3].iter().any(|o| across == *o);
+            let stalk = [-3, 0, 3].contains(&across);
             if along < 14 && along > 1 && stalk { Some([176, 146, 60, 255]) } else if (13..=28).contains(&along) && [-4, -3, 0, 1, 4, 5].contains(&across) && (along / 2 + across) % 3 != 0 { Some(lit([224, 188, 84], (along % 4) * 8)) } else { None }
         }
         "carrot" => {
@@ -376,9 +379,9 @@ fn thing(t: Thing, x: i32, y: i32) -> Option<Color> {
         }
         _ => {
             let s = t.egg()?;
-            let (base, spots) = [([226, 172, 154], [150, 104, 84]), ([166, 92, 48], [236, 226, 206]), ([232, 230, 224], [66, 58, 58]), ([186, 108, 58], [206, 48, 44]), ([140, 148, 156], [172, 118, 58]), ([226, 218, 198], [90, 84, 78]), ([72, 58, 54], [255, 190, 70]), ([202, 96, 52], [246, 222, 176])][s as usize];
+            let (base, spots) = [([226, 172, 154], [150, 104, 84]), ([166, 92, 48], [236, 226, 206]), ([232, 230, 224], [66, 58, 58]), ([186, 108, 58], [206, 48, 44]), ([140, 148, 156], [172, 118, 58]), ([226, 218, 198], [90, 84, 78]), ([72, 58, 54], [255, 190, 70]), ([202, 96, 52], [246, 222, 176])][s as usize % 8];
             let d = (2 * x - 15).pow(2) * 14 / 10 + if y < 9 { (2 * y - 18).pow(2) * 7 / 10 } else { (2 * y - 18).pow(2) * 14 / 10 };
-            (d < 170).then(|| if d > 128 { lit(base, -50) } else if hash(x / 2, y / 2, 40 + s as u32) % 4 == 0 { lit(spots, 0) } else { lit(base, 12 - y * 2) })
+            (d < 170).then(|| if d > 128 { lit(base, -50) } else if hash(x / 2, y / 2, 40 + s as u32).is_multiple_of(4) { lit(spots, 0) } else { lit(base, 12 - y * 2) })
         }
     }
 }
