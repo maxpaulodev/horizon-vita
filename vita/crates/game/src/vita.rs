@@ -8,11 +8,11 @@ use vitasdk_sys::*;
 // Links the C functions Rust's standard library expects and the console lacks.
 use vita_newlib_shims as _;
 
-/// 192 MiB for Rust: eight chunks of blocks take 64, new land up to 80 more. vitaGL takes most of the rest, which is
+/// 224 MiB for Rust: eight chunks of blocks and two spare rings take 80, new land up to 80 more. vitaGL takes most of the rest, which is
 /// enough because the package asks for the larger share a game can have (`ATTRIBUTE2`).
 #[used]
 #[unsafe(export_name = "_newlib_heap_size_user")]
-pub static HEAP: u32 = 192 << 20;
+pub static HEAP: u32 = 224 << 20;
 #[used]
 #[unsafe(export_name = "sceUserMainThreadStackSize")]
 pub static STACK: u32 = 1 << 20;

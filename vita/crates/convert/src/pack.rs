@@ -168,6 +168,12 @@ pub fn build(jar: &Path) -> Result<Pack, String> {
         read("item/bow_pulling_0")?,
         read("item/bow_pulling_1")?,
         read("item/bow_pulling_2")?,
+        rows.cut(0, 0, 176, 222),
+        read("gui/sprites/hud/experience_bar_background")?,
+        read("gui/sprites/hud/experience_bar_progress")?,
+        read("entity/experience/experience_orb")?,
+        read("environment/rain")?,
+        read("environment/snow")?,
     ];
     for p in &pictures {
         pack.pictures.push(sheet.put(p)?);

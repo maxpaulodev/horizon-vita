@@ -11,6 +11,8 @@ pub struct Cx<'a> {
     pub player: &'a Prey,
     pub others: &'a [Seen],
     pub dark: u8,
+    /// It rains enough to put out fires.
+    pub rain: bool,
     /// Ways that may still be looked for in this tick.
     pub paths: u32,
     pub events: &'a mut Vec<Event>,
@@ -763,7 +765,7 @@ mod tests {
                 let seen: Vec<Seen> = self.mobs.iter().filter(|m| m.alive()).map(Mob::seen).collect();
                 for i in 0..self.mobs.len() {
                     let from = self.events.len();
-                    self.mobs[i].tick(&mut Cx { w: &self.w, player: &self.player, others: &seen, dark: self.dark, paths: 9, events: &mut self.events });
+                    self.mobs[i].tick(&mut Cx { w: &self.w, player: &self.player, others: &seen, dark: self.dark, rain: false, paths: 9, events: &mut self.events });
                     for e in &self.events[from..] {
                         if let Event::Baby { partner, .. } = e {
                             self.mobs.iter_mut().filter(|m| m.id == *partner).for_each(Mob::rested);

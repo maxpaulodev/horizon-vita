@@ -191,6 +191,10 @@ pub fn run() {
         app.sim.time = t as u32;
     }
     app.sim.survival = has("--survival");
+    if has("--rain") {
+        (app.sim.weather.raining, app.sim.weather.rain) = (true, 1.0);
+        app.sim.weather.until = [12000, 12000];
+    }
     app.sim.wild = has("--wild");
     let begin = Instant::now();
     while !app.settled() {

@@ -37,9 +37,12 @@ pub type Set = HashSet<At, BuildHasherDefault<Quick>>;
 
 enum Job {
     Load(At),
-    Mesh(At, Box<Around>),
+    /// A column, and whether with all its faces or only those for the view from afar.
+    Mesh(At, Box<Around>, bool),
     /// Some sections of a column, a bit each.
-    Patch(At, u64, Box<Around>),
+    Patch(At, u64, Box<Around>, bool),
+    /// A column again, with more or fewer faces.
+    Regrade(At, Box<Around>, bool),
     /// A column, and whether the player changed it.
     Save(At, Arc<Column>, bool),
     Game(String),
@@ -48,6 +51,7 @@ enum Done {
     Load(At, std::io::Result<Option<Column>>),
     Mesh(At, Vec<Mesh>),
     Patch(At, Vec<(usize, Mesh)>),
+    Regrade(At, Vec<Mesh>),
     Save(Option<At>, std::io::Result<()>),
 }
 struct Shared {
@@ -72,6 +76,7 @@ enum Slot {
 pub struct News {
     pub fresh: Vec<(At, Vec<Mesh>)>,
     pub patched: Vec<(At, Vec<(usize, Mesh)>)>,
+    pub regraded: Vec<(At, Vec<Mesh>)>,
     pub gone: Vec<At>,
 }
 
@@ -82,6 +87,8 @@ pub struct Stream {
     columns: Map<Slot>,
     /// Columns whose mesh was asked for, and whether it came.
     meshed: Map<bool>,
+    /// Those of them that have only the faces for the view from afar.
+    coarse: Set,
     /// Sections to mesh again, and the columns that is under way for.
     stale: Map<u64>,
     patching: Set,
@@ -107,6 +114,10 @@ pub struct Stream {
 /// Jobs handed out at once: enough to keep both threads busy, few enough that turning round is noticed.
 const IN_FLIGHT: usize = 6;
 const THREADS: usize = 2;
+/// Columns this near get all their faces, those this far away keep only the ones for the view from afar: that saves
+/// more than half of the memory the GPU needs.
+const FINE: i32 = 4;
+const COARSE: i32 = 6;
 /// Rings of land beyond the view that are made while there is time, for when one walks there.
 const SPARE: i32 = 2;
 /// Updates a changed column waits for further changes before it is written: about three seconds.
@@ -132,6 +143,7 @@ impl Stream {
             done,
             columns: Map::default(),
             meshed: Map::default(),
+            coarse: Set::default(),
             stale: Map::default(),
             patching: Set::default(),
             asked: Map::default(),
@@ -244,6 +256,12 @@ impl Stream {
                         news.patched.push((at, sections));
                     }
                 }
+                Done::Regrade(at, meshes) => {
+                    self.patching.remove(&at);
+                    if self.meshed.contains_key(&at) {
+                        news.regraded.push((at, meshes));
+                    }
+                }
                 Done::Save(at, result) => {
                     match at {
                         Some(at) => _ = self.saving.remove(&at),
@@ -269,6 +287,7 @@ impl Stream {
         news.gone = self.meshed.keys().filter(|a| far(a) > radius + 1).copied().collect();
         for at in &news.gone {
             self.meshed.remove(at);
+            self.coarse.remove(at);
         }
         self.make(center, radius);
         let mut urgent = Vec::new();
@@ -303,7 +322,7 @@ impl Stream {
             if let Some(around) = self.around(at) {
                 let mask = self.stale.remove(&at).unwrap_or(0);
                 self.patching.insert(at);
-                urgent.push(Job::Patch(at, mask, around));
+                urgent.push(Job::Patch(at, mask, around, !self.coarse.contains(&at)));
             }
         }
 
@@ -320,7 +339,7 @@ impl Stream {
         for at in ready {
             if let Some(around) = self.around(at) {
                 self.patching.insert(at);
-                new.push(Job::Patch(at, self.asked.remove(&at).unwrap_or(0), around));
+                new.push(Job::Patch(at, self.asked.remove(&at).unwrap_or(0), around, !self.coarse.contains(&at)));
             }
         }
         for o in &self.order.1 {
@@ -336,10 +355,29 @@ impl Stream {
                 Some(Slot::Ready(_)) if far(&at) <= radius && !self.meshed.contains_key(&at) => {
                     if let Some(around) = self.around(at) {
                         self.meshed.insert(at, false);
-                        new.push(Job::Mesh(at, around));
+                        let fine = far(&at) <= FINE;
+                        if !fine {
+                            self.coarse.insert(at);
+                        }
+                        new.push(Job::Mesh(at, around, fine));
                     }
                 }
                 _ => {}
+            }
+        }
+        // What one comes near to gets its faces, and what is left behind loses them, a column at a time.
+        if self.waiting + new.len() < IN_FLIGHT {
+            let wrong = |at: &At| if self.coarse.contains(at) { far(at) <= FINE } else { far(at) >= COARSE };
+            let next = self.meshed.iter().filter(|m| *m.1 && wrong(m.0) && !self.patching.contains(m.0)).map(|m| *m.0).min_by_key(far);
+            if let Some(at) = next
+                && let Some(around) = self.around(at)
+            {
+                self.patching.insert(at);
+                let fine = self.coarse.remove(&at);
+                if !fine {
+                    self.coarse.insert(at);
+                }
+                new.push(Job::Regrade(at, around, fine));
             }
         }
         if !new.is_empty() || !urgent.is_empty() {
@@ -426,6 +464,9 @@ impl World for Stream {
             _ => (15, 0),
         }
     }
+    fn grass(&self, x: i32, z: i32) -> Option<[u8; 3]> {
+        Some(self.column(x >> 4, z >> 4)?.tints[((z & 15) >> 2) as usize * 4 + ((x & 15) >> 2) as usize][0])
+    }
     fn blocks(&self) -> &Blocks {
         &self.blocks
     }
@@ -504,8 +545,9 @@ fn work(shared: &Shared, send: &Sender<Done>, file: File) {
                 }
                 None => format::read_column(&mut file, h, at.0, at.1),
             }),
-            Job::Mesh(at, around) => Done::Mesh(at, (0..h.sections as usize).map(|sy| mesh(shared, &mut mesher, at, &around, sy, false)).collect()),
-            Job::Patch(at, mask, around) => Done::Patch(at, (0..h.sections as usize).filter(|sy| mask >> sy & 1 != 0).map(|sy| (sy, mesh(shared, &mut mesher, at, &around, sy, true))).collect()),
+            Job::Mesh(at, around, fine) => Done::Mesh(at, (0..h.sections as usize).map(|sy| mesh(shared, &mut mesher, at, &around, sy, false, fine)).collect()),
+            Job::Regrade(at, around, fine) => Done::Regrade(at, (0..h.sections as usize).map(|sy| mesh(shared, &mut mesher, at, &around, sy, false, fine)).collect()),
+            Job::Patch(at, mask, around, fine) => Done::Patch(at, (0..h.sections as usize).filter(|sy| mask >> sy & 1 != 0).map(|sy| (sy, mesh(shared, &mut mesher, at, &around, sy, true, fine))).collect()),
             Job::Save(at, c, changed) => Done::Save(Some(at), store.map_or(Ok(()), |s| if changed { s.save(&c) } else { s.keep(&c) })),
             Job::Game(text) => Done::Save(None, store.map_or(Ok(()), |s| s.save_game(&text))),
         };
@@ -516,7 +558,7 @@ fn work(shared: &Shared, send: &Sender<Done>, file: File) {
 }
 
 /// A section's mesh; without `all` a dark one is held back.
-fn mesh(shared: &Shared, mesher: &mut Mesher, at: At, around: &Around, sy: usize, all: bool) -> Mesh {
+fn mesh(shared: &Shared, mesher: &mut Mesher, at: At, around: &Around, sy: usize, all: bool, fine: bool) -> Mesh {
     let refs: [Option<&Column>; 9] = std::array::from_fn(|i| around[i].as_deref());
     let middle = refs[4].expect("the column being meshed");
     if middle.sections.get(sy).is_none_or(Option::is_none) {
@@ -525,5 +567,5 @@ fn mesh(shared: &Shared, mesher: &mut Mesher, at: At, around: &Around, sy: usize
     mesher.padded.fill(&refs, sy, shared.models.edge);
     let corner = [at.0 * 16, (shared.header.min_section + sy as i32) * 16, at.1 * 16];
     let base = corner.map(|b| b - origin(b));
-    if all { mesher.build(&shared.models, base, &middle.tints) } else { mesher.glance(&shared.models, base, &middle.tints) }
+    if all { mesher.build(&shared.models, base, &middle.tints, fine) } else { mesher.glance(&shared.models, base, &middle.tints, fine) }
 }

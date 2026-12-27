@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::OnceLock;
 
-pub const MAGIC: [u8; 4] = *b"HVG3";
+pub const MAGIC: [u8; 4] = *b"HVG4";
 
 /// A rectangle on the sheet: left, top, width and height in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -76,6 +76,8 @@ pub struct Cooking {
     pub makes: String,
     pub count: u8,
     pub ticks: u16,
+    /// Its experience.
+    pub worth: f32,
 }
 
 /// Pictures besides those of items, in this order.
@@ -124,8 +126,17 @@ pub enum Picture {
     Drawn,
     Further,
     Furthest,
+    /// The screen of two chests that stand together.
+    Large,
+    /// The bar of experience, empty and full, and the orbs that bring it, four by four sizes.
+    Bar0,
+    Bar1,
+    Orbs,
+    /// Falling rain and snow, sixteen blocks high.
+    Rain,
+    Snow,
 }
-pub const PICTURES: usize = 37;
+pub const PICTURES: usize = 43;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Pack {
@@ -268,6 +279,7 @@ impl Pack {
             o.u8(c.count);
             o.u16(c.from);
             o.u16(c.ticks);
+            o.f32(c.worth);
             o.text(&c.makes);
         }
         o.u8(self.spoils.len() as u8);
@@ -360,7 +372,7 @@ impl Pack {
         }
         for _ in 0..i.u16()? {
             let kind = *[Cook::Furnace, Cook::Blast, Cook::Smoker, Cook::Stonecutter].get(i.u8()? as usize).ok_or_else(|| bad("bad recipe"))?;
-            p.cooking.push(Cooking { kind, count: i.u8()?, from: i.u16()?, ticks: i.u16()?.max(1), makes: i.text()? });
+            p.cooking.push(Cooking { kind, count: i.u8()?, from: i.u16()?, ticks: i.u16()?.max(1), worth: i.f32()?.clamp(0.0, 100.0), makes: i.text()? });
         }
         for _ in 0..i.u8()? {
             p.spoils.push(loot::read(&mut i)?);
@@ -393,7 +405,7 @@ mod tests {
             facts: vec![Fact { name: "stone".into(), hardness: 1.5, needs_tool: true, tool: 1, tier: 0, loot: vec![] }],
             sets: vec![vec!["stick".into(), "bone".into()]],
             recipes: vec![Written { wide: 1, high: 2, cells: vec![0, 0xffff], makes: "stone".into(), count: 3 }],
-            cooking: vec![Cooking { kind: Cook::Smoker, from: 0, makes: "stone".into(), count: 1, ticks: 100 }],
+            cooking: vec![Cooking { kind: Cook::Smoker, from: 0, makes: "stone".into(), count: 1, ticks: 100, worth: 0.5 }],
             spoils: vec![vec![]; crate::mobs::Species::ALL.len()],
             chests: vec![("chests/igloo".into(), vec![])],
             flat: vec![("torch".into(), Patch(16, 0, 16, 16))],

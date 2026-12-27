@@ -12,8 +12,6 @@ use horizon_vita_core::sim::Sim;
 use horizon_vita_core::window::{Kind, Press, Slot, Window};
 
 const SLOT: f32 = 48.0;
-/// Pixels to one of the game's.
-const K: f32 = 3.0;
 
 /// Which way the buttons or the left stick point, again after a while and then faster.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -182,10 +180,15 @@ const DOWN: usize = 7;
 /// The recipe list's corner.
 const LIST: [f32; 2] = [24.0, 66.0];
 
+/// Pixels to one of the game's: the six rows of a large chest need the room.
+fn scale(w: &Window) -> f32 {
+    if w.high() > 180 { 2.0 } else { 3.0 }
+}
 /// The window's corner on the screen.
 fn corner(w: &Window) -> [f32; 2] {
-    let y = ((HEIGHT as f32 - w.high() as f32 * K) / 2.0).floor();
-    let free = WIDTH as f32 - 176.0 * K;
+    let px = scale(w);
+    let y = ((HEIGHT as f32 - w.high() as f32 * px) / 2.0).floor();
+    let free = WIDTH as f32 - 176.0 * px;
     [if book(w) { free - 24.0 } else { free / 2.0 }, y]
 }
 /// Whether it has the list of recipes beside it.
@@ -245,7 +248,8 @@ impl Hands {
         let mut press = if hit(|p| p.cross) { Some(Press::Whole) } else if hit(|p| p.square) { Some(Press::Part) } else if hit(|p| p.triangle) { Some(Press::Quick) } else { None };
         if let (Some([x, y]), None) = (pad.touch, was.touch) {
             let c = corner(&w);
-            let at = [(x - c[0]) / K, (y - c[1]) / K];
+            let px = scale(&w);
+            let at = [(x - c[0]) / px, (y - c[1]) / px];
             if let Some(i) = slots.iter().position(|(_, p)| (0..2).all(|i| (-1.0..17.0).contains(&(at[i] - p[i] as f32)))) {
                 (self.at, press) = (At::Slot(i), Some(Press::Whole));
             } else if book(&w) && x < LIST[0] + ACROSS as f32 * SLOT && y > LIST[1] {
@@ -335,41 +339,43 @@ impl Hands {
     pub fn draw(&self, r: &mut Renderer, sim: &Sim, blocks: &Blocks, models: &Models) {
         let Some(w) = &sim.window else { return };
         r.rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, [0, 0, 0, 130]);
-        let [left, top] = corner(w);
+        let ([left, top], px) = (corner(w), scale(w));
         let slots = w.slots();
         let own = pack().is_none();
         let picture = match w.kind {
             Kind::Bag => Picture::Bag,
             Kind::Table => Picture::Table,
-            Kind::Chest(_) => Picture::Chest,
+            Kind::Chest(_, Some(_)) => Picture::Large,
+            Kind::Chest(..) => Picture::Chest,
             Kind::Furnace(..) => Picture::Furnace,
             Kind::Cutter => Picture::Cutter,
         };
         const DARK: [u8; 4] = [64, 64, 64, 255];
         if own {
-            r.rect(left, top, 176.0 * K, w.high() as f32 * K, [198, 198, 198, 255]);
+            r.rect(left, top, 176.0 * px, w.high() as f32 * px, [198, 198, 198, 255]);
             for (_, p) in &slots {
-                r.rect(left + (p[0] - 1) as f32 * K, top + (p[1] - 1) as f32 * K, 17.5 * K, 17.5 * K, [139, 139, 139, 255]);
+                r.rect(left + (p[0] - 1) as f32 * px, top + (p[1] - 1) as f32 * px, 17.5 * px, 17.5 * px, [139, 139, 139, 255]);
             }
         } else {
-            r.picture(left, top, 176.0 * K, w.high() as f32 * K, art::picture(picture));
+            r.picture(left, top, 176.0 * px, w.high() as f32 * px, art::picture(picture));
         }
         let name = match w.kind {
             Kind::Bag => "",
             Kind::Table => "Crafting",
-            Kind::Chest(_) => "Chest",
+            Kind::Chest(_, Some(_)) => "Large Chest",
+            Kind::Chest(..) => "Chest",
             Kind::Furnace(_, k) => ["Furnace", "Blast Furnace", "Smoker"][k as usize],
             Kind::Cutter => "Stonecutter",
         };
         if w.kind == Kind::Bag {
-            r.text(left + 97.0 * K, top + 8.0 * K, K, "Crafting", DARK);
+            r.text(left + 97.0 * px, top + 8.0 * px, px, "Crafting", DARK);
             if !own {
-                r.picture(left + 35.0 * K, top + 11.0 * K, 32.0 * K, 64.0 * K, art::picture(Picture::Me));
+                r.picture(left + 35.0 * px, top + 11.0 * px, 32.0 * px, 64.0 * px, art::picture(Picture::Me));
             }
         } else {
             let x = if w.kind == Kind::Table { 29.0 } else if matches!(w.kind, Kind::Furnace(..)) { (176.0 - width(name, 1.0)) / 2.0 } else { 8.0 };
-            r.text(left + x * K, top + 6.0 * K, K, name, DARK);
-            r.text(left + 8.0 * K, top + (w.high() - 93) as f32 * K, K, "Inventory", DARK);
+            r.text(left + x * px, top + 6.0 * px, px, name, DARK);
+            r.text(left + 8.0 * px, top + (w.slots().iter().find(|s| s.0 == Slot::Bag(BAR)).map_or(84, |s| s.1[1]) - 11) as f32 * px, px, "Inventory", DARK);
         }
         if let Kind::Furnace(p, _) = w.kind
             && let Some(s) = sim.stores.get(&p)
@@ -377,37 +383,37 @@ impl Hands {
             let part = |a: i32, b: i32, most: f32| (a as f32 / b.max(1) as f32 * most).ceil().min(most);
             if s.burn > 0 {
                 let high = (part(s.burn, s.burns, 13.0) + 1.0).min(14.0);
-                r.part(left + 56.0 * K, top + (50.0 - high) * K, 14.0 * K, high * K, art::picture(Picture::Lit), [0.0, 1.0 - high / 14.0, 1.0, 1.0]);
+                r.part(left + 56.0 * px, top + (50.0 - high) * px, 14.0 * px, high * px, art::picture(Picture::Lit), [0.0, 1.0 - high / 14.0, 1.0, 1.0]);
             }
             let wide = part(s.cook, s.cooks, 24.0);
-            r.part(left + 79.0 * K, top + 34.0 * K, wide * K, 16.0 * K, art::picture(Picture::Done), [0.0, 0.0, wide / 24.0, 1.0]);
+            r.part(left + 79.0 * px, top + 34.0 * px, wide * px, 16.0 * px, art::picture(Picture::Done), [0.0, 0.0, wide / 24.0, 1.0]);
         }
         if w.shapes.len() > 12 {
             // The bar beside the shapes, 41 pixels to go for its 15.
             let far = w.top as f32 / ((w.shapes.len() - 1) / 4 - 2) as f32;
-            r.rect(left + 119.0 * K, top + (15.0 + far * 41.0).round() * K, 12.0 * K, 15.0 * K, [170, 170, 170, 255]);
+            r.rect(left + 119.0 * px, top + (15.0 + far * 41.0).round() * px, 12.0 * px, 15.0 * px, [170, 170, 170, 255]);
         }
         for (s, p) in &slots {
-            let (x, y) = (left + p[0] as f32 * K, top + p[1] as f32 * K);
+            let (x, y) = (left + p[0] as f32 * px, top + p[1] as f32 * px);
             if let Slot::Shape(n) = s {
                 let on = w.chosen == Some(*n);
-                r.rect(x, y - K, 16.0 * K, 18.0 * K, if on { [90, 96, 130, 255] } else { [170, 170, 170, 255] });
-                r.rect(x + K, y, 14.0 * K, 16.0 * K, if on { [120, 128, 170, 255] } else { [139, 139, 139, 255] });
+                r.rect(x, y - px, 16.0 * px, 18.0 * px, if on { [90, 96, 130, 255] } else { [170, 170, 170, 255] });
+                r.rect(x + px, y, 14.0 * px, 16.0 * px, if on { [120, 128, 170, 255] } else { [139, 139, 139, 255] });
             }
         }
         for (s, p) in &slots {
-            let (x, y) = (left + p[0] as f32 * K, top + p[1] as f32 * K);
+            let (x, y) = (left + p[0] as f32 * px, top + p[1] as f32 * px);
             let what = w.at(*s, &sim.inventory, &sim.stores);
             if let (Slot::Armor(n), true, false) = (s, what.empty(), own) {
-                r.picture_late(x, y, 16.0 * K, 16.0 * K, art::picture([Picture::Helmet, Picture::Chestplate, Picture::Leggings, Picture::Boots][*n]));
+                r.picture_late(x, y, 16.0 * px, 16.0 * px, art::picture([Picture::Helmet, Picture::Chestplate, Picture::Leggings, Picture::Boots][*n]));
             }
-            item(r, x, y, 16.0 * K, what, blocks, models);
+            item(r, x, y, 16.0 * px, what, blocks, models);
         }
         r.settle();
         if let At::Slot(i) = self.at
             && let Some((_, p)) = slots.get(i)
         {
-            r.rect(left + p[0] as f32 * K, top + p[1] as f32 * K, 16.0 * K, 16.0 * K, [255, 255, 255, 128]);
+            r.rect(left + p[0] as f32 * px, top + p[1] as f32 * px, 16.0 * px, 16.0 * px, [255, 255, 255, 128]);
         }
         if book(w) {
             self.draw_book(r, sim, blocks, models);
@@ -416,9 +422,9 @@ impl Hands {
         if let At::Slot(i) = self.at
             && let Some((s, p)) = slots.get(i)
         {
-            let (x, y) = (left + p[0] as f32 * K, top + p[1] as f32 * K);
+            let (x, y) = (left + p[0] as f32 * px, top + p[1] as f32 * px);
             if !w.carried.empty() {
-                item(r, x + 14.0, y + 12.0, 16.0 * K, w.carried, blocks, models);
+                item(r, x + 14.0, y + 12.0, 16.0 * px, w.carried, blocks, models);
                 r.settle();
             } else {
                 let what = w.at(*s, &sim.inventory, &sim.stores);

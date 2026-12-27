@@ -311,7 +311,7 @@ pub fn cookbook(data: &Data, known: &[String]) -> Cookbook {
             _ => continue,
         };
         if let Some(from) = set(&v["ingredient"]) {
-            out.cooking.push(Cooking { kind: kind.0, from, makes, count, ticks: kind.1 });
+            out.cooking.push(Cooking { kind: kind.0, from, makes, count, ticks: kind.1, worth: v["experience"].as_f64().unwrap_or(0.0) as f32 });
         }
     }
     // What one looks for is found where the creative list has it.

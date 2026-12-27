@@ -33,6 +33,14 @@ cargo run --release -p horizon-vita-convert -- land prepared $JAR out
 
 Copy `out/world.hvw`, the folder `out/land` and `game.hvp` to `ux0:data/HorizonVita/`. The world file holds the land around the start; the console makes the rest from `land` as you get there and keeps it on the card. `--center X Z` starts elsewhere, `--radius` says how many chunks to make beforehand each way (20).
 
+For **Minecraft's sounds and music**, from the assets your launcher has downloaded:
+
+```sh
+cargo run --release -p horizon-vita-convert -- sounds prepared ~/.minecraft/assets out
+```
+
+Copy `out/sounds.hvs` and the folder `out/music` to `ux0:data/HorizonVita/`. Any Ogg Vorbis file in `music` is played.
+
 For **your own world**:
 
 ```sh
@@ -44,13 +52,14 @@ The jar is your own game's, `.minecraft/versions/<version>/<version>.jar`. Copy 
 ## What there is
 
 - **Minecraft's land**, made by Horizon's generator, which follows the game's own seed for seed: hills, ores, caves, trees and buildings. The PC and the console use the same tables, so what one makes fits what the other made. Chests in them hold what the game's tables say.
-- **Building:** break and place blocks, with light, water, lava, falling sand and the terrain's mesh following at once. Doors, trapdoors, gates, beds, ladders, torches on walls, chests; fences, panes and walls join, stairs turn corners.
+- **Building:** break and place blocks, with light, water, lava, falling sand and the terrain's mesh following at once. Doors, trapdoors, gates, beds, ladders, torches on walls, chests that join in pairs; fences, panes and walls join, stairs turn corners.
 - **Two modes:** creative (every block and item in lists, flying) and survival.
-- **Survival** with the game's own data: mining times and the tool each block wants, drops, 1000 crafting recipes, furnace, blast furnace, smoker, stonecutter, hunger, armour, wear, blows that need time to gather, bow, bucket, fields and crops, bone meal, saplings that become trees, fire, TNT, sleep. Beside the crafting grid is a list of all that can be made of what one has.
+- **Moving** as the game does, by Horizon's port of its code: running, sneaking along edges, swimming, currents, ladders, ice, honey, cobwebs and slime.
+- **Survival** with the game's own data: mining times and the tool each block wants, drops, 1000 crafting recipes, furnace, blast furnace, smoker, stonecutter, hunger, armour, wear, blows that need time to gather, bow, bucket, fields and crops, bone meal, saplings that become trees, fire, TNT, sleep, experience. Beside the crafting grid is a list of all that can be made of what one has.
 - **Eight mobs:** pig, cow, sheep, chicken, zombie, skeleton, spider and the puffer, this project's own creature that swells and bursts (with Minecraft's looks, the creeper). They find their way, wander, panic, breed, graze, hunt, shoot and burn by day.
-- **Day and night** in twenty minutes, with sun, moon, stars and dusk. Monsters appear in the dark in survival.
+- **Day and night** in twenty minutes, with sun, moon, stars and dusk. Monsters appear in the dark in survival. Rain, snow and thunder come and go.
 - **Saving:** changed blocks after three seconds, the player and mobs every fifteen, and both when the menu opens. Each world has its folder in `ux0:data/HorizonVita/saves`; delete it to start over.
-- **Sound**, made from noise and tones when the game starts.
+- **Sound:** the game's own, with its music, from your copy; without it some made from noise and tones.
 
 ## Controls
 
@@ -69,7 +78,7 @@ The jar is your own game's, `.minecraft/versions/<version>/<version>.jar`. Copy 
 
 In a window: ✕ takes or puts all, □ half or one, △ sends it to the other side, ◯ closes; touch works too. Left of the slots are the recipes.
 
-The menu has the mode, a new survival with empty hands, render distance (2 to 8 chunks), time, mobs, brightness, sound and the benchmark: four scenes in a minute and one over land made on the way, vsync off, every frame saved to `ux0:data/HorizonVita/bench-r<chunks>.csv`. `log.txt` beside it holds the results and any error.
+The menu has the mode, a new survival with empty hands, render distance (2 to 8 chunks), time, mobs, brightness, sound, music and the benchmark: four scenes in a minute and one that makes new land, vsync off, every frame saved to `ux0:data/HorizonVita/bench-r<chunks>.csv`. `log.txt` beside it holds the results and any error.
 
 ## Build
 
@@ -91,12 +100,17 @@ cargo run --release -p horizon-vita -- world.hvw out.png --mobs --press r:0.5,ri
 | `core` | The `.hvw` format, mesher, cave culling, and the game's rules: blocks, light, water, player, mobs, items. No platform code; tested on a PC |
 | `game` | Streaming, saving, renderer, screens; `vita.rs` is the console, `pc.rs` the preview |
 | `land` | New land: Horizon's `horizon-world` generator behind a few calls, and the tables it reads, cut down for a console |
+| `ogg` | Reads music and sounds a packet at a time |
 | `threads` | What `horizon-world` asks of Horizon's threads, for a machine without its operating system |
 | `convert` | Runs on a PC. Reads worlds and models with Horizon's own `horizon-world`, `horizon-core` and `horizon-assets` |
 
-- The game runs on core 0; two workers read and mesh columns on cores 1 and 2. Two more make new land on the same cores and step back whenever the workers have something to do (`game/src/making.rs`).
-- A new column goes through bare ground, furnishing (which reaches into its neighbours), and light, which looks at the eight columns around (`core/src/finish.rs`). About 125 MB of the 192 the game gives itself are in use while land is made.
+- The game runs on core 0; two workers read and mesh columns on cores 1 and 2. Three more make new land, one on each core, and step back whenever a worker or the game has something to do (`game/src/making.rs`). Two rings beyond the view are made too while there is time. The generator's noise runs on NEON (`horizon-simd`'s `neon32.rs`).
+- A new column goes through bare ground, furnishing (which reaches into its neighbours), and light, which looks at the eight columns around (`core/src/finish.rs`). About 160 MB of the 224 the game gives itself are in use while land is made.
 - Sections no sky shines into are most of Minecraft's faces, and are turned into some only once somebody could see them.
+- Beyond 48 blocks neighbouring faces that look alike are one face, two by two blocks at most (`join` in `core/src/mesh.rs`). Columns more than four chunks away have only those on the GPU. What grows under water is left out there.
+- The GPU gets 32 MB for a frame's corners instead of 16: past what fits it draws a frame in several goes. Should a console not start with that, the next start does without.
+- The player moves by `horizon-world`'s `living_air`, `living_fluid`, `living_motion`, `swimming`, `entity_fluid` and `edge_backoff`; `core/src/player.rs` gives them this client's blocks.
+- Sounds are kept at 4 bits a sample and read from the card when first heard (`core/src/recordings.rs`, `game/src/hear.rs`).
 - A vertex is 16 bytes. Opaque faces are grouped by direction, so those facing away are never sent.
 - Sections hidden behind solid ground are skipped by a walk through open sections, as Minecraft does.
 - Leaves are Minecraft's "fast" ones. The opaque pass has no alpha test, which would switch off the GPU's hidden surface removal.
@@ -113,6 +127,6 @@ cargo run --release -p horizon-vita -- world.hvw out.png --mobs --press r:0.5,ri
 
 ## Not there yet
 
-Villagers and the other mobs, redstone, rails, signs, pots, double chests, experience, enchanting, brewing, Minecraft's sounds, other dimensions. Swamps full of mangroves are drawn slower than the rest. Items for these can be made or had, but do nothing. Without `game.hvp` there are no recipes. Imports cover the Overworld from y -64 to 319, without the mobs saved in it.
+Villagers and the other mobs, redstone, rails, signs, pots, enchanting, brewing, boats, lightning bolts, other dimensions. Items for these can be made or had, but do nothing. Without `game.hvp` there are no recipes. Imports cover the Overworld from y -64 to 319, without the mobs saved in it.
 
 LGPL-3.0-or-later, as Horizon. Drawn with Rinnegatamante's [vitaGL](https://github.com/Rinnegatamante/vitaGL).

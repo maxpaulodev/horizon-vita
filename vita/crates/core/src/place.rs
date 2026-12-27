@@ -47,7 +47,7 @@ pub fn plants(item: &str) -> Option<&'static str> {
 
 /// The blocks that come of putting `item` where the pointer is: mostly one, two for doors, beds and tall plants.
 /// `None` when it cannot be put there. Someone standing in the way is not looked at.
-pub fn place(w: &dyn World, item: u16, h: &Hit, yaw: f32) -> Option<Vec<(At, u16)>> {
+pub fn place(w: &dyn World, item: u16, h: &Hit, yaw: f32, sneaks: bool) -> Option<Vec<(At, u16)>> {
     let b = w.blocks();
     let me = b.get(item);
     let up = (h.point[1] - h.at[1] as f64) as f32;
@@ -113,6 +113,13 @@ pub fn place(w: &dyn World, item: u16, h: &Hit, yaw: f32) -> Option<Vec<(At, u16
         Kind::Gate => one(b.alter(item, &[("facing", NAMES[ahead]), ("open", "false")])),
         Kind::Stairs => one(b.alter(item, &[("facing", NAMES[ahead]), ("half", if high { "top" } else { "bottom" })])),
         Kind::Slab => one(b.alter(item, &[("type", if high { "top" } else { "bottom" })])),
+        Kind::Chest if me.block != "barrel" => {
+            // Beside another that faces the same way and is alone, it becomes that one's other half.
+            let f = ahead ^ 1;
+            let alone = |d: usize| at(w, beside(p, d)).is_some_and(|(i, n)| n.block == me.block && b.property(i, "type").is_none_or(|t| t == "single") && facing(b, i) == Some(f));
+            let half = if sneaks { "single" } else if alone(right(f)) { "left" } else if alone(left(f)) { "right" } else { "single" };
+            one(b.alter(item, &[("facing", NAMES[f]), ("type", half)]))
+        }
         _ => {
             let mut to = Vec::new();
             if b.property(item, "axis").is_some() {
@@ -215,6 +222,21 @@ pub fn join(w: &dyn World, p: At, id: u16) -> u16 {
             b.alter(id, &to)
         }
         Kind::Stairs => b.alter(id, &[("shape", corner(w, p, id))]),
+        Kind::Chest => {
+            // `ChestBlock.updateShape`: it follows a half that has turned to it, and is alone again without one.
+            let mine = b.property(id, "type").unwrap_or("single");
+            let turned = |d: usize| at(w, beside(p, d)).filter(|n| n.1.block == me.block && facing(b, n.0) == facing(b, id)).and_then(|n| b.property(n.0, "type"));
+            facing(b, id).and_then(|f| {
+                let to = match mine {
+                    "single" if turned(right(f)) == Some("right") => "left",
+                    "single" if turned(left(f)) == Some("left") => "right",
+                    "left" if turned(right(f)) != Some("right") && turned(right(f)) != Some("single") => "single",
+                    "right" if turned(left(f)) != Some("left") && turned(left(f)) != Some("single") => "single",
+                    _ => return None,
+                };
+                b.alter(id, &[("type", to)])
+            })
+        }
         _ => None,
     };
     new.unwrap_or(id)
@@ -243,6 +265,27 @@ fn corner(w: &dyn World, p: At, id: u16) -> &'static str {
     "straight"
 }
 
+/// A chest's two halves, the one with the upper rows first; the second is `None` for a single one.
+pub fn halves(w: &dyn World, p: At, id: u16) -> (At, Option<At>) {
+    let b = w.blocks();
+    let Some(f) = facing(b, id) else { return (p, None) };
+    let (mine, d) = match b.property(id, "type") {
+        Some("left") => ("left", right(f)),
+        Some("right") => ("right", left(f)),
+        _ => return (p, None),
+    };
+    let q = beside(p, d);
+    let theirs = if mine == "left" { "right" } else { "left" };
+    let there = at(w, q).is_some_and(|(i, n)| n.block == b.get(id).block && facing(b, i) == Some(f) && b.property(i, "type") == Some(theirs));
+    if !there {
+        (p, None)
+    } else if mine == "right" {
+        (p, Some(q))
+    } else {
+        (q, Some(p))
+    }
+}
+
 /// What using a tool on a block makes of it: paths, fields, stripped logs.
 pub fn worked(b: &Blocks, id: u16, tool: Tool) -> Option<u16> {
     let n = b.get(id).block.as_str();
@@ -269,7 +312,7 @@ mod tests {
     }
     fn put(w: &mut Field, item: &str, h: Hit, yaw: f32) -> Option<Vec<(At, String)>> {
         let item = w.blocks.item(item).unwrap();
-        let made = place(w, item, &h, yaw)?;
+        let made = place(w, item, &h, yaw, false)?;
         for &(p, id) in &made {
             w.set(p[0], p[1], p[2], id);
         }
@@ -288,6 +331,28 @@ mod tests {
         w.set(4, 66, 0, 0);
         assert!(!stands(&w, [3, 66, 0], w.id("wall_torch[facing=west]")));
         assert!(put(&mut w, "ladder", hit([0, 63, 5], 1, [0.5, 64.0, 5.5]), 0.0).is_none());
+    }
+    #[test]
+    fn two_chests_side_by_side_become_one_and_part_again() {
+        let mut w = Field::new();
+        let name = |w: &Field, p: At| w.blocks.names[crate::blocks::World::block(w, p[0], p[1], p[2]).unwrap() as usize].clone();
+        // Someone who looks south puts them down facing north: its right is the east.
+        let (a, b, c) = ([0, 64, 0], [1, 64, 0], [2, 64, 0]);
+        put(&mut w, "chest", hit([0, 63, 0], 1, TOP), 0.0).unwrap();
+        let id = |w: &Field, p: At| crate::blocks::World::block(w, p[0], p[1], p[2]).unwrap();
+        assert_eq!(halves(&w, a, id(&w, a)), (a, None));
+        put(&mut w, "chest", hit([1, 63, 0], 1, [1.5, 64.0, 0.5]), 0.0).unwrap();
+        let joined = join(&w, a, id(&w, a));
+        w.set(0, 64, 0, joined);
+        assert_eq!([name(&w, a), name(&w, b)], ["chest[facing=north,type=left]", "chest[facing=north,type=right]"]);
+        // Whichever is opened, the same half comes first.
+        assert_eq!((halves(&w, a, id(&w, a)), halves(&w, b, id(&w, b))), ((b, Some(a)), (b, Some(a))));
+        // A third stays alone, and so does one whose other half is gone.
+        put(&mut w, "chest", hit([2, 63, 0], 1, [2.5, 64.0, 0.5]), 0.0).unwrap();
+        assert_eq!(name(&w, c), "chest[facing=north,type=single]");
+        w.set(1, 64, 0, 0);
+        let alone = join(&w, a, id(&w, a));
+        assert_eq!(w.blocks.names[alone as usize], "chest[facing=north,type=single]");
     }
     #[test]
     fn a_door_is_two_blocks_and_a_pair_opens_apart() {

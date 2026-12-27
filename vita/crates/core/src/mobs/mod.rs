@@ -503,7 +503,11 @@ impl Mob {
     /// Sunlight burns the undead, falls hurt, the void kills.
     fn weather(&mut self, cx: &mut Cx) {
         let e = self.eye().map(|v| v.floor() as i32);
-        if matches!(self.species, Species::Zombie | Species::Skeleton) && self.age % 5 == 0 && !self.wet && cx.dark < 4 && cx.w.light(e[0], e[1], e[2]).0 == 15 && self.random.float() * 6.0 < 1.0 {
+        let rained = cx.rain && cx.w.light(e[0], e[1], e[2]).0 == 15 && crate::sim::falls(cx.w.grass(e[0], e[2])) == crate::sim::Falls::Rain;
+        if rained {
+            self.fire = 0;
+        }
+        if matches!(self.species, Species::Zombie | Species::Skeleton) && self.age % 5 == 0 && !self.wet && !rained && cx.dark < 4 && cx.w.light(e[0], e[1], e[2]).0 == 15 && self.random.float() * 6.0 < 1.0 {
             self.fire = 160;
         }
         if self.wet {

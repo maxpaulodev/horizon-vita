@@ -18,6 +18,8 @@ pub struct Store {
     pub burns: i32,
     pub cook: i32,
     pub cooks: i32,
+    /// The experience in what was made since it was last taken out.
+    pub worth: f32,
 }
 impl Store {
     pub fn new(furnace: bool, size: usize) -> Self {
@@ -51,7 +53,8 @@ impl Store {
 pub enum Kind {
     Bag,
     Table,
-    Chest(At),
+    /// A chest, and its other half if it has one: the first holds the upper rows.
+    Chest(At, Option<At>),
     /// And which of the three furnaces it is.
     Furnace(At, u8),
     Cutter,
@@ -105,7 +108,11 @@ impl Window {
     }
     /// The picture's height; all are 176 wide.
     pub fn high(&self) -> i32 {
-        if matches!(self.kind, Kind::Chest(_)) { 167 } else { 166 }
+        match self.kind {
+            Kind::Chest(_, Some(_)) => 222,
+            Kind::Chest(..) => 167,
+            _ => 166,
+        }
     }
     /// Every slot and where its picture is.
     pub fn slots(&self) -> Vec<(Slot, [i32; 2])> {
@@ -121,7 +128,7 @@ impl Window {
                 out.extend((0..9).map(|i| (Slot::Grid(i), cell(i, 3, 30, 17))));
                 out.push((Slot::Made, [124, 35]));
             }
-            Kind::Chest(_) => out.extend((0..27).map(|i| (Slot::Store(i), cell(i, 9, 8, 18)))),
+            Kind::Chest(_, more) => out.extend((0..if more.is_some() { 54 } else { 27 }).map(|i| (Slot::Store(i), cell(i, 9, 8, 18)))),
             Kind::Furnace(..) => out.extend([[56, 17], [56, 53], [116, 35]].iter().enumerate().map(|(i, p)| (Slot::Store(i), *p))),
             Kind::Cutter => {
                 out.push((Slot::Grid(0), [20, 33]));
@@ -129,20 +136,28 @@ impl Window {
                 out.push((Slot::Made, [143, 33]));
             }
         }
-        let top = self.high() - 82;
+        let top = if self.high() == 222 { 140 } else { self.high() - 82 };
         out.extend((BAR..SLOTS).map(|i| (Slot::Bag(i), cell(i - BAR, 9, 8, top))));
         out.extend((0..BAR).map(|i| (Slot::Bag(i), cell(i, 9, 8, top + 58))));
         out
+    }
+    /// Which store a place of the window is in, and where there.
+    fn shelf(&self, i: usize) -> Option<(At, usize)> {
+        match self.kind {
+            Kind::Chest(_, Some(p)) if i >= 27 => Some((p, i - 27)),
+            Kind::Chest(p, _) | Kind::Furnace(p, _) => Some((p, i)),
+            _ => None,
+        }
     }
     fn place<'a>(&'a mut self, s: Slot, bag: &'a mut Inventory, stores: &'a mut BTreeMap<At, Store>) -> Option<&'a mut Stack> {
         match s {
             Slot::Bag(i) => bag.slots.get_mut(i),
             Slot::Armor(i) => bag.armor.get_mut(i),
             Slot::Grid(i) => self.grid.get_mut(i),
-            Slot::Store(i) => match self.kind {
-                Kind::Chest(p) | Kind::Furnace(p, _) => stores.get_mut(&p)?.items.get_mut(i),
-                _ => None,
-            },
+            Slot::Store(i) => {
+                let (p, i) = self.shelf(i)?;
+                stores.get_mut(&p)?.items.get_mut(i)
+            }
             Slot::Made | Slot::Shape(_) => None,
         }
     }
@@ -154,10 +169,7 @@ impl Window {
             Slot::Grid(i) => self.grid[i],
             Slot::Made => self.made,
             Slot::Shape(i) => self.shapes.get(i).copied().unwrap_or_default(),
-            Slot::Store(i) => match self.kind {
-                Kind::Chest(p) | Kind::Furnace(p, _) => stores.get(&p).and_then(|s| s.items.get(i)).copied().unwrap_or_default(),
-                _ => Stack::default(),
-            },
+            Slot::Store(i) => self.shelf(i).and_then(|(p, i)| stores.get(&p)?.items.get(i).copied()).unwrap_or_default(),
         }
     }
     /// Whether a slot takes such a thing.
@@ -268,7 +280,7 @@ impl Window {
         let bag: Vec<Slot> = (BAR..SLOTS).chain(0..BAR).map(Slot::Bag).collect();
         let Slot::Bag(from) = s else { return bag };
         let mut to: Vec<Slot> = match self.kind {
-            Kind::Chest(_) => (0..27).map(Slot::Store).collect(),
+            Kind::Chest(_, more) => (0..if more.is_some() { 54 } else { 27 }).map(Slot::Store).collect(),
             Kind::Furnace(..) => (0..2).map(Slot::Store).filter(|&t| self.takes(t, what, book, blocks)).collect(),
             Kind::Bag => (0..ARMOR).map(Slot::Armor).filter(|&t| self.takes(t, what, book, blocks)).collect(),
             Kind::Cutter if book.cut.iter().any(|c| c.0 == what.item) => vec![Slot::Grid(0)],
@@ -312,10 +324,11 @@ pub fn burn(s: &mut Store, kind: u8, book: &Recipes, blocks: &Blocks) -> bool {
         }
     }
     match recipe {
-        Some((made, ticks)) if s.burn > 0 => {
+        Some((made, ticks, worth)) if s.burn > 0 => {
             (s.cook, s.cooks) = (s.cook + 1, *ticks as i32);
             if s.cook >= s.cooks {
                 s.cook = 0;
+                s.worth += worth;
                 s.items[0].take(1);
                 s.items[2] = Stack { count: s.items[2].count + made.count, ..*made };
             }
@@ -336,7 +349,7 @@ mod tests {
         let id = |n: &str| b.item(n).unwrap();
         let mut r = Recipes { sets: vec![vec![id("oak_planks")]], ..Default::default() };
         r.craft.push(Recipe { wide: 2, high: 2, cells: vec![0; 4], makes: Stack::new(id("crafting_table"), 1) });
-        r.cook[0].insert(id("cobblestone"), (Stack::new(id("stone"), 1), 200));
+        r.cook[0].insert(id("cobblestone"), (Stack::new(id("stone"), 1), 200, 0.1));
         r.cut.push((id("stone"), Stack::new(id("oak_slab"), 2)));
         r
     }

@@ -21,7 +21,7 @@ use horizon_vita_core::models::{self, Frame};
 use horizon_vita_core::pack::{self, Pack, View, Where};
 use horizon_vita_core::player::{Input, TICK};
 use horizon_vita_core::recipes::Recipes;
-use horizon_vita_core::sim::{Act, Sim, Speck};
+use horizon_vita_core::sim::{Act, Sim, Speck, Falls, Weather, falls};
 use horizon_vita_core::sound::{Heard, Mixer, Sound};
 use horizon_vita_core::window::{self, Window};
 use std::sync::{Arc, Mutex};
@@ -271,6 +271,7 @@ impl App {
         news.gone.into_iter().for_each(|at| self.render.forget(at));
         news.fresh.into_iter().for_each(|(at, m)| self.render.add(at, m));
         news.patched.into_iter().for_each(|(at, m)| self.render.patch(at, m));
+        news.regraded.into_iter().for_each(|(at, m)| self.render.regrade(at, m));
         if !self.ready {
             return self.loading();
         }
@@ -299,12 +300,16 @@ impl App {
         let [x, y, z] = eye.map(|v| v.floor() as i32);
         let under_water = self.stream.info(x, y, z).is_some_and(|i| i.fluid && !i.lava);
         let time = if self.bench.is_some() { 6000.0 } else { self.sim.time as f32 };
-        let daylight = (clock::daylight(time) - 0.2) / 0.8 * 0.87 + 0.13;
+        let weather = if self.bench.is_some() { Weather::default() } else { self.sim.weather };
+        let daylight = if weather.flash > 0 { 1.0 } else { (clock::daylight(time) - 0.2) / 0.8 * 0.87 * weather.light() + 0.13 };
         self.gather(eye, part, daylight);
+        if weather.rain > 0.0 {
+            self.shower(eye, part, daylight);
+        }
         let still = self.bench.is_some() || self.sim.player.flying;
         let sway = if still { math::moved([0.0; 3]) } else { self.sway.view(part) };
         let p = &self.sim.player;
-        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, bright: self.bright as f32 / 10.0, time, under_water, sway, wide: self.wide };
+        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, bright: self.bright as f32 / 10.0, time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
         let stats = self.render.draw(&scene);
         for (at, sections) in self.render.wanted.drain(..) {
             self.stream.fetch(at, sections);
@@ -573,6 +578,61 @@ impl App {
         }
     }
 
+    /// Rain and snow around the eye, a sheet for each column of blocks: `WeatherEffectRenderer`.
+    fn shower(&mut self, eye: [f64; 3], part: f32, daylight: f32) {
+        const NEAR: i32 = 4;
+        const HIGH: i32 = 7;
+        if pack::pack().is_none() {
+            return;
+        }
+        let (sim, w) = (&self.sim, &self.stream);
+        let [ex, ey, ez] = eye.map(|v| v.floor() as i32);
+        let t = sim.ticks as f32 + part;
+        for z in -NEAR..=NEAR {
+            for x in -NEAR..=NEAR {
+                let (px, pz) = (ex + x, ez + z);
+                let kind = falls(w.grass(px, pz));
+                // Under a roof as high as one looks here, none falls.
+                if kind == Falls::Nothing || w.light(px, ey + HIGH, pz).0 < 15 {
+                    continue;
+                }
+                let ground = (ey - HIGH..=ey + HIGH).rev().find(|&y| w.info(px, y, pz).is_some_and(|i| i.fluid || !i.boxes.is_empty())).map_or(ey - HIGH, |y| y + 1);
+                let (low, high) = (ground.max(ey - HIGH) as f32, (ey + HIGH) as f32);
+                if low >= high {
+                    continue;
+                }
+                let (dx, dz) = ((px as f64 + 0.5 - eye[0]) as f32, (pz as f64 + 0.5 - eye[2]) as f32);
+                let far = (dx * dx + dz * dz).sqrt().max(0.01);
+                let (ax, az) = (-dz / far * 0.5, dx / far * 0.5);
+                // Each column falls at a pace of its own.
+                let seed = (px.wrapping_mul(3129871) ^ pz.wrapping_mul(116129781)) as u32;
+                let chance = (seed.wrapping_mul(seed).wrapping_mul(42317861).wrapping_add(seed.wrapping_mul(11)) >> 16 & 0xff) as f32 / 255.0;
+                let (off, picture) = if kind == Falls::Rain { (-(t + chance * 32.0) / 32.0 * (3.0 + chance), Picture::Rain) } else { (-(t + chance * 512.0) / 512.0 * 2.0, Picture::Snow) };
+                let off = off.rem_euclid(1.0);
+                let l = glow(w.light(px, (ey).max(ground), pz), daylight, self.bright as f32 / 10.0);
+                let alpha = ((1.0 - (far / NEAR as f32).min(1.0).powi(2)) * 0.5 + 0.5) * sim.weather.rain * 255.0;
+                let color = models::tinted(l, 1.0, alpha as u8);
+                let p = art::picture(picture);
+                // The picture is four blocks high and begins again where it ends.
+                let v = |y: f32| off - y / 4.0;
+                let (mut top, base) = (high, eye[1]);
+                while top > low {
+                    let turn = v(top).floor();
+                    let bottom = ((off - turn - 1.0) * 4.0).max(low);
+                    // Rounding may leave nothing to go on with.
+                    if bottom >= top - 1e-3 {
+                        top -= 1e-2;
+                        continue;
+                    }
+                    let (a, b) = ((v(top) - turn).clamp(0.0, 1.0), (v(bottom) - turn).clamp(0.0, 1.0));
+                    let (y1, y0) = ((top as f64 - base) as f32, (bottom as f64 - base) as f32);
+                    let corner = |s: f32, y: f32, u: f32, v: f32| models::Vertex { pos: [dx + ax * s, y, dz + az * s], uv: p.uv(u, v), color };
+                    self.render.moving.glass.extend([corner(-1.0, y1, 0.0, a), corner(-1.0, y0, 0.0, b), corner(1.0, y0, 1.0, b), corner(1.0, y1, 1.0, a)]);
+                    top = bottom;
+                }
+            }
+        }
+    }
     /// All that is not terrain, as triangles.
     fn gather(&mut self, eye: [f64; 3], part: f32, daylight: f32) {
         let bright = self.bright as f32 / 10.0;
@@ -634,6 +694,23 @@ impl App {
                 None => models::block(&mut mv.atlas, &look.states[self.blocks.shown(d.stack.item) as usize].quads, uv, tints(d.at), &f(view.size), l),
             }
         }
+        for o in &sim.orbs {
+            let mut at = from_eye(o.last, o.at);
+            if !shows(at, 1.0) {
+                continue;
+            }
+            at[1] += 0.175;
+            // `ExperienceOrbRenderer`: green, now more yellow, now more blue.
+            let t = (o.age as f32 + part) / 2.0;
+            let glow = |off: f32, most: f32| (((t + off).sin() + 1.0) * most * 255.0) as u8;
+            let color = [glow(0.0, 0.5), 255, glow(4.187_861, 0.1), 200];
+            let c = models::facing(at, sim.player.yaw, sim.player.pitch, 0.3);
+            let sheet = art::picture(Picture::Orbs);
+            let n = o.size() as u16;
+            let quarter = sheet.2 / 4;
+            let p = if pack::pack().is_some() { pack::Patch(sheet.0 + n % 4 * quarter, sheet.1 + n / 4 * quarter, quarter, quarter) } else { sheet };
+            models::card(&mut mv.glass, c, p, color);
+        }
         for f in &sim.falling {
             let mut at = from_eye(f.last, f.at);
             at[1] += 0.5;
@@ -683,6 +760,7 @@ impl App {
                 Speck::Smoke => models::card(&mut mv.art, c, art::picture(Picture::Smoke), models::tinted(l, 0.55, 255)),
                 Speck::Flame => models::card(&mut mv.art, c, art::picture(Picture::Flame), if pack::pack().is_some() { [255; 4] } else { [255, (190.0 - age * 120.0) as u8, 50, 255] }),
                 Speck::Spark => models::card(&mut mv.art, c, art::picture(Picture::White), [255, 244, 190, 255]),
+                Speck::Splash => models::card(&mut mv.art, c, art::picture(Picture::White), [(90.0 * l[0]) as u8, (120.0 * l[1]) as u8, (200.0 * l[2]) as u8, 255]),
                 Speck::Growth => models::card(&mut mv.art, c, art::picture(Picture::White), [120, 230, 110, 255]),
                 Speck::Heart => models::card(&mut mv.art, c, art::picture(Picture::Love), [255; 4]),
             }

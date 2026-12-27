@@ -108,6 +108,9 @@ pub struct Scene {
     pub sway: math::Mat4,
     /// How much wider than usual the view is.
     pub wide: f32,
+    /// How hard it rains and thunders, 0 to 1.
+    pub rain: f32,
+    pub thunder: f32,
 }
 
 #[repr(C)]
@@ -179,7 +182,7 @@ fn mips(base: &[u8], size: usize) -> Vec<Vec<u8>> {
 }
 
 /// A dome from the haze up to the open sky, the stars, the sun and the moon.
-fn sky(out: &mut Vec<Corner>, time: f32, haze: Vec3, dusk: Option<[f32; 4]>, day: f32) {
+fn sky(out: &mut Vec<Corner>, time: f32, haze: Vec3, dusk: Option<[f32; 4]>, day: f32, rain: f32) {
     use horizon_vita_core::clock;
     use std::f32::consts::TAU;
     const FAR: f32 = 90.0;
@@ -188,7 +191,9 @@ fn sky(out: &mut Vec<Corner>, time: f32, haze: Vec3, dusk: Option<[f32; 4]>, day
     let angle = clock::angle(time) * TAU;
     // The sun goes over from the east, +x, to the west.
     let sun = [-angle.sin(), angle.cos(), 0.0f32];
-    let zenith = [0.34 * day, 0.55 * day, 0.95 * day];
+    let clear = [0.34 * day, 0.55 * day, 0.95 * day];
+    // Clouds from one end to the other.
+    let zenith: Vec3 = std::array::from_fn(|i| clear[i] + (haze[i] * 0.8 - clear[i]) * rain);
     let ring = |i: i32, up: f32| {
         let a = i as f32 / 16.0 * TAU;
         [a.cos() * FAR * (1.0 - up * up).sqrt(), up * FAR, a.sin() * FAR * (1.0 - up * up).sqrt()]
@@ -214,7 +219,8 @@ fn sky(out: &mut Vec<Corner>, time: f32, haze: Vec3, dusk: Option<[f32; 4]>, day
         let corners = [(-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (1.0, 1.0)].map(|(a, b): (f32, f32)| std::array::from_fn(|i| at[i] + (along[i] * a + north[i] * b) * half));
         models::card(out, corners, p.unwrap_or(art::picture(Picture::White)), [255, 255, 255, alpha]);
     };
-    let stars = clock::stars(time);
+    let stars = clock::stars(time) * (1.0 - rain);
+    let seen = ((1.0 - rain) * 255.0) as u8;
     if stars > 0.02 {
         for i in 0..90 {
             // Spread over the whole turning sky, by the golden angle.
@@ -230,8 +236,8 @@ fn sky(out: &mut Vec<Corner>, time: f32, haze: Vec3, dusk: Option<[f32; 4]>, day
     }
     // The game's own pictures have much of nothing around the disc.
     let (big, small) = if horizon_vita_core::pack::pack().is_some() { (25.6, 17.1) } else { (11.0, 7.5) };
-    disc(sun, 0.0, 0.0, big, Some(art::picture(Picture::Sun)), 255);
-    disc(sun.map(|v| -v), 0.0, 0.0, small, Some(art::picture(Picture::Moon)), 255);
+    disc(sun, 0.0, 0.0, big, Some(art::picture(Picture::Sun)), seen);
+    disc(sun.map(|v| -v), 0.0, 0.0, small, Some(art::picture(Picture::Moon)), seen);
 }
 
 impl Renderer {
@@ -272,6 +278,11 @@ impl Renderer {
             unsafe { glDeleteBuffers(1, &s.buffer) };
         }
     }
+    /// Takes a column's sections again with more or fewer faces, a few in each frame.
+    pub fn regrade(&mut self, at: At, meshes: Vec<Mesh>) {
+        // What is held back stays as it is.
+        self.uploads.extend(meshes.into_iter().enumerate().filter(|(_, m)| !m.held).map(|(i, m)| (at, i, m)));
+    }
     /// Puts sections meshed anew in the place of the old, at once: these are changes the player waits for.
     pub fn patch(&mut self, at: At, sections: Vec<(usize, Mesh)>) {
         let Some(c) = self.columns.get_mut(&at) else { return };
@@ -302,7 +313,10 @@ impl Renderer {
             let Some((at, i, mesh)) = self.uploads.pop_front() else { return };
             sent += mesh.vertices.len() * size_of::<Vertex>();
             if let Some(c) = self.columns.get_mut(&at) {
-                c.sections[i] = Some(Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, far: mesh.far, seen: self.frame });
+                let new = (!mesh.vertices.is_empty()).then(|| Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, far: mesh.far, seen: self.frame });
+                if let Some(old) = std::mem::replace(&mut c.sections[i], new) {
+                    unsafe { glDeleteBuffers(1, &old.buffer) };
+                }
             }
         }
     }
@@ -380,6 +394,13 @@ impl Renderer {
         let day = 0.05 + 0.95 * s.daylight;
         let dusk = horizon_vita_core::clock::dusk(s.time);
         let mut color = if s.under_water { [0.05 * day, 0.16 * day, 0.35 * day] } else { [0.62 * day, 0.77 * day, 0.98 * day] };
+        // `getSkyColor`: rain takes the colour, thunder the light.
+        for (by, dim, keep) in [(s.rain, 0.6, 0.75), (s.thunder, 0.2, 0.75)] {
+            let grey = (color[0] * 0.3 + color[1] * 0.59 + color[2] * 0.11) * dim;
+            let k = 1.0 - by * keep;
+            color = color.map(|c| c * k + grey * (1.0 - k));
+        }
+        let dusk = dusk.filter(|_| s.rain < 0.5);
         let sun = std::f32::consts::TAU * horizon_vita_core::clock::angle(s.time);
         if let (Some(d), false) = (dusk, s.under_water) {
             // The haze takes the dusk's colour when one looks toward the sun.
@@ -411,7 +432,7 @@ impl Renderer {
         }
         self.sky.clear();
         if !s.under_water {
-            sky(&mut self.sky, s.time, color, dusk, day);
+            sky(&mut self.sky, s.time, color, dusk, day, s.rain);
         }
         let mv = &self.moving;
         let lists = [&self.sky, &mv.art, &mv.atlas, &mv.glass, &mv.hand_art, &mv.hand_atlas];

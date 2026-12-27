@@ -21,7 +21,7 @@ pub struct Recipes {
     pub sets: Vec<Vec<u16>>,
     pub craft: Vec<Recipe>,
     /// For the three furnaces: what an item becomes, and in how many ticks.
-    pub cook: [HashMap<u16, (Stack, u16)>; 3],
+    pub cook: [HashMap<u16, (Stack, u16, f32)>; 3],
     /// What a stone can be cut to.
     pub cut: Vec<(u16, Stack)>,
 }
@@ -45,7 +45,7 @@ impl Recipes {
                 match c.kind {
                     Cook::Stonecutter => out.cut.push((f, Stack::new(item, c.count))),
                     k => {
-                        out.cook[k as usize].insert(f, (Stack::new(item, c.count), c.ticks));
+                        out.cook[k as usize].insert(f, (Stack::new(item, c.count), c.ticks, c.worth));
                     }
                 }
             }

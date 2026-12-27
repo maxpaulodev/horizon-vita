@@ -243,7 +243,7 @@ impl Blocks {
             quads.retain(|q| q.cull < 6 && q.dir == q.cull);
         }
         if quads.is_empty() && name.contains("chest") {
-            quads = self.chest(name, properties.get("facing").map_or("north", |f| f));
+            quads = self.chest(name, properties.get("facing").map_or("north", |f| f), properties.get("type").map_or("single", |t| t));
             boxes = vec![[2, 0, 2, 30, 28, 30]];
         }
         if quads.is_empty() && !matches!(name, "water" | "bubble_column") && !self.unknown.iter().any(|u| u == name) {
@@ -324,31 +324,44 @@ impl Blocks {
     }
 
     /// Chests are drawn by code in the game, from a skin of their own: its box's net, upside down, cut to tiles here.
-    fn chest(&mut self, name: &str, facing: &str) -> Vec<Quad> {
+    fn chest(&mut self, name: &str, facing: &str, half: &str) -> Vec<Quad> {
         let skin = match name {
             "trapped_chest" => "trapped",
             "ender_chest" => "ender",
             _ => "normal",
         };
+        // Where a half begins and ends from left to right, in pixels; the two of a pair have a skin each.
+        let (from, to, skin) = match half {
+            "left" => (0, 15, format!("{skin}_left")),
+            "right" => (1, 16, format!("{skin}_right")),
+            _ => (1, 15, skin.to_string()),
+        };
+        let wide = to - from;
         let Some((w, _, px)) = self.jar.read(&format!("assets/minecraft/textures/entity/chest/{skin}.png")).ok().and_then(|b| picture(&b)).filter(|p| p.0 == 64 && p.1 == 64) else {
             let t = self.texture("minecraft:block/oak_planks", None);
-            return box_quads([2, 0, 2, 30, 28, 30], [t; 6], [0; 6]);
+            return box_quads([from as i16 * 2, 0, 2, to as i16 * 2, 28, 30], [t; 6], [0; 6]);
         };
         let at = |x: usize, y: usize| px[y * w + x];
         // The lid from 9 to 14 over the box from 0 to 10, as it is seen from outside.
-        let side = |u: usize| -> Texture {
+        let side = |u: usize, from: usize, to: usize| -> Texture {
             std::array::from_fn(|i| {
-                let (x, y) = ((i % 16).clamp(1, 14) - 1, (15 - i / 16).min(13));
+                // A cube's net runs against the way one reads its sides.
+                let (x, y) = (to - 1 - (i % 16).clamp(from, to - 1), (15 - i / 16).min(13));
                 if y > 9 { at(u + x, 14 + y - 9) } else { at(u + x, 33 + y) }
             })
         };
-        let flat = |u: usize, v: usize| -> Texture { std::array::from_fn(|i| at(u + (i % 16).clamp(1, 14) - 1, v + (i / 16).clamp(1, 14) - 1)) };
-        let lock: Texture = std::array::from_fn(|i| at(4 + (i % 16 > 7) as usize, 1 + (10usize.saturating_sub(15 - i / 16)).min(3)));
+        let flat = |u: usize, v: usize| -> Texture { std::array::from_fn(|i| at(u + (i % 16).clamp(from, to - 1) - from, v + 14 - (i / 16).clamp(1, 14))) };
+        let lock: Texture = std::array::from_fn(|i| at(if wide == 14 { 4 + (i % 16 > 7) as usize } else { 3 }, 1 + (10usize.saturating_sub(15 - i / 16)).min(3)));
         let mut tile = |part: &str, t: Texture| self.atlas.tile(&format!("chest/{skin}/{part}"), || t);
-        let (front, back, left, right) = (tile("front", side(42)), tile("back", side(14)), tile("left", side(0)), tile("right", side(28)));
-        let (bottom, top, lock) = (tile("bottom", flat(14, 19)), tile("top", flat(28, 0)), tile("lock", lock));
-        let mut quads = box_quads([2, 0, 2, 30, 28, 30], [bottom, top, back, front, left, right], [0; 6]);
-        quads.extend(box_quads([14, 14, 30, 18, 22, 32], [lock; 6], [0; 6]));
+        let (front, back, left, right) = (tile("front", side(28 + wide, from, to)), tile("back", side(14, 16 - to, 16 - from)), tile("left", side(0, 1, 15)), tile("right", side(14 + wide, 1, 15)));
+        let (bottom, top, lock) = (tile("bottom", flat(14, 19)), tile("top", flat(14 + wide, 0)), tile("lock", lock));
+        let mut quads = box_quads([from as i16 * 2, 0, 2, to as i16 * 2, 28, 30], [bottom, top, back, front, left, right], [0; 6]);
+        let lock_at = match half {
+            "left" => [0, 14, 30, 2, 22, 32],
+            "right" => [30, 14, 30, 32, 22, 32],
+            _ => [14, 14, 30, 18, 22, 32],
+        };
+        quads.extend(box_quads(lock_at, [lock; 6], [0; 6]));
         // Made looking south.
         let turns = ["south", "west", "north", "east"].iter().position(|f| *f == facing).unwrap_or(0);
         for _ in 0..turns {

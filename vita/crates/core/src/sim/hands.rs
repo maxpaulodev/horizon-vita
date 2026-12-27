@@ -276,13 +276,17 @@ impl Sim {
                 self.window = Some(Window::new(window::Kind::Furnace(p, k)));
             }
             Kind::Chest => {
-                if land.info(p[0], p[1] + 1, p[2]).is_some_and(|i| i.opaque) && info.block != "barrel" {
+                let (first, second) = place::halves(land.world(), p, id);
+                // Nothing may lie on its lid.
+                if info.block != "barrel" && [Some(first), second].into_iter().flatten().any(|p| land.info(p[0], p[1] + 1, p[2]).is_some_and(|i| i.opaque)) {
                     return false;
                 }
                 let lid = if info.block == "barrel" { "block.barrel.open" } else { "block.chest.open" };
-                self.unlock(land, p);
-                self.stores.entry(p).or_insert_with(|| Store::new(false, 27));
-                self.window = Some(Window::new(window::Kind::Chest(p)));
+                for p in [Some(first), second].into_iter().flatten() {
+                    self.unlock(land, p);
+                    self.stores.entry(p).or_insert_with(|| Store::new(false, 27));
+                }
+                self.window = Some(Window::new(window::Kind::Chest(first, second)));
                 let pitch = 0.9 + self.random.float() * 0.1;
                 self.say(lid, middle(p), 0.5, pitch);
             }
@@ -322,12 +326,14 @@ impl Sim {
         let near = |m: &Mob| m.kind().hostile && m.alive() && (m.at[0] - at[0]).abs() < 8.0 && (m.at[2] - at[2]).abs() < 8.0 && (m.at[1] - at[1]).abs() < 5.0;
         let fresh = self.spawn != self.player.pos;
         self.spawn = self.player.pos;
-        self.notice = Some(if !(12542..23460).contains(&self.time) {
+        // By day only a thunderstorm lets one sleep.
+        self.notice = Some(if !(12542..23460).contains(&self.time) && self.weather.thunder < 0.9 {
             if fresh { "Respawn point set. You can sleep only at night" } else { "You can sleep only at night" }
         } else if self.mobs.iter().any(near) {
             "You may not rest now; there are monsters nearby"
         } else {
             (self.time, self.slept) = (0, 20);
+            self.weather.clear();
             self.mobs.retain(|m| !m.kind().hostile);
             "Good morning"
         });
@@ -431,7 +437,7 @@ impl Sim {
 
     /// Puts a block down where the pointer is, unless somebody stands there.
     fn put(&mut self, land: &mut dyn Land, item: u16, h: Hit) {
-        let Some(made) = place::place(land.world(), item, &h, self.player.yaw) else { return };
+        let Some(made) = place::place(land.world(), item, &h, self.player.yaw, self.sneaking) else { return };
         let b = land.blocks();
         let touches = |p: [i32; 3], id: u16, lo: [f64; 3], hi: [f64; 3]| {
             b.get(id).boxes.iter().any(|c| (0..3).all(|i| p[i] as f64 + (c[i] as f64) < hi[i] - 1e-3 && p[i] as f64 + c[i + 3] as f64 > lo[i] + 1e-3))
@@ -559,13 +565,19 @@ impl Sim {
                 self.particles.push(Particle { kind: Speck::Smoke, at: [p[0] as f64 + 0.5, p[1] as f64 + 1.05, p[2] as f64 + 0.5], last: middle(p), velocity: [0.0, 0.03, 0.0], age: 0, life: 24, size: 0.3 });
             }
         }
+        // What a furnace has made is worth something once it is taken out.
+        let taken: f32 = self.stores.values_mut().filter(|s| s.furnace && s.worth > 0.0 && s.items[2].empty()).map(|s| std::mem::take(&mut s.worth)).sum();
+        if taken > 0.0 {
+            let at = self.player.pos;
+            self.reward_part(taken, at);
+        }
         for (p, id) in turned {
             if let Some(id) = id {
                 self.change(land, p, id);
             }
         }
         // Whoever is far from it, or whose block is gone, no longer has it open.
-        if let Some(window::Kind::Chest(p) | window::Kind::Furnace(p, _)) = self.window.as_ref().map(|w| w.kind)
+        if let Some(window::Kind::Chest(p, _) | window::Kind::Furnace(p, _)) = self.window.as_ref().map(|w| w.kind)
             && (!self.stores.contains_key(&p) || distance2(middle(p), self.eye()) > 64.0)
         {
             self.shut();

@@ -214,7 +214,8 @@ struct Corner {
 
 impl Mesher {
     /// Meshes the section in `self.padded`; `base` is its lowest corner in blocks from the [`origin`].
-    pub fn build(&mut self, models: &Models, base: [i32; 3], tints: &[Tint; 16]) -> Mesh {
+    /// Without `fine` only the faces for the view from afar are kept, which then stand for the others too.
+    pub fn build(&mut self, models: &Models, base: [i32; 3], tints: &[Tint; 16], fine: bool) -> Mesh {
         self.groups.iter_mut().chain(&mut self.far).for_each(Vec::clear);
         self.turf = tints.map(|t| models.green(t[0]));
         let mut opaque_count = 0;
@@ -233,6 +234,9 @@ impl Mesher {
         }
         let mut mesh = Mesh { links: self.links(models, opaque_count), dark: self.padded.dark(), ..Default::default() };
         self.join();
+        if !fine {
+            self.groups.iter_mut().for_each(Vec::clear);
+        }
         let total: usize = self.groups.iter().chain(&self.far).map(Vec::len).sum();
         mesh.vertices.reserve_exact(total);
         for (starts, groups) in [(&mut mesh.starts, &self.groups), (&mut mesh.far, &self.far)] {
@@ -241,6 +245,9 @@ impl Mesher {
                 mesh.vertices.extend_from_slice(g);
             }
             starts[GROUPS] = (mesh.vertices.len() / 4) as u32;
+        }
+        if !fine {
+            mesh.starts = mesh.far;
         }
         mesh
     }
@@ -295,9 +302,9 @@ impl Mesher {
     }
 
     /// As `build`, but a dark section is only looked at, not turned into faces.
-    pub fn glance(&mut self, models: &Models, base: [i32; 3], tints: &[Tint; 16]) -> Mesh {
+    pub fn glance(&mut self, models: &Models, base: [i32; 3], tints: &[Tint; 16], fine: bool) -> Mesh {
         if !self.padded.dark() {
-            return self.build(models, base, tints);
+            return self.build(models, base, tints, fine);
         }
         let opaque = (0..SECTION as i32).filter(|i| models.opaque[self.padded.blocks[pad(i & 15, i >> 8, i >> 4 & 15)] as usize]).count();
         // Solid rock amid rock has no faces to ask for, and neither has air.
@@ -573,7 +580,7 @@ mod tests {
         let mut around = [Some(&air); 9];
         around[4] = Some(&c);
         m.padded.fill(&around, 1, 1);
-        m.build(&models(), [0, 0, 0], &c.tints)
+        m.build(&models(), [0, 0, 0], &c.tints, true)
     }
     #[test]
     fn a_lone_block_has_six_faces_that_look_outward() {

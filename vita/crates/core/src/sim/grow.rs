@@ -74,7 +74,7 @@ impl Sim {
                 }
             }
             Kind::Farmland => {
-                let near = (0..2).any(|y| (-4..=4).any(|x| (-4..=4).any(|z| land.info(p[0] + x, p[1] + y, p[2] + z).is_some_and(|i| i.fluid && !i.lava))));
+                let near = (0..2).any(|y| (-4..=4).any(|x| (-4..=4).any(|z| land.info(p[0] + x, p[1] + y, p[2] + z).is_some_and(|i| i.fluid && !i.lava)))) || self.rains_at(land.world(), up);
                 let wet = land.blocks().property(id, "moisture") == Some("7");
                 if near != wet {
                     // Seven steps in the game; here one that takes as long.
@@ -287,6 +287,11 @@ impl Sim {
         let Some(id) = land.block(p[0], p[1], p[2]) else { return };
         if !place::stands(land.world(), p, id) {
             self.change(land, p, 0);
+            return;
+        }
+        if self.rains_at(land.world(), p) && self.random.int(4) == 0 {
+            self.change(land, p, 0);
+            self.say("block.fire.extinguish", middle(p), 0.5, 2.6);
             return;
         }
         // The first look only sets the time of the next.

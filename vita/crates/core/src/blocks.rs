@@ -435,6 +435,10 @@ pub trait World {
             }
         }
     }
+    /// The colour of grass there, which tells the climate.
+    fn grass(&self, _x: i32, _z: i32) -> Option<[u8; 3]> {
+        None
+    }
     fn info(&self, x: i32, y: i32, z: i32) -> Option<&Info> {
         self.block(x, y, z).map(|b| self.blocks().get(b))
     }
@@ -607,7 +611,9 @@ pub mod tests {
             for lit in ["false", "true"] {
                 all.push(State { name: format!("furnace[facing={f},lit={lit}]"), glow: if lit == "true" { 13 } else { 0 }, ..cube("") });
             }
-            all.push(part(format!("chest[facing={f}]"), vec![[2, 0, 2, 30, 28, 30]]));
+            for half in ["single", "left", "right"] {
+                all.push(part(format!("chest[facing={f},type={half}]"), vec![[2, 0, 2, 30, 28, 30]]));
+            }
         }
         for i in 0..16 {
             let on = |b: i32| i >> b & 1 != 0;

@@ -193,7 +193,21 @@ pub fn draw(app: &mut App, s: &Stats) {
         }
         r.settle();
         let (size, step) = if own { (20.0, 19.0) } else { (9.0 * PIXEL, 8.0 * PIXEL) };
-        let row = top - size - 5.0;
+        // The game has the bar of experience between the hearts and the things in hand.
+        let row = if own { top - size - 5.0 } else { top - 18.0 * PIXEL };
+        if sim.survival && !own {
+            let (y, part) = (top - 8.0 * PIXEL, (sim.levels.part * 183.0).floor().min(182.0));
+            r.picture(left - PIXEL, y, 182.0 * PIXEL, 5.0 * PIXEL, art::picture(Picture::Bar0));
+            r.part(left - PIXEL, y, part * PIXEL, 5.0 * PIXEL, art::picture(Picture::Bar1), [0.0, 0.0, part / 182.0, 1.0]);
+            if sim.levels.level > 0 {
+                let n = sim.levels.level.to_string();
+                let (x, y) = ((WIDTH as f32 - width(&n, PIXEL)) / 2.0, y - 6.0 * PIXEL);
+                for (dx, dy) in [(PIXEL, 0.0), (-PIXEL, 0.0), (0.0, PIXEL), (0.0, -PIXEL)] {
+                    r.text(x + dx, y + dy, PIXEL, &n, [0, 0, 0, 255]);
+                }
+                r.text(x, y, PIXEL, &n, [128, 255, 32, 255]);
+            }
+        }
         if sim.survival {
             for i in 0..10 {
                 let have = sim.health.ceil() - i as f32 * 2.0;

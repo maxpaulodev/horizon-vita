@@ -14,8 +14,9 @@ pub fn daylight(time: f32) -> f32 {
     ((angle(time) * TAU).cos() * 2.0 + 0.5).clamp(0.0, 1.0) * 0.8 + 0.2
 }
 /// Levels taken off the sky light at night, 0..=11: what mobs go by.
-pub fn darkness(time: f32) -> u8 {
-    ((1.0 - ((angle(time) * TAU).cos() * 2.0 + 0.5).clamp(0.0, 1.0)) * 11.0) as u8
+/// `left` is what the weather leaves of the light.
+pub fn darkness(time: f32, left: f32) -> u8 {
+    ((1.0 - ((angle(time) * TAU).cos() * 2.0 + 0.5).clamp(0.0, 1.0) * left) * 11.0) as u8
 }
 pub fn stars(time: f32) -> f32 {
     let f = (1.0 - ((angle(time) * TAU).cos() * 2.0 + 0.25)).clamp(0.0, 1.0);
@@ -37,7 +38,9 @@ mod tests {
     #[test]
     fn noon_is_bright_and_midnight_is_dark() {
         assert!(daylight(6000.0) > 0.999 && (daylight(18000.0) - 0.2).abs() < 1e-3);
-        assert_eq!((darkness(6000.0), darkness(18000.0)), (0, 11));
+        assert_eq!((darkness(6000.0, 1.0), darkness(18000.0, 1.0)), (0, 11));
+        // A thunderstorm lets monsters come out by day.
+        assert_eq!((darkness(6000.0, 11.0 / 16.0), darkness(6000.0, 121.0 / 256.0)), (3, 5));
         assert!(dusk(6000.0).is_none() && dusk(12800.0).is_some() && stars(18000.0) > 0.4 && stars(6000.0) == 0.0);
     }
 }

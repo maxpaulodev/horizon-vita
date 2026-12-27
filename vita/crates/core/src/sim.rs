@@ -22,6 +22,10 @@ mod grow;
 mod hands;
 mod hum;
 mod needs;
+mod weather;
+mod worth;
+pub use weather::{Falls, Weather, falls};
+pub use worth::{Levels, Orb};
 
 /// What the player's hands do this tick.
 #[derive(Clone, Copy, Debug, Default)]
@@ -78,6 +82,7 @@ pub enum Speck {
     /// A telling blow, and bone meal at work.
     Spark,
     Growth,
+    Splash,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Particle {
@@ -118,6 +123,13 @@ pub struct Sim {
     pub inventory: Inventory,
     pub mobs: Vec<Mob>,
     pub drops: Vec<Drop>,
+    pub orbs: Vec<Orb>,
+    pub levels: Levels,
+    pub weather: Weather,
+    /// Raindrops since they were last heard.
+    dripped: i32,
+    /// Ticks until the next orb can be taken up.
+    picked: i32,
     pub falling: Vec<Falling>,
     pub arrows: Vec<Arrow>,
     pub particles: Vec<Particle>,
@@ -183,6 +195,11 @@ impl Sim {
             inventory: Inventory::default(),
             mobs: Vec::new(),
             drops: Vec::new(),
+            orbs: Vec::new(),
+            levels: Levels::default(),
+            weather: Weather::default(),
+            dripped: 0,
+            picked: 0,
             falling: Vec::new(),
             arrows: Vec::new(),
             particles: Vec::new(),
@@ -282,6 +299,7 @@ impl Sim {
         self.blocks(land);
         self.live(land);
         self.things(land);
+        self.weather(land);
         self.nature(land.world());
         self.hum(land.world(), under);
         self.grow(land);
@@ -347,6 +365,10 @@ impl Sim {
             self.bare_around(land.world(), p);
         }
         if loot {
+            if let Some((least, most)) = worth::of_block(&land.blocks().get(id).block) {
+                let points = least + self.random.int(most - least + 1);
+                self.reward(points, at);
+            }
             self.spoils(land.blocks(), id, at);
         }
     }
@@ -540,7 +562,8 @@ impl Sim {
     fn live(&mut self, land: &mut dyn Land) {
         let held = self.inventory.hand();
         let prey = Prey { at: self.player.pos, eye: self.eye(), alive: !self.dead(), hunted: self.survival, holds: (!held.empty()).then(|| Thing::of(held.item)).flatten() };
-        let dark = clock::darkness(self.time as f32);
+        let dark = clock::darkness(self.time as f32, self.weather.light());
+        let rain = self.weather.rain > 0.2;
         let mut mobs = std::mem::take(&mut self.mobs);
         let mut events = Vec::new();
         let there = |m: &Mob| land.block(m.at[0].floor() as i32, m.at[1].floor().max(land.heights().0 as f64) as i32, m.at[2].floor() as i32).is_some();
@@ -555,7 +578,7 @@ impl Sim {
             if !there(m) {
                 continue;
             }
-            let mut cx = Cx { w: land.world(), player: &prey, others: &seen, dark, paths, events: &mut events };
+            let mut cx = Cx { w: land.world(), player: &prey, others: &seen, dark, rain, paths, events: &mut events };
             m.tick(&mut cx);
             paths = cx.paths;
             // Monsters do not stay where nobody is.
@@ -578,6 +601,11 @@ impl Sim {
             }
             if self.survival && !m.baby() && m.swell < mobs::FUSE {
                 let at = [m.at[0], m.at[1] + 0.3, m.at[2]];
+                if m.by_player {
+                    // `Animal` and `Monster.getBaseExperienceReward`.
+                    let points = if m.kind().hostile { 5 } else { 1 + self.random.int(3) };
+                    self.reward(points, at);
+                }
                 for (name, count) in self.remains(m) {
                     if let Some(item) = items::by_name(land.blocks(), &name) {
                         self.drop(Stack::new(item, count), at);
@@ -606,6 +634,8 @@ impl Sim {
                             m.rested();
                         }
                     }
+                    let points = 1 + self.random.int(7);
+                    self.reward(points, at);
                 }
                 Event::Graze { at } => {
                     let (grass, dirt) = (land.blocks().grass, land.blocks().dirt);
@@ -719,6 +749,7 @@ impl Sim {
         }
         self.shots(land);
         let w = land.world();
+        self.orbs(w);
         self.particles.retain_mut(|p| {
             p.age += 1;
             p.last = p.at;
@@ -793,7 +824,7 @@ impl Sim {
         let r = (k.width / 2.0).ceil() as i32 - (k.width <= 1.0) as i32;
         let clear = (-r..=r).all(|a| (-r..=r).all(|b| (0..k.height.ceil() as i32).all(|c| w.info(x + a, y + c, z + b).is_some_and(|i| i.boxes.is_empty() && !i.fluid))));
         let (sky, block) = w.light(x, y, z);
-        let now = sky.saturating_sub(clock::darkness(self.time as f32)).max(block);
+        let now = sky.saturating_sub(clock::darkness(self.time as f32, self.weather.light())).max(block);
         clear && if k.hostile { block == 0 && (sky as i32) <= self.random.int(32) && (now as i32) <= self.random.int(8) } else { w.block(x, y - 1, z) == Some(w.blocks().grass) && now > 8 }
     }
 
@@ -801,7 +832,7 @@ impl Sim {
     pub fn save(&self, blocks: &Blocks) -> String {
         let p = &self.player;
         let mut o = format!("horizon-vita 1\ntime {}\nrules {} {} {}\nplayer {} {} {} {} {} {} {} {}\nheld {}\n", self.time, self.survival as u8, self.wild as u8, self.clock_runs as u8, p.pos[0], p.pos[1], p.pos[2], p.yaw, p.pitch, p.flying as u8, self.health, self.air, self.inventory.held);
-        o += &format!("needs {} {} {} {}\nspawn {} {} {}\n", self.needs.food, self.needs.rest, self.needs.tired, self.fire, self.spawn[0], self.spawn[1], self.spawn[2]);
+        o += &format!("needs {} {} {} {}\nspawn {} {} {}\nlevels {} {}\nweather {} {} {} {}\n", self.needs.food, self.needs.rest, self.needs.tired, self.fire, self.spawn[0], self.spawn[1], self.spawn[2], self.levels.level, self.levels.part, self.weather.raining as u8, self.weather.thundering as u8, self.weather.until[0], self.weather.until[1]);
         let line = |kind: &str, i: usize, s: &Stack| format!("{kind} {i} {} {} {}\n", s.count, items::name(blocks, s.item), s.worn);
         // What lies on an open crafting grid is saved with the rest.
         let laid = self.window.iter().flat_map(|w| w.grid.iter().chain([&w.carried])).filter(|s| !s.empty());
@@ -812,7 +843,7 @@ impl Sim {
             o += &line("armor", i, s);
         }
         for (p, s) in &self.stores {
-            o += &format!("store {} {} {} {} {} {} {} {} {}\n", p[0], p[1], p[2], s.furnace as u8, s.items.len(), s.burn, s.burns, s.cook, s.cooks);
+            o += &format!("store {} {} {} {} {} {} {} {} {} {}\n", p[0], p[1], p[2], s.furnace as u8, s.items.len(), s.burn, s.burns, s.cook, s.cooks, s.worth);
             s.items.iter().enumerate().filter(|s| !s.1.empty()).for_each(|(i, s)| o += &line("in", i, s));
         }
         for s in laid {
@@ -856,6 +887,12 @@ impl Sim {
                     new.needs = Needs { food: n(0)?.clamp(0.0, 20.0) as i32, rest: n(1)? as f32, tired: n(2)? as f32, tick: 0 };
                     new.fire = n(3)? as i32;
                 }
+                "weather" => {
+                    let on = [n(0)? != 0.0, n(1)? != 0.0];
+                    let full = |b: bool| b as i32 as f32;
+                    new.weather = Weather { raining: on[0], thundering: on[1], until: [n(2)? as i32, n(3)? as i32], rain: full(on[0]), thunder: full(on[0] && on[1]), flash: 0 };
+                }
+                "levels" => new.levels = Levels { level: n(0)?.clamp(0.0, 21863.0) as i32, part: n(1)?.clamp(0.0, 0.999) as f32 },
                 "spawn" => new.spawn = [n(0)?, n(1)?, n(2)?],
                 "slot" | "armor" | "in" => {
                     let i = n(0)? as usize;
@@ -872,6 +909,7 @@ impl Sim {
                     let p = [n(0)? as i32, n(1)? as i32, n(2)? as i32];
                     let mut s = Store::new(n(3)? != 0.0, (n(4)? as usize).min(54));
                     (s.burn, s.burns, s.cook, s.cooks) = (n(5)? as i32, n(6)? as i32, n(7)? as i32, n(8)? as i32);
+                    s.worth = n(9).unwrap_or(0.0).clamp(0.0, 1e4) as f32;
                     new.stores.insert(p, s);
                     last = Some(p);
                 }

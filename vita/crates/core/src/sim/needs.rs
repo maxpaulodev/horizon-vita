@@ -177,6 +177,7 @@ impl Sim {
         if self.dead() {
             (self.mining, self.eating, self.drawing) = (None, 0, 0);
             self.shut();
+            self.forfeit();
             // All one had lies where one fell.
             let at = [self.player.pos[0], self.player.pos[1] + 0.5, self.player.pos[2]];
             let all: Vec<Stack> = self.inventory.slots.iter_mut().chain(&mut self.inventory.armor).map(std::mem::take).filter(|s| !s.empty()).collect();
@@ -191,7 +192,7 @@ impl Sim {
     pub fn shut(&mut self) {
         if let Some(mut w) = self.window.take() {
             let at = self.eye();
-            if let crate::window::Kind::Chest(p) = w.kind {
+            if let crate::window::Kind::Chest(p, _) = w.kind {
                 let pitch = 0.9 + self.random.float() * 0.1;
                 self.say("block.chest.close", middle(p), 0.5, pitch);
             }
