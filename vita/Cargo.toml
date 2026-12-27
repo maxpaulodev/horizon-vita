@@ -1,6 +1,6 @@
 # Horizon for the PS Vita. A workspace of its own: nothing here is built by, or changes, the desktop game.
 [workspace]
-members = ["crates/core", "crates/game", "crates/convert", "crates/threads", "crates/land"]
+members = ["crates/core", "crates/game", "crates/convert", "crates/threads", "crates/land", "crates/ogg"]
 default-members = ["crates/core", "crates/game"]
 resolver = "2"
 

@@ -29,6 +29,9 @@ pub struct Mesh {
     pub vertices: Vec<Vertex>,
     /// Where each group starts, in quads: 7 opaque groups, plants, other cutout, translucent, then the end.
     pub starts: [u32; GROUPS + 1],
+    /// The same for the faces that stand for all of those from afar, which come after them: neighbours that look
+    /// alike are one there.
+    pub far: [u32; GROUPS + 1],
     pub links: Links,
     /// No sky reaches the section: most of these lie in caves that nobody sees into.
     pub dark: bool,
@@ -162,6 +165,11 @@ impl Models {
 pub struct Mesher {
     pub padded: Box<Padded>,
     groups: [Vec<Vertex>; GROUPS],
+    /// Those of them for the view from afar: what cannot be joined, and what can, with where in the section each is.
+    far: [Vec<Vertex>; GROUPS],
+    flats: Vec<Flat>,
+    /// For each direction and block the number of its flat face, from 1.
+    faces: Box<[[u16; SECTION]; 6]>,
     seen: Box<[bool; SECTION]>,
     stack: Vec<u16>,
     /// The green of each 4×4 cell's turf.
@@ -169,9 +177,34 @@ pub struct Mesher {
 }
 impl Default for Mesher {
     fn default() -> Self {
-        Self { padded: Padded::new(), groups: Default::default(), seen: Box::new([false; SECTION]), stack: Vec::new(), turf: [0; 16] }
+        Self { padded: Padded::new(), groups: Default::default(), far: Default::default(), flats: Vec::new(), faces: Box::new([[0; SECTION]; 6]), seen: Box::new([false; SECTION]), stack: Vec::new(), turf: [0; 16] }
     }
 }
+
+/// A face as wide and high as its block, lying along two axes.
+struct Flat {
+    corners: [Vertex; 4],
+    /// How bright and of what colour it is all over.
+    light: [i16; 2],
+    color: [u8; 3],
+    block: u16,
+    dir: u8,
+    group: u8,
+}
+impl Flat {
+    /// Whether one would not tell them apart from afar.
+    fn like(&self, o: &Flat) -> bool {
+        const NEAR: i32 = 28;
+        let axis = [1, 1, 2, 2, 0, 0][self.dir as usize];
+        self.group == o.group
+            && self.corners[0].pos[axis] == o.corners[0].pos[axis]
+            && self.corners.iter().zip(&o.corners).all(|(a, b)| a.uv == b.uv)
+            && self.light.iter().zip(&o.light).all(|(a, b)| (a - b).abs() <= 12)
+            && self.color.iter().zip(&o.color).all(|(a, b)| (*a as i32 - *b as i32).abs() <= NEAR)
+    }
+}
+/// How many blocks a face stands for from afar, each way. Its picture is stretched as much.
+const JOINED: usize = 2;
 
 struct Corner {
     sky: f32,
@@ -182,7 +215,7 @@ struct Corner {
 impl Mesher {
     /// Meshes the section in `self.padded`; `base` is its lowest corner in blocks from the [`origin`].
     pub fn build(&mut self, models: &Models, base: [i32; 3], tints: &[Tint; 16]) -> Mesh {
-        self.groups.iter_mut().for_each(Vec::clear);
+        self.groups.iter_mut().chain(&mut self.far).for_each(Vec::clear);
         self.turf = tints.map(|t| models.green(t[0]));
         let mut opaque_count = 0;
         for y in 0..S as i32 {
@@ -199,14 +232,66 @@ impl Mesher {
             }
         }
         let mut mesh = Mesh { links: self.links(models, opaque_count), dark: self.padded.dark(), ..Default::default() };
-        let total: usize = self.groups.iter().map(Vec::len).sum();
+        self.join();
+        let total: usize = self.groups.iter().chain(&self.far).map(Vec::len).sum();
         mesh.vertices.reserve_exact(total);
-        for (i, g) in self.groups.iter().enumerate() {
-            mesh.starts[i] = (mesh.vertices.len() / 4) as u32;
-            mesh.vertices.extend_from_slice(g);
+        for (starts, groups) in [(&mut mesh.starts, &self.groups), (&mut mesh.far, &self.far)] {
+            for (start, g) in starts.iter_mut().zip(groups) {
+                *start = (mesh.vertices.len() / 4) as u32;
+                mesh.vertices.extend_from_slice(g);
+            }
+            starts[GROUPS] = (mesh.vertices.len() / 4) as u32;
         }
-        mesh.starts[GROUPS] = (mesh.vertices.len() / 4) as u32;
         mesh
+    }
+
+    /// Turns the flat faces into fewer, larger ones for the view from afar.
+    fn join(&mut self) {
+        let flats = std::mem::take(&mut self.flats);
+        for i in 0..flats.len() {
+            let first = &flats[i];
+            let faces = &mut self.faces[first.dir as usize];
+            // Taken already by one before.
+            if faces[first.block as usize] != i as u16 + 1 {
+                continue;
+            }
+            let [a, b] = TANGENTS[first.dir as usize];
+            let step = [1, 256, 16];
+            let at = |n: usize| [first.block as usize & 15, first.block as usize >> 8, first.block as usize >> 4 & 15][n];
+            let alike = |u: usize, v: usize| {
+                if at(a) + u > 15 || at(b) + v > 15 {
+                    return None;
+                }
+                let n = faces[first.block as usize + u * step[a] + v * step[b]] as usize;
+                (n > 0 && first.like(&flats[n - 1])).then(|| n - 1)
+            };
+            let wide = (1..JOINED).take_while(|&u| alike(u, 0).is_some()).count() + 1;
+            let high = (1..JOINED).take_while(|&v| (0..wide).all(|u| alike(u, v).is_some())).count() + 1;
+            let (mut color, mut light) = ([0u32; 3], [0i32; 2]);
+            for (u, v) in (0..high).flat_map(|v| (0..wide).map(move |u| (u, v))) {
+                let block = first.block as usize + u * step[a] + v * step[b];
+                let f = &flats[faces[block] as usize - 1];
+                (0..3).for_each(|c| color[c] += f.color[c] as u32);
+                (0..2).for_each(|l| light[l] += f.light[l] as i32);
+                faces[block] = 0;
+            }
+            let n = (wide * high) as u32;
+            let mut out = first.corners;
+            let low = [a, b].map(|axis| out.iter().map(|c| c.pos[axis]).min().unwrap_or(0));
+            for c in &mut out {
+                for (i, (axis, blocks)) in [(a, wide), (b, high)].into_iter().enumerate() {
+                    if c.pos[axis] > low[i] {
+                        c.pos[axis] += (blocks as i16 - 1) * UNITS;
+                    }
+                }
+                let [sky, block] = light.map(|l| (l / n as i32) as i16);
+                c.light = sky * 128 + block;
+                (0..3).for_each(|i| c.color[i] = (color[i] / n) as u8);
+            }
+            self.far[first.group as usize].extend_from_slice(&out);
+        }
+        self.flats = flats;
+        self.flats.clear();
     }
 
     /// As `build`, but a dark section is only looked at, not turned into faces.
@@ -241,6 +326,9 @@ impl Mesher {
         if hidden == 0x3f && quads.iter().all(|q| q.cull < 6) {
             return;
         }
+        // What sways under water cannot be made out from afar, and of a bed of flowers only the petals can.
+        let drowned = state.is(FLUID) && state.boxes.is_empty();
+        let bed = state.is(SMALL) && quads.len() > 8;
         for q in quads {
             if q.cull < 6 && hidden >> q.cull & 1 != 0 {
                 continue;
@@ -248,11 +336,11 @@ impl Mesher {
             let group = if state.is(TRANSLUCENT) && !state.is(FLUID) {
                 TRANSLUCENT_GROUP
             } else if state.is(CUTOUT) || state.is(FLUID) {
-                if q.dir == 6 || state.is(SMALL) { PLANT_GROUP } else { CUTOUT_GROUP }
+                if q.dir == 6 || state.is(SMALL) || drowned { PLANT_GROUP } else { CUTOUT_GROUP }
             } else {
                 q.dir as usize
             };
-            self.quad(m, base, tints, p, at, q, group);
+            self.quad(m, base, tints, p, at, q, group, !drowned && (!bed || q.dir == 1));
         }
     }
 
@@ -279,7 +367,7 @@ impl Mesher {
         let group = if state.is(TRANSLUCENT) { Some(TRANSLUCENT_GROUP) } else { None };
         for (d, q) in faces.iter().enumerate() {
             if let Some(q) = q {
-                self.quad(m, base, tints, p, at, q, group.unwrap_or(d));
+                self.quad(m, base, tints, p, at, q, group.unwrap_or(d), true);
             }
         }
     }
@@ -305,7 +393,8 @@ impl Mesher {
     }
 
     #[inline]
-    fn quad(&mut self, m: &Models, base: [i32; 3], tints: &[Tint; 16], p: [i32; 3], at: usize, q: &Quad, group: usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn quad(&mut self, m: &Models, base: [i32; 3], tints: &[Tint; 16], p: [i32; 3], at: usize, q: &Quad, group: usize, afar: bool) {
         let shade = if q.shade != 0 { SHADE[q.dir as usize] } else { 1.0 };
         let cell = ((p[2] >> 2) * 4 + (p[0] >> 2)) as usize;
         let (tint, tile) = match q.tint {
@@ -328,6 +417,18 @@ impl Mesher {
             let k = shade * c.ao;
             v.color = [(tint[0] * k) as u8, (tint[1] * k) as u8, (tint[2] * k) as u8, 255];
             bright[i] = c.ao * 16.0 + c.sky.max(c.block);
+        }
+        let [a, b] = TANGENTS[q.dir.min(5) as usize];
+        let (low, high) = (|axis: usize| q.pos.iter().all(|c| c[axis] == 0 || c[axis] == UNITS), |axis: usize| q.pos.iter().filter(|c| c[axis] == 0).count() == 2);
+        let normal = 3 - a - b;
+        let block = (p[1] << 8 | p[2] << 4 | p[0]) as usize;
+        if afar && q.dir < 6 && low(a) && low(b) && high(a) && high(b) && q.pos.iter().all(|c| c[normal] == q.pos[0][normal]) && self.faces[q.dir as usize][block] == 0 && self.flats.len() < u16::MAX as usize {
+            let mean = |of: fn(&Vertex) -> i32| out.iter().map(of).sum::<i32>() / 4;
+            let color = [mean(|v| v.color[0] as i32) as u8, mean(|v| v.color[1] as i32) as u8, mean(|v| v.color[2] as i32) as u8];
+            self.flats.push(Flat { corners: out, light: [mean(|v| (v.light >> 7) as i32) as i16, mean(|v| (v.light & 127) as i32) as i16], color, block: block as u16, dir: q.dir, group: group as u8 });
+            self.faces[q.dir as usize][block] = self.flats.len() as u16;
+        } else if afar {
+            self.far[group].extend_from_slice(&out);
         }
         // Split the quad along its brighter diagonal, or occlusion shows as a crease.
         if bright[0] + bright[2] < bright[1] + bright[3] {
@@ -478,7 +579,9 @@ mod tests {
     fn a_lone_block_has_six_faces_that_look_outward() {
         let m = mesh(&[([5, 20, 5], 1)]);
         assert_eq!(m.starts, [0, 1, 2, 3, 4, 5, 6, 6, 6, 6, 6]);
-        for (d, q) in m.vertices.chunks_exact(4).enumerate() {
+        // Alone it looks the same from afar.
+        assert_eq!(m.far, m.starts.map(|s| s + 6));
+        for (d, q) in m.vertices.chunks_exact(4).take(6).enumerate() {
             let p = |i: usize| q[i].pos.map(i32::from);
             let e = |a: [i32; 3], b: [i32; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let (a, b) = (e(p(0), p(1)), e(p(1), p(2)));
@@ -488,9 +591,23 @@ mod tests {
     }
     #[test]
     fn faces_between_blocks_are_dropped() {
-        assert_eq!(mesh(&[([5, 20, 5], 1), ([6, 20, 5], 1)]).vertices.len(), 40);
+        assert_eq!(mesh(&[([5, 20, 5], 1), ([6, 20, 5], 1)]).starts[GROUPS], 10);
         // Across a section border too: the block below is in another section.
-        assert_eq!(mesh(&[([5, 16, 5], 1), ([5, 15, 5], 1)]).vertices.len(), 20);
+        assert_eq!(mesh(&[([5, 16, 5], 1), ([5, 15, 5], 1)]).starts[GROUPS], 5);
+    }
+    #[test]
+    fn from_afar_neighbours_that_look_alike_are_one_face() {
+        // A floor of 6 by 5 blocks: its top in joined faces covers the same ground, and none twice.
+        let floor: Vec<_> = (0..30).map(|i| ([4 + i % 6, 20, 3 + i / 6], 1)).collect();
+        let m = mesh(&floor);
+        let top = |g: &[u32; GROUPS + 1]| m.vertices[g[1] as usize * 4..g[2] as usize * 4].to_vec();
+        let area = |v: &[Vertex]| v.chunks_exact(4).map(|q| (0..2).map(|i| [0, 2][i]).map(|a| q.iter().map(|c| c.pos[a] as i32).max().unwrap() - q.iter().map(|c| c.pos[a] as i32).min().unwrap()).product::<i32>()).sum::<i32>();
+        let (near, far) = (top(&m.starts), top(&m.far));
+        assert_eq!((near.len() / 4, area(&near)), (30, 30 * 32 * 32));
+        assert_eq!((far.len() / 4, area(&far)), (9, 30 * 32 * 32));
+        // Different blocks stay apart.
+        let mixed = mesh(&[([5, 20, 5], 1), ([6, 20, 5], 2)]);
+        assert_eq!(mixed.far[GROUPS] - mixed.far[0], mixed.starts[GROUPS]);
     }
     #[test]
     fn water_joins_and_has_a_low_surface() {

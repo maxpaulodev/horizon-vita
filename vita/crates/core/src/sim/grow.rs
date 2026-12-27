@@ -328,7 +328,7 @@ impl Sim {
         self.change(land, p, 0);
         let at = [p[0] as f64 + 0.5, p[1] as f64, p[2] as f64 + 0.5];
         self.falling.push(Falling { id, at, last: at, speed: 0.2, fuse: Some(fuse) });
-        self.sound(Sound::Fuse, at);
+        self.say("entity.tnt.primed", at, 1.0, 1.0);
     }
 }
 

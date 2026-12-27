@@ -107,6 +107,8 @@ pub struct Stream {
 /// Jobs handed out at once: enough to keep both threads busy, few enough that turning round is noticed.
 const IN_FLIGHT: usize = 6;
 const THREADS: usize = 2;
+/// Rings of land beyond the view that are made while there is time, for when one walks there.
+const SPARE: i32 = 2;
 /// Updates a changed column waits for further changes before it is written: about three seconds.
 const REST: u32 = 180;
 
@@ -182,8 +184,13 @@ impl Stream {
     pub fn makes(&self) -> bool {
         self.making.is_some()
     }
-    pub fn made(&self) -> usize {
-        self.making.as_ref().map_or(0, |m| m.count)
+    /// With them the grounds made, and the seconds that took on all threads together: ground, furnishing and light.
+    pub fn made(&self) -> (usize, usize, [f32; 3]) {
+        self.making.as_ref().map_or_else(Default::default, |m| (m.count, m.grounds_made, m.seconds))
+    }
+    /// How far around the view columns are kept.
+    fn margin(&self) -> i32 {
+        if self.making.is_some() { 2 + SPARE } else { 2 }
     }
     /// Writes the player's side of the game when the workers get to it.
     pub fn save_game(&mut self, text: String) {
@@ -265,9 +272,10 @@ impl Stream {
         }
         self.make(center, radius);
         let mut urgent = Vec::new();
+        let keep = radius + self.margin();
         for (at, (age, changed)) in &mut self.unsaved {
             *age += 1;
-            if (*age > REST || far(at) > radius + 2)
+            if (*age > REST || far(at) > keep)
                 && !self.saving.contains(at)
                 && let Some(Slot::Ready(c)) = self.columns.get(at)
             {
@@ -286,7 +294,7 @@ impl Stream {
         }
         // A column still being read stays until it arrives, a changed one until it is written.
         let (unsaved, saving) = (&self.unsaved, &self.saving);
-        self.columns.retain(|at, s| far(at) <= radius + 2 || matches!(s, Slot::Loading) || unsaved.contains_key(at) || saving.contains(at));
+        self.columns.retain(|at, s| far(at) <= keep || matches!(s, Slot::Loading) || unsaved.contains_key(at) || saving.contains(at));
 
         // Changes come before new land.
         self.stale.retain(|at, _| self.meshed.contains_key(at));
@@ -300,7 +308,7 @@ impl Stream {
         }
 
         if self.order.0 != radius {
-            let r = radius + if self.making.is_some() { 2 } else { 1 };
+            let r = radius + self.margin() - self.making.is_none() as i32;
             let mut all: Vec<At> = (-r..=r).flat_map(|z| (-r..=r).map(move |x| (x, z))).collect();
             all.sort_by_key(|a| a.0 * a.0 + a.1 * a.1);
             self.order = (radius, all);
@@ -351,13 +359,14 @@ impl Stream {
     fn make(&mut self, center: At, radius: i32) {
         let Some(making) = &mut self.making else { return };
         let (columns, order) = (&self.columns, &self.order.1);
-        let wanted = || order.iter().filter(|o| o.0.abs().max(o.1.abs()) <= radius + 1).map(|o| (center.0 + o.0, center.1 + o.1)).filter(|at| matches!(columns.get(at), Some(Slot::New)));
+        let reach = radius + 1 + if self.keep { SPARE } else { 0 };
+        let wanted = || order.iter().filter(|o| o.0.abs().max(o.1.abs()) <= reach).map(|o| (center.0 + o.0, center.1 + o.1)).filter(|at| matches!(columns.get(at), Some(Slot::New)));
         let world = |at: At| match columns.get(&at) {
             Some(Slot::Ready(c)) => Place::Ready(c.clone()),
             Some(Slot::New) => Place::New,
             _ => Place::Unknown,
         };
-        match making.update(center, radius, wanted, world) {
+        match making.update(center, radius + SPARE, wanted, world) {
             Ok(made) => for c in made {
                 let at = (c.x, c.z);
                 // Left behind meanwhile, it is made again when one comes back.

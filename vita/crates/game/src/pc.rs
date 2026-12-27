@@ -50,6 +50,10 @@ static MEMORY: Counted = Counted;
 
 pub fn pin_worker(_: usize) {}
 pub fn pin_maker(_: usize) {}
+pub fn pin_reader() {}
+pub fn gpu() -> &'static str {
+    "no console"
+}
 pub fn vsync(_: bool) {}
 pub fn log(text: &str) {
     eprintln!("{text}");
@@ -65,7 +69,32 @@ pub fn pack() -> Option<String> {
 pub fn folder() -> String {
     std::env::var("HORIZON_VITA_DATA").unwrap_or_else(|_| std::env::temp_dir().join(format!("horizon-vita-{}", std::process::id())).display().to_string())
 }
-pub fn sound(_: std::sync::Arc<std::sync::Mutex<horizon_vita_core::sound::Mixer>>) {}
+/// There is no speaker here: what would be heard can be written to a file, with `--wav`.
+pub fn sound(mixer: Ears) {
+    let _ = EARS.set(mixer);
+}
+type Ears = std::sync::Arc<std::sync::Mutex<horizon_vita_core::sound::Mixer>>;
+static EARS: std::sync::OnceLock<Ears> = std::sync::OnceLock::new();
+fn listen(heard: &mut Vec<i16>, seconds: f32) {
+    let from = heard.len();
+    heard.resize(from + (seconds * horizon_vita_core::sound::OUT as f32) as usize * 2, 0);
+    if let Some(m) = EARS.get() {
+        m.lock().unwrap().mix(&mut heard[from..]);
+    }
+}
+fn write_wav(path: &str, heard: &[i16]) {
+    let (rate, size) = (horizon_vita_core::sound::OUT as u32, heard.len() as u32 * 2);
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + size).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    for v in [16, 2 << 16 | 1, rate, rate * 4, 16 << 16 | 4] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(b"data");
+    out.extend(size.to_le_bytes());
+    heard.iter().for_each(|s| out.extend(s.to_le_bytes()));
+    std::fs::write(path, out).unwrap();
+}
 pub fn save(name: &str, bytes: &[u8]) -> std::io::Result<String> {
     let path = std::env::temp_dir().join(name);
     std::fs::write(&path, bytes)?;
@@ -216,6 +245,7 @@ pub fn run() {
     }
     let step = 1.0 / 60.0;
     let (mut slowest, mut ticks) = (0.0f32, Vec::new());
+    let mut heard = Vec::new();
     let mut frame = |app: &mut App, p: &Pad| {
         let start = Instant::now();
         app.frame(p, step, slowest);
@@ -225,6 +255,7 @@ pub fn run() {
         ticks.push(app.ticking * 1000.0);
         // The workers get the time they would have had.
         std::thread::sleep(std::time::Duration::from_millis(2));
+        listen(&mut heard, step);
     };
     if has("--bench") {
         frame(&mut app, &Pad::default());
@@ -254,6 +285,9 @@ pub fn run() {
     }
     for _ in 0..3 {
         frame(&mut app, &last);
+    }
+    if let Some(path) = text("--wav") {
+        write_wav(path, &heard);
     }
     ticks.retain(|t| *t > 0.0);
     ticks.sort_by(f32::total_cmp);

@@ -1,6 +1,6 @@
 //! The console: buttons and sticks, clocks, vitaGL, files and the log.
 use crate::app::App;
-use horizon_vita_core::sound::{Mixer, OUT, Sound, synthesize};
+use horizon_vita_core::sound::{Mixer, OUT};
 use std::ffi::{CString, c_char, c_int};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -40,6 +40,7 @@ pub struct Pad {
 }
 
 unsafe extern "C" {
+    fn vglSetParamBufferSize(size: u32);
     fn vglInitExtended(pool: c_int, w: c_int, h: c_int, ram_threshold: c_int, msaa: c_int) -> u8;
     fn vglSwapBuffers(dialog: u8);
     fn vglWaitVblankStart(on: u8);
@@ -63,16 +64,11 @@ pub fn pack() -> Option<String> {
 pub fn folder() -> String {
     DATA.into()
 }
-/// Plays the mixer on a thread of its own, which first makes the sounds. Without sound the game goes on.
+/// Plays the mixer on a thread of its own. Without sound the game goes on.
 pub fn sound(mixer: Arc<Mutex<Mixer>>) {
     const GRAIN: usize = 512;
     let play = move || unsafe {
         sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_2 as c_int);
-        for s in Sound::all() {
-            let data = synthesize(s);
-            mixer.lock().unwrap().learn(s, data);
-        }
-        log("start: sounds made");
         let port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM as _, GRAIN as _, OUT as _, SCE_AUDIO_OUT_MODE_STEREO as _);
         if port < 0 {
             return log(&format!("no sound: {port:#x}"));
@@ -109,10 +105,26 @@ pub fn pin_worker(i: usize) {
         sceKernelChangeThreadPriority(sceKernelGetThreadId(), 160);
     }
 }
-/// The land's makers share the workers' cores and step back whenever those have something to do.
+/// The reader of sounds and music goes behind what draws the world, but before what makes new land.
+pub fn pin_reader() {
+    unsafe {
+        sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_2 as c_int);
+        sceKernelChangeThreadPriority(sceKernelGetThreadId(), 170);
+    }
+}
+/// The land's makers share the cores with the workers and the game, and step back whenever those have something to
+/// do. The first core comes last: the game waits there for the screen and the GPU for a good part of each frame.
 pub fn pin_maker(i: usize) {
-    pin_worker(i);
-    unsafe { sceKernelChangeThreadPriority(sceKernelGetThreadId(), 180) };
+    unsafe {
+        let mask = [SCE_KERNEL_CPU_MASK_USER_1, SCE_KERNEL_CPU_MASK_USER_2, SCE_KERNEL_CPU_MASK_USER_0][i % 3];
+        sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), mask as c_int);
+        sceKernelChangeThreadPriority(sceKernelGetThreadId(), 180);
+    }
+}
+/// Whether the GPU got the larger buffer for what it is about to draw.
+static ROOMY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn gpu() -> &'static str {
+    if ROOMY.load(std::sync::atomic::Ordering::Relaxed) { "GPU buffer 32 MB" } else { "GPU buffer 16 MB" }
 }
 
 fn read_touch() -> Option<[f32; 2]> {
@@ -181,7 +193,16 @@ pub fn run() {
     let _ = std::fs::create_dir_all(DATA);
     let _ = std::fs::write(format!("{DATA}/log.txt"), concat!("Horizon Vita ", env!("CARGO_PKG_VERSION"), "\n"));
     std::panic::set_hook(Box::new(|info| log(&format!("{info}"))));
+    // The GPU first sorts a whole frame's corners into a buffer. When a wide view of plants overflows the usual
+    // 16 MB, it draws the frame in several goes, which costs far more than what is over. Should a console not start
+    // with a larger one, the file is still there at the next start, which then does without.
+    let trying = format!("{DATA}/gpu-buffer-test");
+    let roomy = !std::path::Path::new(&trying).exists() && std::fs::write(&trying, b"").is_ok();
+    ROOMY.store(roomy, std::sync::atomic::Ordering::Relaxed);
     unsafe {
+        if roomy {
+            vglSetParamBufferSize(32 << 20);
+        }
         sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
         sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT as _, SCE_TOUCH_SAMPLING_STATE_START as _);
         scePowerSetArmClockFrequency(444);
@@ -216,7 +237,10 @@ pub fn run() {
             vglSwapBuffers(0);
             awake += 1;
             if awake == 1 {
-                log("start: first frame shown");
+                log(&format!("start: first frame shown, {}", gpu()));
+                if roomy {
+                    let _ = std::fs::remove_file(&trying);
+                }
             }
             if awake % 600 == 0 {
                 sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);

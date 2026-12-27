@@ -90,12 +90,15 @@ impl Sim {
         if let Some(fall) = self.player.landed
             && fall > 3.0
         {
-            self.sound(Sound::Thud, at);
+            self.say(if fall > 7.0 { "entity.player.big_fall" } else { "entity.player.small_fall" }, at, 1.0, 1.0);
+            if let Some(id) = trodden(land.world(), at) {
+                self.sound(Sound::Block(Deed::Fall, id), at);
+            }
             let under = land.info(at[0].floor() as i32, (at[1] - 0.2).floor() as i32, at[2].floor() as i32);
             let soft = under.is_some_and(|i| i.block == "hay_block" || i.block == "honey_block");
             self.harm((fall - 3.0).ceil() * if soft { 0.2 } else { 1.0 }, Cause::Own);
         }
-        let eye = [at[0], at[1] + crate::player::EYE as f64, at[2]].map(|v| v.floor() as i32);
+        let eye = [at[0], at[1] + self.player.pose.eye() as f64, at[2]].map(|v| v.floor() as i32);
         if land.info(eye[0], eye[1], eye[2]).is_some_and(|i| i.fluid && !i.lava) {
             self.air -= 1;
             if self.air <= -20 {
@@ -107,7 +110,7 @@ impl Sim {
         }
         // What the body touches.
         let r = WIDTH as f64 / 2.0 + 0.01;
-        let (lo, hi) = ([at[0] - r, at[1] + 0.01, at[2] - r].map(|v| v.floor() as i32), [at[0] + r, at[1] + HEIGHT as f64 - 0.01, at[2] + r].map(|v| v.floor() as i32));
+        let (lo, hi) = ([at[0] - r, at[1] + 0.01, at[2] - r].map(|v| v.floor() as i32), [at[0] + r, at[1] + self.player.height() as f64 - 0.01, at[2] + r].map(|v| v.floor() as i32));
         let (mut lava, mut flames, mut thorns, mut water) = (false, false, false, false);
         for (x, y, z) in (lo[0]..=hi[0]).flat_map(|x| (lo[1]..=hi[1]).flat_map(move |y| (lo[2]..=hi[2]).map(move |z| (x, y, z)))) {
             let Some(i) = land.info(x, y, z) else { continue };
@@ -167,7 +170,7 @@ impl Sim {
             *v = [v[0] / 2.0 - x / l * 0.4, 0.4, v[2] / 2.0 - z / l * 0.4];
         }
         let at = self.player.pos;
-        self.sound(Sound::Hurt, at);
+        self.sound(Sound::Named(if self.dead() { "entity.player.death" } else if self.fire > 0 && cause == Cause::Touch { "entity.player.hurt_on_fire" } else if self.air <= 0 { "entity.player.hurt_drown" } else { "entity.player.hurt" }), at);
         self.harm_done();
     }
     fn harm_done(&mut self) {
@@ -188,6 +191,10 @@ impl Sim {
     pub fn shut(&mut self) {
         if let Some(mut w) = self.window.take() {
             let at = self.eye();
+            if let crate::window::Kind::Chest(p) = w.kind {
+                let pitch = 0.9 + self.random.float() * 0.1;
+                self.say("block.chest.close", middle(p), 0.5, pitch);
+            }
             w.close(&mut self.inventory).into_iter().for_each(|s| self.drop(s, at));
         }
     }

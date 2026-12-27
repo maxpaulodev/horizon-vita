@@ -261,9 +261,9 @@ pub fn draw(app: &mut App, s: &Stats) {
             r.text(620.0, 82.0, 1.5, concat!("V", env!("CARGO_PKG_VERSION")), GREY);
             let on = |b: bool| if b { "On" } else { "Off" }.to_string();
             for (i, e) in MENU.iter().enumerate() {
-                let y = 116.0 + i as f32 * 28.5;
+                let y = 116.0 + i as f32 * 26.4;
                 if i == *at {
-                    r.rect(244.0, y - 6.0, 472.0, 27.0, [80, 88, 116, 255]);
+                    r.rect(244.0, y - 5.0, 472.0, 25.0, [80, 88, 116, 255]);
                 }
                 let (name, value) = match e {
                     Entry::Resume => ("Back to the game", String::new()),
@@ -275,6 +275,7 @@ pub fn draw(app: &mut App, s: &Stats) {
                     Entry::Wild => ("Mobs appear", on(sim.wild)),
                     Entry::Bright => ("Brightness", match app.bright { 0 => "Moody".into(), 10 => "Bright".into(), b => format!("{}%", b * 10) }),
                     Entry::Volume => ("Sound", if app.volume == 0 { "Off".into() } else { format!("{}", app.volume) }),
+                    Entry::Music => ("Music", if app.music == 0 { "Off".into() } else { format!("{}", app.music) }),
                     Entry::Numbers => ("Show FPS", on(app.numbers)),
                     Entry::Help => ("Controls", String::new()),
                     Entry::Bench => ("Benchmark, 1 to 2 minutes", String::new()),

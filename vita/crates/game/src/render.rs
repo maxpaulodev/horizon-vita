@@ -30,6 +30,8 @@ macro_rules! shader {
 struct Section {
     buffer: u32,
     starts: [u32; GROUPS + 1],
+    /// What stands for all that from afar.
+    far: [u32; GROUPS + 1],
     /// The frame it was last looked for, where no sky shines.
     seen: u32,
 }
@@ -45,6 +47,8 @@ const KEEP: u32 = 900;
 const SWEEP: u32 = 128;
 /// Blocks from the eye beyond which plants and the like are left out.
 const PLANTS: f32 = 96.0;
+/// From here on neighbouring faces that look alike are drawn as one: a block is 8 pixels wide there.
+const JOINED: f32 = 48.0;
 /// Columns around the eye whose dark sections are fetched before one turns to them.
 const NEAR: i32 = 4;
 
@@ -63,6 +67,8 @@ pub struct Stats {
     pub sections: u32,
     pub draws: u32,
     pub quads: u32,
+    /// The same by pass: solid, with holes, seen through.
+    pub by: [u32; 3],
 }
 
 /// A picture sheet the overlay and moving things are drawn from.
@@ -100,6 +106,8 @@ pub struct Scene {
     pub under_water: bool,
     /// How the steps move the view.
     pub sway: math::Mat4,
+    /// How much wider than usual the view is.
+    pub wide: f32,
 }
 
 #[repr(C)]
@@ -274,7 +282,7 @@ impl Renderer {
             c.held &= !bit;
             c.dark = c.dark & !bit | if mesh.dark { bit } else { 0 };
             self.scouted.1 = true;
-            let new = (!mesh.vertices.is_empty()).then(|| Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, seen: self.frame });
+            let new = (!mesh.vertices.is_empty()).then(|| Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, far: mesh.far, seen: self.frame });
             if let Some(old) = std::mem::replace(&mut c.sections[i], new) {
                 unsafe { glDeleteBuffers(1, &old.buffer) };
             }
@@ -282,7 +290,7 @@ impl Renderer {
     }
     /// Bytes of terrain on the GPU.
     pub fn weight(&self) -> usize {
-        self.columns.values().flat_map(|c| &c.sections).flatten().map(|s| s.starts[GROUPS] as usize * 4 * size_of::<Vertex>()).sum()
+        self.columns.values().flat_map(|c| &c.sections).flatten().map(|s| s.far[GROUPS] as usize * 4 * size_of::<Vertex>()).sum()
     }
     pub fn uploading(&self) -> bool {
         !self.uploads.is_empty()
@@ -294,7 +302,7 @@ impl Renderer {
             let Some((at, i, mesh)) = self.uploads.pop_front() else { return };
             sent += mesh.vertices.len() * size_of::<Vertex>();
             if let Some(c) = self.columns.get_mut(&at) {
-                c.sections[i] = Some(Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, seen: self.frame });
+                c.sections[i] = Some(Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, far: mesh.far, seen: self.frame });
             }
         }
     }
@@ -383,7 +391,7 @@ impl Renderer {
         let base = s.eye.map(|v| origin(v.floor() as i32));
         let eye: Vec3 = std::array::from_fn(|i| (s.eye[i] - base[i] as f64) as f32);
         let whole = s.eye.map(|v| v as f32);
-        let m = math::mul(&math::perspective(70f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 0.05, far * 1.8 + 64.0), &math::mul(&s.sway, &math::view(s.yaw, s.pitch)));
+        let m = math::mul(&math::perspective((70.0 * s.wide).to_radians(), WIDTH as f32 / HEIGHT as f32, 0.05, far * 1.8 + 64.0), &math::mul(&s.sway, &math::view(s.yaw, s.pitch)));
         let (lo, n) = (self.min_section, self.sections);
         let columns = &self.columns;
         self.culler.run(whole, &Frustum::new(&m), s.radius, (lo, lo + n), |x, y, z| columns.get(&(x, z)).map(|c| c.links[(y - lo) as usize]));
@@ -453,16 +461,16 @@ impl Renderer {
                     // Water is drawn from the back.
                     let v = self.culler.seen[if pass == 2 { count - 1 - i } else { i }];
                     let Some(Some(sec)) = self.columns.get(&(v.x, v.z)).map(|c| &c.sections[(v.y - lo) as usize]) else { continue };
-                    let g = &sec.starts;
+                    let middle = horizon_vita_core::cull::corner([v.x, v.y, v.z], whole).map(|c| c + 8.0);
+                    let far = math::dot(middle, middle);
+                    let g = if far > JOINED * JOINED { &sec.far } else { &sec.starts };
                     let (a, b) = match pass {
                         0 => (g[0], g[PLANT_GROUP]),
                         1 => {
                             // From high above, far grass is a few pixels of green on green, and dear: its holes keep
                             // the GPU from knowing early what is seen.
-                            let d = horizon_vita_core::cull::corner([v.x, v.y, v.z], whole).map(|c| c + 8.0);
-                            let far = math::dot(d, d);
                             // Beyond that the haze has begun to take it anyway.
-                            let small = d[1] < -28.0 && far > 72.0 * 72.0 || far > PLANTS * PLANTS;
+                            let small = middle[1] < -28.0 && far > 72.0 * 72.0 || far > PLANTS * PLANTS;
                             (g[if small { CUTOUT_GROUP } else { PLANT_GROUP }], g[TRANSLUCENT_GROUP])
                         }
                         _ => (g[TRANSLUCENT_GROUP], g[GROUPS]),
@@ -489,6 +497,7 @@ impl Renderer {
                             glDrawElements(TRIANGLES, (b - a) as i32 * 6, UNSIGNED_SHORT, (a as usize * 12) as *const c_void);
                             stats.draws += 1;
                             stats.quads += b - a;
+                            stats.by[pass] += b - a;
                         }
                     };
                     if pass > 0 {

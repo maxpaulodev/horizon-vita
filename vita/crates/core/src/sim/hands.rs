@@ -57,12 +57,15 @@ impl Sim {
         {
             self.eating += 1;
             if self.eating % 6 == 4 {
-                let at = self.eye();
-                self.sound(Sound::Eat, at);
+                let (at, loud) = (self.eye(), 0.5 + 0.5 * self.random.int(2) as f32);
+                let pitch = 1.0 + self.random.triangle() * 0.2;
+                self.say(if name.ends_with("_bottle") || name == "potion" { "entity.generic.drink" } else { "entity.generic.eat" }, at, loud, pitch);
             }
             if self.eating >= 32 {
                 self.eating = 0;
                 self.eat(food, rest);
+                let (at, pitch) = (self.eye(), 0.9 + self.random.float() * 0.1);
+                self.say("entity.player.burp", at, 0.5, pitch);
                 if name.contains("golden_apple") {
                     self.health = (self.health + if name == "golden_apple" { 4.0 } else { 16.0 }).min(HEALTH);
                 }
@@ -113,8 +116,8 @@ impl Sim {
     /// Wears the tool in hand.
     fn wear(&mut self, by: u16) {
         if self.survival && self.inventory.wear(by) {
-            let at = self.eye();
-            self.sound(Sound::Break(Material::Glass), at);
+            let (at, pitch) = (self.eye(), 0.8 + self.random.float() * 0.4);
+            self.say("entity.item.break", at, 0.8, pitch);
         }
     }
 
@@ -138,6 +141,19 @@ impl Sim {
             m.knock(0.5, yaw.sin() as f64, -yaw.cos() as f64);
         }
         let at = [m.at[0], m.at[1] + m.height() as f64 * 0.7, m.at[2]];
+        let blow = if !struck {
+            "entity.player.attack.nodamage"
+        } else if hard {
+            "entity.player.attack.crit"
+        } else if full > 0.9 {
+            "entity.player.attack.strong"
+        } else {
+            "entity.player.attack.weak"
+        };
+        self.say(blow, from, 1.0, 1.0);
+        if struck && push {
+            self.say("entity.player.attack.knockback", from, 1.0, 1.0);
+        }
         if struck {
             self.tire(0.1);
             if hard {
@@ -157,7 +173,6 @@ impl Sim {
         let [x, y, z] = h.at;
         let Some(id) = land.block(x, y, z) else { return };
         let info = land.blocks().get(id);
-        let material = info.material;
         let at = middle(h.at);
         if !self.survival {
             // Creative breaks at once, then again every five ticks.
@@ -171,14 +186,14 @@ impl Sim {
             }
             return;
         }
-        let part = items::mining(info, thing, self.player.on_ground, self.player.wet);
+        let part = items::mining(info, thing, self.player.on_ground, self.player.under);
         let progress = self.mining.filter(|m| m.at == h.at).map_or(0.0, |m| m.progress) + part;
         self.mining = Some(Mining { at: h.at, progress });
         if self.swing == 0 {
             self.swing = 6;
         }
         if self.ticks % 4 == 0 {
-            self.sound(Sound::Dig(material), at);
+            self.sound(Sound::Block(Deed::Dig, id), at);
             self.crumbs(land.blocks(), id, h.point, 1, 0.05);
         }
         if progress >= 1.0 {
@@ -213,7 +228,8 @@ impl Sim {
         from[1] -= 0.1;
         let velocity = std::array::from_fn(|i| dir[i] * power * 3.0 + self.random.triangle() * 0.0172);
         self.arrows.push(Arrow { at: from, last: from, velocity, age: 0, stuck: false, own: true, full: power >= 1.0 });
-        self.sound(Sound::Bow, from);
+        let pitch = 1.0 / (self.random.float() * 0.4 + 1.2) + power * 0.5;
+        self.say("entity.arrow.shoot", from, 1.0, pitch);
     }
 
     /// The first press: a mob or a block that answers to being used. Returns whether one did.
@@ -243,14 +259,15 @@ impl Sim {
                 if info.kind == Kind::Gate && open == "true" && gone(property("facing"), mine) {
                     to.push(("facing", mine));
                 }
-                let material = info.material;
+                let creak = creak(&info.block, info.kind, open == "true");
                 let other = place::other(land.world(), p, id).and_then(|q| Some((q, b.alter(land.block(q[0], q[1], q[2])?, &to)?)));
                 let Some(new) = b.alter(id, &to) else { return false };
                 self.change(land, p, new);
                 if let Some((q, new)) = other {
                     self.change(land, q, new);
                 }
-                self.sound(Sound::Place(material), middle(p));
+                let pitch = 0.9 + self.random.float() * 0.1;
+                self.say(creak, middle(p), 1.0, pitch);
             }
             Kind::Table => self.window = Some(Window::new(window::Kind::Table)),
             Kind::Cutter => self.window = Some(Window::new(window::Kind::Cutter)),
@@ -262,10 +279,12 @@ impl Sim {
                 if land.info(p[0], p[1] + 1, p[2]).is_some_and(|i| i.opaque) && info.block != "barrel" {
                     return false;
                 }
+                let lid = if info.block == "barrel" { "block.barrel.open" } else { "block.chest.open" };
                 self.unlock(land, p);
                 self.stores.entry(p).or_insert_with(|| Store::new(false, 27));
                 self.window = Some(Window::new(window::Kind::Chest(p)));
-                self.sound(Sound::Place(Material::Wood), middle(p));
+                let pitch = 0.9 + self.random.float() * 0.1;
+                self.say(lid, middle(p), 0.5, pitch);
             }
             Kind::Bed => self.sleep(p),
             Kind::Cake => {
@@ -276,7 +295,7 @@ impl Sim {
                 let bites: u8 = property("bites").parse().unwrap_or(0) + 1;
                 let next = b.alter(id, &[("bites", &bites.to_string())]).filter(|_| bites < 7).unwrap_or(0);
                 self.change(land, p, next);
-                self.sound(Sound::Eat, middle(p));
+                self.sound(Sound::Named("entity.generic.eat"), middle(p));
             }
             Kind::Berry => {
                 let age: i32 = property("age").parse().unwrap_or(0);
@@ -289,7 +308,8 @@ impl Sim {
                 if let Some(t) = berries {
                     self.drop(Stack::new(t.id(), n as u8), middle(p));
                 }
-                self.sound(Sound::Break(Material::Plant), middle(p));
+                let pitch = 0.8 + self.random.float() * 0.4;
+                self.say("block.sweet_berry_bush.pick_berries", middle(p), 1.0, pitch);
             }
             _ => return false,
         }
@@ -329,7 +349,7 @@ impl Sim {
             // Puts it on, and takes off what was there.
             std::mem::swap(&mut self.inventory.armor[at], &mut self.inventory.slots[self.inventory.held]);
             let at = self.eye();
-            self.sound(Sound::Place(Material::Cloth), at);
+            self.say(dress(name), at, 1.0, 1.0);
             self.swing = 6;
             return;
         }
@@ -353,14 +373,14 @@ impl Sim {
             let clear = land.info(h.at[0], h.at[1] + 1, h.at[2]).is_none_or(|i| i.boxes.is_empty()) && h.face != 0;
             let new = place::worked(land.blocks(), id, t.item().tool).filter(|_| clear || t.item().tool == Tool::Axe);
             if let Some(new) = new {
-                let material = land.blocks().get(id).material;
                 self.change(land, h.at, new);
-                self.sound(Sound::Dig(material), middle(h.at));
+                self.say(match t.item().tool { Tool::Hoe => "item.hoe.till", Tool::Shovel => "item.shovel.flatten", _ => "item.axe.strip" }, middle(h.at), 1.0, 1.0);
                 self.swing = 6;
                 self.wear(1);
             }
         } else if name == "bone_meal" {
             if self.nourish(land, h.at, id) {
+                self.say("item.bone_meal.use", middle(h.at), 1.0, 1.0);
                 self.swing = 6;
                 self.swap("");
                 for _ in 0..8 {
@@ -376,7 +396,8 @@ impl Sim {
                 let Some(fire) = fire else { return };
                 self.change(land, beside, fire);
             }
-            self.sound(Sound::Click, middle(beside));
+            let pitch = 0.8 + self.random.float() * 0.4;
+            self.say(if name == "fire_charge" { "item.firecharge.use" } else { "item.flintandsteel.use" }, middle(beside), 1.0, pitch);
             self.swing = 6;
             if name == "fire_charge" { self.swap("") } else { self.wear(1) }
         }
@@ -388,9 +409,10 @@ impl Sim {
         let Some(h) = point(land.world(), self.eye(), dir, if self.survival { REACH } else { REACH + 0.5 }, name == "bucket") else { return };
         if name == "bucket" {
             let Some(i) = land.info(h.at[0], h.at[1], h.at[2]).filter(|i| i.fluid) else { return };
-            let full = if i.lava { "lava_bucket" } else { "water_bucket" };
+            let i_lava = i.lava;
+            let full = if i_lava { "lava_bucket" } else { "water_bucket" };
             self.change(land, h.at, 0);
-            self.sound(Sound::Splash, middle(h.at));
+            self.say(if i_lava { "item.bucket.fill_lava" } else { "item.bucket.fill" }, middle(h.at), 1.0, 1.0);
             self.swing = 6;
             self.swap(full);
             return;
@@ -401,7 +423,7 @@ impl Sim {
         let free = land.info(p[0], p[1], p[2]).is_some_and(|i| i.boxes.is_empty() && (!i.fluid || i.amount < 8 || i.falling || i.lava == (name == "water_bucket")));
         if source != 0 && free {
             self.pour(land, p, source);
-            self.sound(Sound::Splash, middle(p));
+            self.say(if name == "water_bucket" { "item.bucket.empty" } else { "item.bucket.empty_lava" }, middle(p), 1.0, 1.0);
             self.swing = 6;
             self.swap("bucket");
         }
@@ -416,19 +438,18 @@ impl Sim {
         };
         let me = self.player.pos;
         let r = WIDTH as f64 / 2.0;
-        let mine = ([me[0] - r, me[1], me[2] - r], [me[0] + r, me[1] + HEIGHT as f64, me[2] + r]);
+        let mine = ([me[0] - r, me[1], me[2] - r], [me[0] + r, me[1] + self.player.height() as f64, me[2] + r]);
         for &(p, id) in &made {
             let mobs = self.mobs.iter().map(|m| m.bounds(0.0)).any(|b| touches(p, id, [b[0], b[1], b[2]], [b[3], b[4], b[5]]));
             if mobs || touches(p, id, mine.0, mine.1) {
                 return;
             }
         }
-        let material = b.get(made[0].1).material;
         for (p, id) in made.iter().rev() {
             self.change(land, *p, *id);
         }
         // Its neighbours may reach out for it at once.
-        self.sound(Sound::Place(material), middle(made[0].0));
+        self.sound(Sound::Block(Deed::Place, made[0].1), middle(made[0].0));
         self.swing = 6;
         self.swap("");
     }
@@ -441,18 +462,18 @@ impl Sim {
         if t.name() == "shears" && m.species == Species::Sheep && !m.shorn && !m.baby() && m.alive() {
             m.shorn = true;
             let wool = land.blocks().item(SHEEP[m.color as usize % 5]).or_else(|| land.blocks().item("white_wool"));
-            self.sound(Sound::Shear, at);
+            self.say("entity.sheep.shear", at, 1.0, 1.0);
             if let Some(w) = wool {
                 let n = 1 + self.random.int(3) as u8;
                 self.drop(Stack::new(w, n), [at[0], at[1] + 1.0, at[2]]);
             }
             self.wear(1);
         } else if t.name() == "bucket" && m.species == Species::Cow && !m.baby() {
-            self.sound(Sound::Splash, at);
+            self.say("entity.cow.milk", at, 1.0, 1.0);
             self.swap("milk_bucket");
         } else if m.feed(t) {
             self.swap("");
-            self.sound(Sound::Eat, at);
+            self.sound(Sound::Named("entity.generic.eat"), at);
             for _ in 0..7 {
                 let p = [at[0] + self.random.triangle() as f64 * 0.6, at[1] + top * 0.6 + self.random.double() * 0.6, at[2] + self.random.triangle() as f64 * 0.6];
                 self.speck(Speck::Heart, p, [0.0, 0.03, 0.0], 24, 0.28);
@@ -466,6 +487,7 @@ impl Sim {
     /// Arrows on their way.
     pub(super) fn shots(&mut self, land: &mut dyn Land) {
         let me = self.player.pos;
+        let tall = self.player.height() as f64;
         let alive = !self.dead();
         let mut arrows = std::mem::take(&mut self.arrows);
         arrows.retain_mut(|a| {
@@ -477,7 +499,8 @@ impl Sim {
                 if a.own && near && alive && a.age > 6 && self.survival {
                     let Some(t) = Thing::named("arrow") else { return false };
                     if self.inventory.add(t.id(), 1) == 0 {
-                        self.sound(Sound::Pop, me);
+                        let pitch = (self.random.triangle() * 0.7 + 1.0) * 2.0;
+                        self.say("entity.item.pickup", me, 0.2, pitch);
                         return false;
                     }
                 }
@@ -497,24 +520,23 @@ impl Sim {
                     }
                     let mut events = Vec::new();
                     m.damage(damage, Some([m.at[0] - dir[0], 0.0, m.at[2] - dir[2]]), true, &mut events);
-                    self.sound(Sound::Thud, a.at);
+                    let pitch = 1.2 / (self.random.float() * 0.2 + 0.9);
+                    self.say("entity.arrow.hit", a.at, 1.0, pitch);
                     self.carry_out(land, events);
                     return false;
                 }
             } else {
                 let r = WIDTH as f64 / 2.0 + 0.3;
-                if alive && enter(a.at, dir, [me[0] - r, me[1] - 0.1, me[2] - r, me[0] + r, me[1] + HEIGHT as f64 + 0.1, me[2] + r]).is_some_and(|e| e.0 <= far) {
+                if alive && enter(a.at, dir, [me[0] - r, me[1] - 0.1, me[2] - r, me[0] + r, me[1] + tall + 0.1, me[2] + r]).is_some_and(|e| e.0 <= far) {
                     self.harm((l as f32 * 2.0).ceil(), Cause::Blow(a.at));
                     return false;
                 }
             }
             (0..3).for_each(|i| a.at[i] += dir[i] * far);
-            if let Some(h) = wall {
+            if wall.is_some() {
                 (a.stuck, a.age) = (true, 0);
-                self.sound(Sound::Thud, a.at);
-                if land.info(h.at[0], h.at[1], h.at[2]).is_some_and(|i| i.block == "target") {
-                    self.sound(Sound::Click, a.at);
-                }
+                let pitch = 1.2 / (self.random.float() * 0.2 + 0.9);
+                self.say("entity.arrow.hit", a.at, 1.0, pitch);
             }
             a.velocity = [a.velocity[0] * 0.99, a.velocity[1] * 0.99 - 0.05, a.velocity[2] * 0.99];
             a.age < 1200
@@ -587,5 +609,51 @@ impl Sim {
             _ => return Vec::new(),
         };
         vec![(name.into(), 1 + self.random.int(2) as u8)]
+    }
+}
+
+/// What a door, a gate or a trapdoor of its stuff sounds like (`BlockSetType`, `WoodType`).
+fn creak(block: &str, kind: Kind, open: bool) -> &'static str {
+    let stuff = ["iron", "copper", "bamboo", "cherry", "crimson", "warped"].iter().position(|s| block.contains(s)).map_or(0, |i| [1, 2, 3, 4, 5, 5][i]);
+    let all: [[&str; 2]; 6] = match kind {
+        Kind::Door => [
+            ["block.wooden_door.close", "block.wooden_door.open"],
+            ["block.iron_door.close", "block.iron_door.open"],
+            ["block.copper_door.close", "block.copper_door.open"],
+            ["block.bamboo_wood_door.close", "block.bamboo_wood_door.open"],
+            ["block.cherry_wood_door.close", "block.cherry_wood_door.open"],
+            ["block.nether_wood_door.close", "block.nether_wood_door.open"],
+        ],
+        Kind::Gate => [
+            ["block.fence_gate.close", "block.fence_gate.open"],
+            ["block.fence_gate.close", "block.fence_gate.open"],
+            ["block.fence_gate.close", "block.fence_gate.open"],
+            ["block.bamboo_wood_fence_gate.close", "block.bamboo_wood_fence_gate.open"],
+            ["block.cherry_wood_fence_gate.close", "block.cherry_wood_fence_gate.open"],
+            ["block.nether_wood_fence_gate.close", "block.nether_wood_fence_gate.open"],
+        ],
+        _ => [
+            ["block.wooden_trapdoor.close", "block.wooden_trapdoor.open"],
+            ["block.iron_trapdoor.close", "block.iron_trapdoor.open"],
+            ["block.copper_trapdoor.close", "block.copper_trapdoor.open"],
+            ["block.bamboo_wood_trapdoor.close", "block.bamboo_wood_trapdoor.open"],
+            ["block.cherry_wood_trapdoor.close", "block.cherry_wood_trapdoor.open"],
+            ["block.nether_wood_trapdoor.close", "block.nether_wood_trapdoor.open"],
+        ],
+    };
+    all[stuff][open as usize]
+}
+/// Putting on armor (`ArmorMaterials`).
+fn dress(item: &str) -> &'static str {
+    match item.split('_').next().unwrap_or("") {
+        "leather" => "item.armor.equip_leather",
+        "chainmail" => "item.armor.equip_chain",
+        "iron" => "item.armor.equip_iron",
+        "golden" => "item.armor.equip_gold",
+        "diamond" => "item.armor.equip_diamond",
+        "netherite" => "item.armor.equip_netherite",
+        "turtle" => "item.armor.equip_turtle",
+        "copper" => "item.armor.equip_copper",
+        _ => "item.armor.equip_generic",
     }
 }

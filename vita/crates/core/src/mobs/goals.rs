@@ -699,7 +699,7 @@ fn shoot(m: &mut Mob, cx: &mut Cx) {
     let l = d.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-6);
     let velocity = std::array::from_fn(|i| ((d[i] / l) as f32 + m.random.triangle() * 0.0172 * 6.0) * 1.6);
     cx.events.push(Event::Shoot { from, velocity });
-    cx.events.push(Event::Sound { sound: Sound::Bow, at: m.at });
+    cx.events.push(Event::Sound { sound: Sound::Named("entity.skeleton.shoot"), at: m.at, high: 1.0 });
 }
 
 /// `FleeSunGoal`: a burning skeleton looks for shade.

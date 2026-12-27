@@ -3,12 +3,12 @@
 pub mod goals;
 pub mod path;
 
-use crate::blocks::{Material, World};
+use crate::blocks::World;
 use crate::items::Thing;
 use crate::math::Vec3;
 use crate::player::sweep;
 use crate::random::Random;
-use crate::sound::Sound;
+use crate::sound::{Cry, Sound};
 use goals::{Cx, Goals};
 use path::{Costs, Path, Walker};
 
@@ -77,7 +77,8 @@ pub enum Event {
     /// `partner` rests too.
     Baby { species: Species, at: [f64; 3], color: u8, partner: u32 },
     Graze { at: [i32; 3] },
-    Sound { sound: Sound, at: [f64; 3] },
+    /// `high` is the pitch: the young have higher voices.
+    Sound { sound: Sound, at: [f64; 3], high: f32 },
 }
 
 /// The player as mobs see them.
@@ -372,9 +373,11 @@ impl Mob {
         if let Some(from) = from {
             self.knock(0.4, from[0] - self.at[0], from[2] - self.at[2]);
         }
-        let sound = if self.alive() { Sound::MobHurt(self.species) } else { Sound::MobDeath(self.species) };
-        events.push(Event::Sound { sound, at: self.at });
+        events.push(self.cry(if self.alive() { Cry::Hurt } else { Cry::Death }));
         true
+    }
+    fn cry(&self, cry: Cry) -> Event {
+        Event::Sound { sound: Sound::Mob(cry, self.species), at: self.at, high: if self.baby() && cry != Cry::Step { 1.5 } else { 1.0 } }
     }
     /// `LivingEntity.knockback`.
     pub fn knock(&mut self, power: f32, x: f64, z: f64) {
@@ -737,7 +740,7 @@ impl Mob {
             }
             Species::Puffer => {
                 if self.swell_dir > 0 && self.swell == 0 {
-                    cx.events.push(Event::Sound { sound: Sound::Fuse, at: self.at });
+                    cx.events.push(Event::Sound { sound: Sound::Named("entity.creeper.primed"), at: self.at, high: 0.5 });
                 }
                 self.swell = (self.swell + self.swell_dir).max(0);
                 if self.swell >= FUSE {
@@ -753,13 +756,13 @@ impl Mob {
     fn voice(&mut self, cx: &mut Cx) {
         if self.step > 1.6 {
             self.step = 0.0;
-            cx.events.push(Event::Sound { sound: Sound::Step(Material::Plant), at: self.at });
+            cx.events.push(self.cry(Cry::Step));
         }
         // `Mob.playAmbientSound`: likelier the longer it has been quiet.
         self.talk += 1;
         if self.random.int(1000) < self.talk && self.talk > 0 {
             self.talk = -120;
-            cx.events.push(Event::Sound { sound: Sound::MobIdle(self.species), at: self.at });
+            cx.events.push(self.cry(Cry::Idle));
         }
     }
 

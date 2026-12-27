@@ -1,13 +1,130 @@
-//! Sounds made from noise and tones by this project, and the mixer that plays them. No recordings, none of Mojang's.
+//! What there is to hear, and the mixer that plays it. Without the player's own copy of the game's sounds
+//! ([`crate::recordings`]) there are some made here from noise and tones.
 use crate::blocks::Material;
 use crate::mobs::Species;
 use crate::random::Random;
-use std::collections::HashMap;
+use crate::recordings::Deed;
+use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
+/// What happens to a mob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cry {
+    Idle,
+    Hurt,
+    Death,
+    Step,
+}
+
+/// Something to hear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sound {
+    /// Of a block's state.
+    Block(Deed, u16),
+    Mob(Cry, Species),
+    /// By the name the game has for it.
+    Named(&'static str),
+}
+
+/// One that is heard: where, how loud and how high.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Heard {
+    pub sound: Sound,
+    pub at: [f64; 3],
+    pub volume: f32,
+    pub pitch: f32,
+}
+
+impl Sound {
+    /// The game's name for it. Blocks have theirs in [`crate::recordings::Book`].
+    pub fn event(self) -> Option<&'static str> {
+        use Species::*;
+        Some(match self {
+            Sound::Block(..) => return None,
+            Sound::Named(n) => n,
+            Sound::Mob(cry, s) => {
+                let all = match s {
+                    Pig => ["entity.pig.ambient", "entity.pig.hurt", "entity.pig.death", "entity.pig.step"],
+                    Cow => ["entity.cow.ambient", "entity.cow.hurt", "entity.cow.death", "entity.cow.step"],
+                    Sheep => ["entity.sheep.ambient", "entity.sheep.hurt", "entity.sheep.death", "entity.sheep.step"],
+                    Chicken => ["entity.chicken.ambient", "entity.chicken.hurt", "entity.chicken.death", "entity.chicken.step"],
+                    Zombie => ["entity.zombie.ambient", "entity.zombie.hurt", "entity.zombie.death", "entity.zombie.step"],
+                    Skeleton => ["entity.skeleton.ambient", "entity.skeleton.hurt", "entity.skeleton.death", "entity.skeleton.step"],
+                    Spider => ["entity.spider.ambient", "entity.spider.hurt", "entity.spider.death", "entity.spider.step"],
+                    // It says nothing, and walks as softly as the ground lets it.
+                    Puffer => ["", "entity.creeper.hurt", "entity.creeper.death", ""],
+                };
+                Some(all[cry as usize]).filter(|n| !n.is_empty())?
+            }
+        })
+    }
+    /// How loud it is before the event's own volume.
+    pub fn volume(self) -> f32 {
+        match self {
+            Sound::Mob(Cry::Step, _) => 0.15,
+            Sound::Mob(_, Species::Cow) => 0.4,
+            _ => 1.0,
+        }
+    }
+    /// What stands in for it without the game's own sounds.
+    pub fn made(self, material: impl Fn(u16) -> Material) -> Option<Made> {
+        Some(match self {
+            Sound::Block(d, id) => {
+                let m = material(id);
+                match d {
+                    Deed::Break => Made::Break(m),
+                    Deed::Step | Deed::Fall => Made::Step(m),
+                    Deed::Place => Made::Place(m),
+                    Deed::Dig => Made::Dig(m),
+                }
+            }
+            Sound::Mob(Cry::Idle, s) => Made::MobIdle(s),
+            Sound::Mob(Cry::Hurt, s) => Made::MobHurt(s),
+            Sound::Mob(Cry::Death, s) => Made::MobDeath(s),
+            Sound::Mob(Cry::Step, _) => Made::Step(Material::Plant),
+            Sound::Named(n) => {
+                let has = |list: &[&str]| list.iter().any(|w| n.contains(w));
+                if n.ends_with(".explode") {
+                    Made::Explode
+                } else if has(&["primed", "extinguish"]) {
+                    Made::Fuse
+                } else if has(&["shoot"]) {
+                    Made::Bow
+                } else if has(&["arrow.hit", "_fall", "attack"]) {
+                    Made::Thud
+                } else if has(&["pickup", "burp"]) {
+                    Made::Pop
+                } else if has(&["generic.eat", "generic.drink"]) {
+                    Made::Eat
+                } else if has(&["splash", "swim", "bucket", "milk"]) {
+                    Made::Splash
+                } else if has(&["shear"]) {
+                    Made::Shear
+                } else if has(&["player.hurt", "player.death"]) {
+                    Made::Hurt
+                } else if has(&["item.break"]) {
+                    Made::Break(Material::Glass)
+                } else if has(&["door.", "gate.", "chest.", "barrel."]) {
+                    Made::Place(Material::Wood)
+                } else if has(&["click", "flintandsteel", "target"]) {
+                    Made::Click
+                } else if has(&["armor"]) {
+                    Made::Place(Material::Cloth)
+                } else if has(&["hoe.till", "shovel.flatten", "axe."]) {
+                    Made::Dig(Material::Dirt)
+                } else if has(&["sweet_berry"]) {
+                    Made::Break(Material::Plant)
+                } else {
+                    return None;
+                }
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Made {
     Dig(Material),
     Break(Material),
     Place(Material),
@@ -31,8 +148,8 @@ pub enum Sound {
 pub const RATE: f32 = 24000.0;
 pub const OUT: usize = 48000;
 
-impl Sound {
-    pub fn all() -> Vec<Sound> {
+impl Made {
+    pub fn all() -> Vec<Made> {
         use Material::*;
         let mut v = vec![Self::Hurt, Self::Explode, Self::Fuse, Self::Bow, Self::Thud, Self::Pop, Self::Eat, Self::Splash, Self::Click, Self::Shear];
         for m in [Stone, Wood, Dirt, Sand, Plant, Glass, Cloth] {
@@ -91,7 +208,7 @@ fn with(mut a: Vec<f32>, b: Vec<f32>) -> Vec<f32> {
     a
 }
 
-fn make(s: Sound) -> (Vec<f32>, f32) {
+fn make(s: Made) -> (Vec<f32>, f32) {
     let ground = |m: Material, seconds: f32, seed| match m {
         Material::Stone => burst(seconds, 700.0, 3200.0, 0.3, seed),
         Material::Wood => with(burst(seconds, 250.0, 1100.0, 0.2, seed), voice(seconds * 0.5, 190.0, 120.0, 500.0, 0.0, 0.1, seed)),
@@ -112,30 +229,30 @@ fn make(s: Sound) -> (Vec<f32>, f32) {
         Species::Puffer => with(burst(0.45 * cut, 200.0, 900.0 * high, 0.1, 10), voice(0.4 * cut, 210.0 * high, 320.0 * high, 700.0, 0.2, 0.2, 10)),
     };
     match s {
-        Sound::Dig(m) => (ground(m, 0.09, 21), 0.35),
-        Sound::Break(m) => (ground(m, 0.28, 22), 0.9),
-        Sound::Place(m) => (ground(m, 0.15, 23), 0.8),
-        Sound::Step(m) => (ground(m, 0.1, 24), 0.22),
-        Sound::MobIdle(s) => (animal(s, 1.0, 1.0), 0.5),
-        Sound::MobHurt(s) => (animal(s, 0.6, 1.35), 0.7),
-        Sound::MobDeath(s) => (animal(s, 1.2, 0.8), 0.7),
-        Sound::Hurt => (with(voice(0.22, 210.0, 130.0, 900.0, 0.0, 0.25, 31), burst(0.12, 100.0, 700.0, 0.0, 31)), 0.8),
-        Sound::Explode => (with(burst(1.6, 30.0, 420.0, 0.3, 32), burst(0.5, 200.0, 3000.0, 0.3, 33)), 1.0),
-        Sound::Fuse => (burst(1.5, 2800.0, 8000.0, 0.4, 34).into_iter().rev().collect(), 0.5),
-        Sound::Bow => (with(voice(0.18, 330.0, 150.0, 1800.0, 0.6, 0.0, 35), burst(0.12, 800.0, 3000.0, 0.0, 35)), 0.6),
-        Sound::Thud => (burst(0.1, 200.0, 1400.0, 0.0, 36), 0.7),
-        Sound::Pop => (voice(0.07, 420.0, 980.0, 3000.0, 0.0, 0.0, 37), 0.35),
-        Sound::Eat => (after(burst(0.09, 500.0, 2400.0, 0.5, 38), 0.05, burst(0.09, 400.0, 2000.0, 0.5, 39)), 0.6),
-        Sound::Splash => (burst(0.7, 500.0, 4200.0, 0.3, 40), 0.6),
-        Sound::Click => (tone(0.03, 1200.0, 1.0), 0.25),
-        Sound::Shear => (after(burst(0.06, 3000.0, 9000.0, 0.0, 41), 0.07, burst(0.07, 2500.0, 8000.0, 0.0, 42)), 0.6),
+        Made::Dig(m) => (ground(m, 0.09, 21), 0.35),
+        Made::Break(m) => (ground(m, 0.28, 22), 0.9),
+        Made::Place(m) => (ground(m, 0.15, 23), 0.8),
+        Made::Step(m) => (ground(m, 0.1, 24), 0.22),
+        Made::MobIdle(s) => (animal(s, 1.0, 1.0), 0.5),
+        Made::MobHurt(s) => (animal(s, 0.6, 1.35), 0.7),
+        Made::MobDeath(s) => (animal(s, 1.2, 0.8), 0.7),
+        Made::Hurt => (with(voice(0.22, 210.0, 130.0, 900.0, 0.0, 0.25, 31), burst(0.12, 100.0, 700.0, 0.0, 31)), 0.8),
+        Made::Explode => (with(burst(1.6, 30.0, 420.0, 0.3, 32), burst(0.5, 200.0, 3000.0, 0.3, 33)), 1.0),
+        Made::Fuse => (burst(1.5, 2800.0, 8000.0, 0.4, 34).into_iter().rev().collect(), 0.5),
+        Made::Bow => (with(voice(0.18, 330.0, 150.0, 1800.0, 0.6, 0.0, 35), burst(0.12, 800.0, 3000.0, 0.0, 35)), 0.6),
+        Made::Thud => (burst(0.1, 200.0, 1400.0, 0.0, 36), 0.7),
+        Made::Pop => (voice(0.07, 420.0, 980.0, 3000.0, 0.0, 0.0, 37), 0.35),
+        Made::Eat => (after(burst(0.09, 500.0, 2400.0, 0.5, 38), 0.05, burst(0.09, 400.0, 2000.0, 0.5, 39)), 0.6),
+        Made::Splash => (burst(0.7, 500.0, 4200.0, 0.3, 40), 0.6),
+        Made::Click => (tone(0.03, 1200.0, 1.0), 0.25),
+        Made::Shear => (after(burst(0.06, 3000.0, 9000.0, 0.0, 41), 0.07, burst(0.07, 2500.0, 8000.0, 0.0, 42)), 0.6),
     }
 }
 fn tone(seconds: f32, hz: f32, volume: f32) -> Vec<f32> {
     (0..(seconds * RATE) as usize).map(|i| (i as f32 / RATE * hz * TAU).sin() * volume * (1.0 - i as f32 / (seconds * RATE)).powi(2)).collect()
 }
 /// A sound's samples, as loud as it is meant to be whatever it was made of.
-pub fn synthesize(s: Sound) -> Vec<i16> {
+pub fn synthesize(s: Made) -> Vec<i16> {
     let (wave, volume) = make(s);
     let top = wave.iter().fold(1e-6f32, |a, v| a.max(v.abs()));
     wave.iter().map(|v| (v / top * volume * 26000.0) as i16).collect()
@@ -148,39 +265,56 @@ struct Voice {
     left: f32,
     right: f32,
 }
+/// Music as it comes from its file: left and right at a rate of its own.
+#[derive(Default)]
+pub struct Music {
+    pub samples: VecDeque<[i16; 2]>,
+    pub rate: u32,
+    pub volume: f32,
+    /// How far between two of its samples.
+    at: f32,
+}
 #[derive(Default)]
 pub struct Mixer {
-    bank: HashMap<Sound, Arc<Vec<i16>>>,
     voices: Vec<Voice>,
+    pub music: Music,
 }
-const VOICES: usize = 14;
+const VOICES: usize = 24;
 impl Mixer {
-    pub fn learn(&mut self, s: Sound, data: Vec<i16>) {
-        self.bank.insert(s, Arc::new(data));
-    }
-    /// `pan` is -1 left to 1 right. A sound not made yet is not heard.
-    pub fn play(&mut self, s: Sound, volume: f32, pan: f32, pitch: f32) {
-        let Some(data) = self.bank.get(&s).cloned() else { return };
-        if volume < 0.01 {
+    /// Plays samples of `rate` a second. `pan` is -1 left to 1 right.
+    pub fn play(&mut self, data: Arc<Vec<i16>>, rate: f32, volume: f32, pan: f32, pitch: f32) {
+        if volume < 0.005 {
             return;
         }
         if self.voices.len() >= VOICES {
             self.voices.remove(0);
         }
         let pan = pan.clamp(-0.8, 0.8);
-        self.voices.push(Voice { data, at: 0.0, step: pitch * RATE / OUT as f32, left: volume * (1.0 - pan).min(1.0), right: volume * (1.0 + pan).min(1.0) });
+        self.voices.push(Voice { data, at: 0.0, step: pitch * rate / OUT as f32, left: volume * (1.0 - pan).min(1.0), right: volume * (1.0 + pan).min(1.0) });
     }
     /// Fills interleaved left and right samples.
     pub fn mix(&mut self, out: &mut [i16]) {
+        let m = &mut self.music;
+        let step = m.rate as f32 / OUT as f32;
         for frame in out.chunks_exact_mut(2) {
             let (mut l, mut r) = (0.0f32, 0.0f32);
             for v in &mut self.voices {
                 let i = v.at as usize;
                 let Some(&a) = v.data.get(i) else { continue };
                 let b = v.data.get(i + 1).copied().unwrap_or(0);
-                let s = a as f32 + (b as f32 - a as f32) * v.at.fract();
+                let s = a as f32 + (b as f32 - a as f32) * (v.at - i as f32);
                 (l, r) = (l + s * v.left, r + s * v.right);
                 v.at += v.step;
+            }
+            if m.samples.len() > 1 {
+                let (a, b) = (m.samples[0], m.samples[1]);
+                let at = |i: usize| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * m.at) * m.volume;
+                (l, r) = (l + at(0), r + at(1));
+                m.at += step;
+                while m.at >= 1.0 {
+                    m.at -= 1.0;
+                    m.samples.pop_front();
+                }
             }
             // `as` holds the sum within the range.
             (frame[0], frame[1]) = (l as i16, r as i16);
@@ -193,18 +327,27 @@ impl Mixer {
 mod tests {
     use super::*;
     #[test]
-    fn every_sound_can_be_heard_and_ends() {
+    fn every_made_sound_can_be_heard_and_ends() {
         let mut m = Mixer::default();
-        for s in Sound::all() {
+        for s in Made::all() {
             let data = synthesize(s);
             let loud = data.iter().map(|v| v.unsigned_abs()).max().unwrap();
             assert!(loud > 4000 && data.len() > 500 && data.len() < 60000, "{s:?}: {loud}, {} samples", data.len());
-            m.learn(s, data);
         }
-        m.play(Sound::Explode, 1.0, 1.0, 1.0);
+        m.play(Arc::new(synthesize(Made::Explode)), RATE, 1.0, 1.0, 1.0);
         let mut out = vec![0; OUT * 2 * 2];
         m.mix(&mut out);
         let sum = |o: usize| out[o..].iter().step_by(2).map(|v| v.unsigned_abs() as u64).sum::<u64>();
         assert!(sum(1) > sum(0) * 2 && m.voices.is_empty());
+    }
+    #[test]
+    fn music_plays_at_its_own_speed() {
+        let mut m = Mixer::default();
+        m.music.rate = 24000;
+        m.music.volume = 0.5;
+        m.music.samples.extend((0..24000).map(|_| [1000, -2000]));
+        let mut out = vec![0; OUT * 2 / 2];
+        m.mix(&mut out);
+        assert_eq!((m.music.samples.len(), out[100], out[101]), (12000, 500, -1000));
     }
 }

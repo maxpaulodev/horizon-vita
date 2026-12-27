@@ -33,11 +33,18 @@
 //! - **Light nibble & SWAR primitives ([`nibble`], [`swar`]):** Outer-dispatched SIMD kernels for
 //!   4-bit light nibble packing/unpacking, single-pass strided section classification, and
 //!   `DataLayer` merging, backed by zero-cost safe `Swar4x16`/`Swar8x8` shift/mask/OR helpers.
+// The Vita's compiler is a nightly one; no other 32-bit ARM machine is built for.
+#![cfg_attr(
+    all(target_arch = "arm", target_feature = "neon"),
+    feature(stdarch_arm_neon_intrinsics)
+)]
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
+mod neon32;
 mod scalar;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
@@ -62,6 +69,8 @@ use std::time::Instant;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub use neon::NeonToken;
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
+pub use neon32::NeonToken;
 pub use scalar::ScalarToken;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub use wasm::Wasm128Token;
@@ -151,6 +160,8 @@ impl Isa {
             Self::Avx512F => Avx512FToken::try_new().is_some(),
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Self::Neon => NeonToken::try_new().is_some(),
+            #[cfg(all(target_arch = "arm", target_feature = "neon"))]
+            Self::Neon => true,
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             Self::Wasm128 => Wasm128Token::try_new().is_some(),
             _ => false,
@@ -757,6 +768,12 @@ pub fn dispatch_with<Op: WithSimd>(isa: Isa, op: Op) -> Op::Output {
         Isa::Neon => {
             if let Some(tok) = NeonToken::try_new() {
                 return neon::run_neon(tok, op);
+            }
+        }
+        #[cfg(all(target_arch = "arm", target_feature = "neon"))]
+        Isa::Neon => {
+            if let Some(tok) = NeonToken::try_new() {
+                return op.with_simd(tok);
             }
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]

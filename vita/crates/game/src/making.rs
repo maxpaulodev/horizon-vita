@@ -76,13 +76,17 @@ pub struct Making {
     /// Columns made, and the seconds each stage took.
     pub count: usize,
     spent: [f32; 3],
+    /// The same since the start, for the benchmark: grounds made, and the seconds for ground, furnishing and light.
+    pub grounds_made: usize,
+    pub seconds: [f32; 3],
 }
 
-const THREADS: usize = 2;
+/// One on each core a game may use: the third fills what the game itself leaves of the first.
+const THREADS: usize = 3;
 /// One for each thread to work on and one to go on with.
 const IN_FLIGHT: usize = 2 * THREADS;
 /// Columns that are worked towards at once.
-const AHEAD: usize = 10;
+const AHEAD: usize = 12;
 /// The generator goes deep where a building has many rooms.
 const STACK: usize = 1 << 20;
 
@@ -142,6 +146,8 @@ impl Making {
             stirred: true,
             count: 0,
             spent: [0.0; 3],
+            grounds_made: 0,
+            seconds: [0.0; 3],
         })
     }
 
@@ -156,6 +162,15 @@ impl Making {
         let mut made = Vec::new();
         while let Ok((done, seconds)) = self.done.try_recv() {
             self.stirred = true;
+            match &done {
+                Done::Ground(..) => {
+                    self.grounds_made += 1;
+                    self.seconds[0] += seconds;
+                }
+                Done::Furnish(..) => self.seconds[1] += seconds,
+                Done::Light(_) => self.seconds[2] += seconds,
+                _ => {}
+            }
             match done {
                 Done::Open => {
                     self.open = true;

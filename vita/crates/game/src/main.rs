@@ -2,6 +2,7 @@
 mod app;
 mod gl;
 mod hud;
+mod hear;
 mod making;
 #[cfg_attr(target_os = "vita", path = "vita.rs")]
 #[cfg_attr(not(target_os = "vita"), path = "pc.rs")]

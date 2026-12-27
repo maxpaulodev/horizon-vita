@@ -1,6 +1,7 @@
 //! What the game knows of each block beyond its looks: hardness, tools, drops, sounds and how it behaves.
 //! Worked out from the names in the world file, so an imported world plays by the same rules as the demo.
 use crate::format::{FLUID, OPAQUE, State};
+use crate::player::Feel;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -142,6 +143,7 @@ pub struct Info {
     pub opaque: bool,
     pub opacity: u8,
     pub glow: u8,
+    pub feel: Feel,
     /// Collision boxes in blocks.
     pub boxes: Vec<[f32; 6]>,
     /// The box that is aimed at.
@@ -392,6 +394,7 @@ impl Info {
             opacity: s.opacity,
             glow: s.glow,
             outline,
+            feel: feel(block),
             fluid,
             lava,
             amount: if !fluid { 0 } else if level == 0 || level >= 8 { 8 } else { 8 - level },
@@ -450,6 +453,23 @@ pub trait Land: World {
     }
 }
 
+/// `Blocks.java`: friction, speed and jump factors, bounces, and what holds one back inside.
+fn feel(block: &str) -> Feel {
+    let f = Feel::default();
+    match block {
+        "ice" | "packed_ice" | "frosted_ice" => Feel { friction: 0.98, ..f },
+        "blue_ice" => Feel { friction: 0.989, ..f },
+        "slime_block" => Feel { friction: 0.8, bounce: 1.0, ..f },
+        "honey_block" => Feel { speed: 0.4, jump: 0.5, ..f },
+        "soul_sand" => Feel { speed: 0.4, ..f },
+        "cobweb" => Feel { hold: [0.25, 0.05, 0.25], ..f },
+        "sweet_berry_bush" => Feel { hold: [0.8, 0.75, 0.8], ..f },
+        "powder_snow" => Feel { hold: [0.9, 1.5, 0.9], ..f },
+        _ if block.ends_with("_bed") => Feel { bounce: 0.66, ..f },
+        _ => f,
+    }
+}
+
 impl<T: World + ?Sized> crate::player::Ground for T {
     fn boxes(&self, x: i32, y: i32, z: i32, each: &mut dyn FnMut([f32; 6])) {
         match self.block(x, y, z) {
@@ -458,14 +478,14 @@ impl<T: World + ?Sized> crate::player::Ground for T {
             Some(id) => self.blocks().get(id).boxes.iter().for_each(|b| each(*b)),
         }
     }
-    fn is_liquid(&self, x: i32, y: i32, z: i32) -> bool {
-        self.info(x, y, z).is_some_and(|i| i.fluid)
+    fn liquid(&self, x: i32, y: i32, z: i32) -> Option<crate::player::Liquid> {
+        self.info(x, y, z).filter(|i| i.fluid).map(|i| crate::player::Liquid { lava: i.lava, amount: i.amount, falling: i.falling })
     }
     fn climbs(&self, x: i32, y: i32, z: i32) -> bool {
         self.info(x, y, z).is_some_and(|i| i.climbs)
     }
-    fn is_lava(&self, x: i32, y: i32, z: i32) -> bool {
-        self.info(x, y, z).is_some_and(|i| i.lava)
+    fn feel(&self, x: i32, y: i32, z: i32) -> Feel {
+        self.info(x, y, z).map_or(Feel::default(), |i| i.feel)
     }
 }
 

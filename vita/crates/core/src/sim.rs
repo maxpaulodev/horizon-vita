@@ -8,17 +8,19 @@ use crate::items::{self, Inventory, Stack, Thing};
 use crate::math::{self, Vec3};
 use crate::mobs::goals::Cx;
 use crate::mobs::{self, Event, Mob, Prey, Seen, Species, distance2, path};
-use crate::player::{HEIGHT, Input, Player, WIDTH, sweep};
+use crate::player::{Input, Player, WIDTH, sweep};
 use crate::random::Random;
 use crate::place;
 use crate::recipes::Recipes;
-use crate::sound::Sound;
+use crate::recordings::Deed;
+use crate::sound::{Cry, Heard, Sound};
 use crate::window::{Store, Window};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod fluids;
 mod grow;
 mod hands;
+mod hum;
 mod needs;
 
 /// What the player's hands do this tick.
@@ -135,8 +137,11 @@ pub struct Sim {
     pub stores: BTreeMap<[i32; 3], Store>,
     pub window: Option<Window>,
     pub book: Recipes,
-    pub sounds: Vec<(Sound, [f64; 3])>,
+    pub sounds: Vec<Heard>,
     pub random: Random,
+    /// Chance for what is only heard, and how eerie it has become.
+    hums: Random,
+    mood: f32,
     wait: i32,
     /// Ticks since the last blow, and what was held then.
     rested: i32,
@@ -194,6 +199,8 @@ impl Sim {
             book: Recipes::default(),
             sounds: Vec::new(),
             random: Random::new(20261226),
+            hums: Random::new(26),
+            mood: 0.0,
             wait: 0,
             rested: 100,
             was_held: (0, 0),
@@ -236,15 +243,22 @@ impl Sim {
         *self = new;
     }
     pub fn respawn(&mut self) {
-        let flying = false;
-        self.player = Player { flying, ..Player::new(self.spawn, self.player.yaw) };
+        self.player = Player::new(self.spawn, self.player.yaw);
         (self.health, self.hurt, self.air, self.calm) = (HEALTH, 0, AIR, 0);
         (self.needs, self.fire, self.eating, self.drawing) = (Needs::default(), 0, 0, 0);
         self.mobs.iter_mut().for_each(|m| m.hunting = false);
     }
+    /// Has a sound heard, a little higher or lower each time.
     fn sound(&mut self, s: Sound, at: [f64; 3]) {
-        if self.sounds.len() < 24 {
-            self.sounds.push((s, at));
+        let pitch = if let Sound::Block(..) = s { 1.0 } else { 1.0 + self.random.triangle() * 0.2 };
+        self.hear(s, at, s.volume(), pitch);
+    }
+    fn say(&mut self, name: &'static str, at: [f64; 3], volume: f32, pitch: f32) {
+        self.hear(Sound::Named(name), at, volume, pitch);
+    }
+    fn hear(&mut self, sound: Sound, at: [f64; 3], volume: f32, pitch: f32) {
+        if self.sounds.len() < 32 {
+            self.sounds.push(Heard { sound, at, volume, pitch });
         }
     }
 
@@ -258,7 +272,8 @@ impl Sim {
         self.wait = (self.wait - 1).max(0);
         self.slept = (self.slept - 1).max(0);
         self.calm += 1;
-        (self.sneaking, self.sprinting) = (input.sneak, input.sprint && input.walk[1] > 0.0);
+        self.sneaking = input.sneak;
+        let under = self.player.under;
         if !self.dead() {
             self.walk(land, input);
             self.point(land.world());
@@ -268,24 +283,34 @@ impl Sim {
         self.live(land);
         self.things(land);
         self.nature(land.world());
+        self.hum(land.world(), under);
         self.grow(land);
         self.cook(land);
     }
 
     fn walk(&mut self, land: &mut dyn Land, input: &Input) {
         let was_wet = self.player.wet;
-        let input = &Input { sprint: input.sprint && (self.needs.food > 6 || !self.survival || self.player.flying), ..*input };
+        let input = &Input { hungry: self.survival && self.needs.food <= 6, ..*input };
         self.player.tick(input, &Dyn(land.world()));
+        self.sprinting = self.player.sprinting;
         let p = &self.player;
         let at = p.pos;
-        if p.wet && !was_wet && p.velocity[1] < -0.2 {
-            self.sound(Sound::Splash, at);
+        let [x, y, z] = p.velocity;
+        let speed = (x * x * 0.2 + y * y + z * z * 0.2).sqrt();
+        let (wet, walked) = (p.wet, p.walked);
+        if wet && !was_wet {
+            // `Entity.doWaterSplashEffect`.
+            let loud = (speed * 0.2).min(1.0);
+            let pitch = 1.0 + self.random.triangle() * 0.4;
+            self.say(if loud < 0.25 { "entity.player.splash" } else { "entity.player.splash.high_speed" }, at, loud, pitch);
         }
-        if self.player.walked - self.walked > 1.7 {
-            self.walked = self.player.walked;
-            let under = at.map(|v| v.floor() as i32);
-            if let Some(i) = land.info(under[0], (at[1] - 0.2).floor() as i32, under[2]).filter(|i| !i.boxes.is_empty()) {
-                self.sounds.push((Sound::Step(i.material), at));
+        if walked - self.walked > 1.67 {
+            self.walked = walked;
+            if wet {
+                let pitch = 1.0 + self.random.triangle() * 0.4;
+                self.say("entity.player.swim", at, (speed * 0.35).min(1.0), pitch);
+            } else if let Some(id) = trodden(land.world(), at) {
+                self.sound(Sound::Block(Deed::Step, id), at);
             }
         }
         self.suffer(land);
@@ -313,10 +338,10 @@ impl Sim {
         if info.fluid || (info.hardness < 0.0 && self.survival) {
             return;
         }
-        let (material, log) = (info.material, info.block.ends_with("_log") || info.block.ends_with("_wood"));
+        let log = info.block.ends_with("_log") || info.block.ends_with("_wood");
         let at = middle(p);
         self.crumbs(land.blocks(), id, at, 14, 0.12);
-        self.sound(Sound::Break(material), at);
+        self.sound(Sound::Block(Deed::Break, id), at);
         self.change(land, p, 0);
         if log {
             self.bare_around(land.world(), p);
@@ -501,8 +526,6 @@ impl Sim {
             let p = [f.at[0].floor() as i32, (f.at[1] + 0.01).floor() as i32, f.at[2].floor() as i32];
             if land.info(p[0], p[1], p[2]).is_some_and(|i| i.gives_way || (i.boxes.is_empty() && !i.fluid)) {
                 self.change(land, p, f.id);
-                let m = land.blocks().get(f.id).material;
-                self.sound(Sound::Place(m), f.at);
             } else {
                 self.drop(Stack::new(f.id, 1), f.at);
             }
@@ -588,24 +611,27 @@ impl Sim {
                     let (grass, dirt) = (land.blocks().grass, land.blocks().dirt);
                     if land.block(at[0], at[1], at[2]) == Some(grass) {
                         self.crumbs(land.blocks(), grass, [at[0] as f64 + 0.5, at[1] as f64 + 1.0, at[2] as f64 + 0.5], 8, 0.08);
-                        self.sound(Sound::Break(Material::Plant), middle(at));
+                        self.sound(Sound::Block(Deed::Break, grass), middle(at));
                         self.change(land, at, dirt);
                     }
                 }
-                Event::Sound { sound: Sound::Step(_), at } => {
-                    let u = at.map(|v| v.floor() as i32);
-                    if let Some(m) = land.info(u[0], (at[1] - 0.2).floor() as i32, u[2]).filter(|i| !i.boxes.is_empty()).map(|i| i.material) {
-                        self.sound(Sound::Step(m), at);
+                Event::Sound { sound: Sound::Mob(Cry::Step, Species::Puffer), at, .. } => {
+                    if let Some(id) = trodden(land.world(), at) {
+                        self.sound(Sound::Block(Deed::Step, id), at);
                     }
                 }
-                Event::Sound { sound, at } => self.sound(sound, at),
+                Event::Sound { sound, at, high } => {
+                    let pitch = high + self.random.triangle() * 0.2;
+                    self.hear(sound, at, sound.volume(), pitch);
+                }
             }
         }
     }
 
     /// `Explosion`: rays from the middle, each spent on the blocks it passes.
     pub fn explode(&mut self, land: &mut dyn Land, at: [f64; 3], power: f32) {
-        self.sound(Sound::Explode, at);
+        let pitch = (1.0 + self.random.triangle() * 0.2) * 0.7;
+        self.say("entity.generic.explode", at, 4.0, pitch);
         let from = [at[0], at[1] + 0.5, at[2]];
         let mut broken = std::collections::HashSet::new();
         for i in 0..16 {
@@ -688,7 +714,8 @@ impl Sim {
             d.stack.count > 0 && d.age < 6000
         });
         if popped > 0 {
-            self.sound(Sound::Pop, me);
+            let pitch = (self.random.triangle() * 0.7 + 1.0) * 2.0;
+            self.say("entity.item.pickup", me, 0.2, pitch);
         }
         self.shots(land);
         let w = land.world();
@@ -871,20 +898,32 @@ impl Sim {
     }
 }
 
+/// The block that sounds under a step: what lies thinly on the ground, or the ground.
+fn trodden(w: &dyn World, at: [f64; 3]) -> Option<u16> {
+    let [x, y, z] = at.map(|v| v.floor() as i32);
+    let low = (at[1] - 0.2).floor() as i32;
+    let cover = |id: &u16| {
+        let i = w.blocks().get(*id);
+        i.kind == Kind::Carpet || matches!(i.block.as_str(), "snow" | "powder_snow" | "leaf_litter" | "lily_pad" | "vine" | "glow_lichen" | "sculk_vein" | "wildflowers" | "pink_petals")
+    };
+    let above = w.block(x, if low < y { y } else { low + 1 }, z).filter(cover);
+    above.or_else(|| w.block(x, low, z).filter(|&id| !w.blocks().get(id).boxes.is_empty()))
+}
+
 /// `&dyn World` where a sized one is asked for.
 struct Dyn<'a>(&'a dyn World);
 impl crate::player::Ground for Dyn<'_> {
     fn boxes(&self, x: i32, y: i32, z: i32, each: &mut dyn FnMut([f32; 6])) {
         self.0.boxes(x, y, z, each)
     }
-    fn is_liquid(&self, x: i32, y: i32, z: i32) -> bool {
-        self.0.is_liquid(x, y, z)
+    fn liquid(&self, x: i32, y: i32, z: i32) -> Option<crate::player::Liquid> {
+        self.0.liquid(x, y, z)
     }
     fn climbs(&self, x: i32, y: i32, z: i32) -> bool {
         self.0.climbs(x, y, z)
     }
-    fn is_lava(&self, x: i32, y: i32, z: i32) -> bool {
-        self.0.is_lava(x, y, z)
+    fn feel(&self, x: i32, y: i32, z: i32) -> crate::player::Feel {
+        self.0.feel(x, y, z)
     }
 }
 
@@ -913,7 +952,7 @@ mod tests {
     use super::*;
     use crate::blocks::tests::Field;
 
-    const STILL: Input = Input { walk: [0.0; 2], jump: false, sneak: false, sprint: false };
+    const STILL: Input = Input { walk: [0.0; 2], jump: false, sneak: false, sprint: false, hungry: false };
     /// On the grass at the origin, looking down at a block in front.
     fn sim(survival: bool) -> (Sim, Field) {
         let mut s = Sim::new([0.5, 64.0, 0.5], 0.0);

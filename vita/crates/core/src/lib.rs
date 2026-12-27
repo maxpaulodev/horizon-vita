@@ -19,6 +19,7 @@ pub mod place;
 pub mod recipes;
 pub mod player;
 pub mod random;
+pub mod recordings;
 pub mod sim;
 pub mod sound;
 pub mod window;

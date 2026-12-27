@@ -1,6 +1,7 @@
 //! The game around the rules: buttons, screens, the camera, what is drawn of all that moves, saving and the benchmark.
 //! The same on the console and in the PC preview.
 use crate::hud::{self, YELLOW};
+use crate::hear::Speaker;
 use crate::making::Recipe;
 use crate::platform::{self, Pad};
 use crate::render::{Renderer, Scene, Stats};
@@ -21,7 +22,7 @@ use horizon_vita_core::pack::{self, Pack, View, Where};
 use horizon_vita_core::player::{Input, TICK};
 use horizon_vita_core::recipes::Recipes;
 use horizon_vita_core::sim::{Act, Sim, Speck};
-use horizon_vita_core::sound::{Mixer, Sound};
+use horizon_vita_core::sound::{Heard, Mixer, Sound};
 use horizon_vita_core::window::{self, Window};
 use std::sync::{Arc, Mutex};
 
@@ -56,11 +57,12 @@ pub enum Entry {
     Wild,
     Bright,
     Volume,
+    Music,
     Numbers,
     Help,
     Bench,
 }
-pub const MENU: [Entry; 12] = [Entry::Resume, Entry::Mode, Entry::Fresh, Entry::Distance, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Bright, Entry::Volume, Entry::Numbers, Entry::Help, Entry::Bench];
+pub const MENU: [Entry; 13] = [Entry::Resume, Entry::Mode, Entry::Fresh, Entry::Distance, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Bright, Entry::Volume, Entry::Music, Entry::Numbers, Entry::Help, Entry::Bench];
 
 pub struct App {
     pub header: Arc<Header>,
@@ -87,12 +89,15 @@ pub struct App {
     since_ahead: f32,
     ahead: bool,
     sprint: bool,
-    crouch: f32,
+    /// How much wider than usual the view is.
+    wide: f32,
     sway: Sway,
     pub volume: u8,
     /// Minecraft's brightness, in tenths.
     pub bright: u8,
-    mixer: Arc<Mutex<Mixer>>,
+    speaker: Speaker,
+    /// How loud music is, 0 to 10.
+    pub music: u8,
     since_save: f32,
     /// Seconds this frame's ticks took.
     pub ticking: f32,
@@ -129,8 +134,8 @@ const FAR_OUT: f64 = 200_000.0;
 pub struct Bench {
     pub scene: usize,
     time: f32,
-    /// Columns made before the scene.
-    made: usize,
+    /// What was made before the scene.
+    made: (usize, usize, [f32; 3]),
     start: [f64; 3],
     /// Frame time, what the last one took to prepare, what its ticks took, and what was drawn.
     frames: Vec<(f32, f32, f32, Stats)>,
@@ -192,6 +197,7 @@ impl App {
         platform::log(&format!("world {path}: {}x{} columns, {} states, {} items, {} recipes", header.size_x, header.size_z, header.states.len(), blocks.items.len(), sim.book.craft.len()));
         let mixer = Arc::new(Mutex::new(Mixer::default()));
         platform::sound(mixer.clone());
+        let speaker = Speaker::new(mixer, &platform::folder(), sim.time as u64 ^ sim.player.pos[0].to_bits());
         let mut app = Self {
             header,
             models,
@@ -214,11 +220,12 @@ impl App {
             since_ahead: 9.0,
             ahead: false,
             sprint: false,
-            crouch: 0.0,
+            wide: 1.0,
             sway: Sway::default(),
             volume: 7,
             bright: 5,
-            mixer,
+            speaker,
+            music: 5,
             since_save: 0.0,
             ticking: 0.0,
             meter: Meter::default(),
@@ -236,6 +243,7 @@ impl App {
             match key {
                 "radius" => self.radius = v.clamp(MIN_RADIUS, MAX_RADIUS),
                 "volume" => self.volume = v.clamp(0, 10) as u8,
+                "music" => self.music = v.clamp(0, 10) as u8,
                 "bright" => self.bright = v.clamp(0, 10) as u8,
                 "numbers" => self.numbers = v != 0,
                 _ => {}
@@ -243,7 +251,7 @@ impl App {
         }
     }
     fn save_settings(&self) {
-        let text = format!("radius {}\nvolume {}\nbright {}\nnumbers {}\n", self.radius, self.volume, self.bright, self.numbers as u8);
+        let text = format!("radius {}\nvolume {}\nmusic {}\nbright {}\nnumbers {}\n", self.radius, self.volume, self.music, self.bright, self.numbers as u8);
         if let Err(e) = std::fs::write(format!("{}/{SETTINGS}", platform::folder()), text) {
             platform::log(&format!("settings not saved: {e}"));
         }
@@ -281,13 +289,13 @@ impl App {
                 self.save();
             }
         }
-        self.play_sounds();
+        self.play_sounds(dt);
         let part = if self.bench.as_ref().is_some_and(|b| b.scene < 3) { 1.0 } else { self.lag / TICK };
-        let mut eye = self.sim.player.eye(part);
-        // One bends down smoothly, and the steps show a little.
-        let crouched = pad.circle && self.screen == Screen::Play && !self.sim.player.flying;
-        self.crouch += ((crouched as i32 as f32) - self.crouch) * (step * 14.0).min(1.0);
-        eye[1] -= self.crouch as f64 * 0.3;
+        let eye = self.sim.player.eye(part);
+        // `AbstractClientPlayer.getFieldOfViewModifier`: running and flying widen the view.
+        let p = &self.sim.player;
+        let wide = if self.bench.is_some() { 1.0 } else { (1.0 + p.flying as i32 as f32 * 0.1) * if p.sprinting { 1.15 } else { 1.0 } };
+        self.wide += (wide - self.wide) * (step * 14.0).min(1.0);
         let [x, y, z] = eye.map(|v| v.floor() as i32);
         let under_water = self.stream.info(x, y, z).is_some_and(|i| i.fluid && !i.lava);
         let time = if self.bench.is_some() { 6000.0 } else { self.sim.time as f32 };
@@ -296,7 +304,7 @@ impl App {
         let still = self.bench.is_some() || self.sim.player.flying;
         let sway = if still { math::moved([0.0; 3]) } else { self.sway.view(part) };
         let p = &self.sim.player;
-        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, bright: self.bright as f32 / 10.0, time, under_water, sway };
+        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, bright: self.bright as f32 / 10.0, time, under_water, sway, wide: self.wide };
         let stats = self.render.draw(&scene);
         for (at, sections) in self.render.wanted.drain(..) {
             self.stream.fetch(at, sections);
@@ -491,12 +499,14 @@ impl App {
             }
             Entry::Bright => self.bright = if press && self.bright == 10 { 0 } else { (self.bright as i32 + step).clamp(0, 10) as u8 },
             Entry::Volume => self.volume = if press && self.volume == 10 { 0 } else { (self.volume as i32 + step).clamp(0, 10) as u8 },
+            Entry::Music => self.music = if press && self.music == 10 { 0 } else { (self.music as i32 + step).clamp(0, 10) as u8 },
             Entry::Numbers => self.numbers = !self.numbers,
             Entry::Help if press => self.screen = Screen::Help,
             Entry::Bench if press => self.start_bench(),
             _ => {}
         }
-        if matches!(e, Entry::Distance | Entry::Bright | Entry::Volume | Entry::Numbers) {
+        self.click();
+        if matches!(e, Entry::Distance | Entry::Bright | Entry::Volume | Entry::Music | Entry::Numbers) {
             self.save_settings();
         }
     }
@@ -519,7 +529,7 @@ impl App {
         // One walks slowly while eating or with a bow drawn.
         let busy = self.sim.eating > 0 || self.sim.drawing > 0;
         let slow = if busy { 0.2 } else { 1.0 };
-        let input = if playing { Input { walk: [pad.walk[0] * slow, -pad.walk[1] * slow], jump: pad.cross, sneak: pad.circle, sprint: self.sprint && !pad.circle && !busy } } else { Input::default() };
+        let input = if playing { Input { walk: [pad.walk[0] * slow, -pad.walk[1] * slow], jump: pad.cross, sneak: pad.circle, sprint: self.sprint && !busy, hungry: false } } else { Input::default() };
         while self.lag >= TICK {
             self.lag -= TICK;
             let act = self.act;
@@ -545,23 +555,21 @@ impl App {
         }
     }
 
-    fn play_sounds(&mut self) {
+    /// A button of the menus.
+    fn click(&mut self) {
+        let at = self.sim.eye();
+        self.sim.sounds.push(Heard { sound: Sound::Named("ui.button.click"), at, volume: 0.25, pitch: 1.0 });
+    }
+    fn play_sounds(&mut self, dt: f32) {
         let sounds = std::mem::take(&mut self.sim.sounds);
-        if sounds.is_empty() || self.volume == 0 {
+        self.speaker.tick(dt, if self.bench.is_some() { 0.0 } else { self.music as f32 / 10.0 });
+        if self.volume == 0 {
             return;
         }
-        // The audio thread holds the mixer for a moment at a time.
-        let Ok(mut mixer) = self.mixer.lock() else { return };
-        let ear = self.sim.eye();
-        let (sin, cos) = self.sim.player.yaw.sin_cos();
-        for (s, at) in sounds {
-            let d: Vec3 = std::array::from_fn(|i| (at[i] - ear[i]) as f32);
-            let far = math::dot(d, d).sqrt();
-            let reach = if s == Sound::Explode { 64.0 } else { 18.0 };
-            let loud = (1.0 - far / reach).max(0.0) * self.volume as f32 / 10.0;
-            let pan = (-d[0] * cos - d[2] * sin) / far.max(2.0);
-            let pitch = 0.9 + self.sim.random.float() * 0.2;
-            mixer.play(s, loud, pan, pitch);
+        let (ear, yaw) = (self.sim.eye(), self.sim.player.yaw);
+        for h in sounds {
+            let off = std::array::from_fn(|i| (h.at[i] - ear[i]) as f32);
+            self.speaker.play(&h, &self.blocks, off, yaw, self.volume as f32 / 10.0);
         }
     }
 
@@ -750,7 +758,7 @@ impl App {
         // Mobs hunt, but nothing they do lasts.
         (sim.survival, sim.wild, sim.clock_runs, sim.still, sim.player.flying) = (true, false, false, true, true);
         let before = std::mem::replace(&mut self.sim, sim);
-        self.bench = Some(Bench { scene: 0, time: 0.0, made: 0, start, frames: Vec::new(), csv: "scene,frame_ms,cpu_ms,tick_ms,sections,draws,quads\n".into(), before });
+        self.bench = Some(Bench { scene: 0, time: 0.0, made: Default::default(), start, frames: Vec::new(), csv: "scene,frame_ms,cpu_ms,tick_ms,sections,draws,quads\n".into(), before });
         platform::vsync(false);
     }
 
@@ -781,8 +789,9 @@ impl App {
             }
             _ => {
                 self.stream.keep = false;
-                p.pos = [start[0] + FAR_OUT + t as f64 * 8.0, 120.0, start[2]];
-                (p.yaw, p.pitch) = (-std::f32::consts::FRAC_PI_2, 0.4);
+                // Standing still, as it is about how fast the land comes.
+                p.pos = [start[0] + FAR_OUT, 130.0, start[2]];
+                (p.yaw, p.pitch) = (t * 0.2, 0.6);
             }
         }
         p.last = p.pos;
@@ -827,10 +836,16 @@ impl App {
         platform::log(&line);
         self.report.push(line);
         if b.scene == 4 {
-            let n = self.stream.made() - b.made;
-            let line = format!("{n} columns of new land, {:.1} a second", n as f32 / MAKING_TIME);
-            platform::log(&line);
-            self.report.push(line);
+            let ((n, grounds, s), old) = (self.stream.made(), b.made);
+            let (n, grounds) = (n - old.0, grounds - old.1);
+            let each = |i: usize, n: usize| (s[i] - old.2[i]) * 1000.0 / n.max(1) as f32;
+            for line in [
+                format!("{n} columns of new land in {MAKING_TIME:.0} s, {grounds} grounds"),
+                format!("ground {:.0} ms, furnishing {:.0} ms, light {:.0} ms", each(0, grounds), each(1, n), each(2, n)),
+            ] {
+                platform::log(&line);
+                self.report.push(line);
+            }
         }
         (b.scene, b.time, b.made) = (b.scene + 1, 0.0, self.stream.made());
         b.frames.clear();
@@ -841,7 +856,7 @@ impl App {
     }
 
     fn end_bench(&mut self, finished: bool) {
-        let Some(b) = self.bench.take() else { return };
+        let Some(mut b) = self.bench.take() else { return };
         self.sim = b.before;
         self.lag = 0.0;
         self.stream.keep = true;
@@ -851,6 +866,9 @@ impl App {
             return;
         }
         let name = format!("bench-r{}.csv", self.radius);
+        // The summary goes along with the frames.
+        self.report.push(platform::gpu().into());
+        self.report.iter().for_each(|l| b.csv += &format!("# {l}\n"));
         let saved = match platform::save(&name, b.csv.as_bytes()) {
             Ok(path) => format!("Saved {path}"),
             Err(e) => format!("Not saved: {e}"),

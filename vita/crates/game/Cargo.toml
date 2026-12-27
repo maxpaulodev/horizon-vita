@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 horizon-vita-core = { path = "../core" }
 horizon-vita-land = { path = "../land" }
+horizon-vita-ogg = { path = "../ogg" }
 
 [target.'cfg(target_os = "vita")'.dependencies]
 vita-newlib-shims = "0.3.1"
