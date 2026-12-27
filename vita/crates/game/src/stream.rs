@@ -471,6 +471,13 @@ impl World for Stream {
         let c = self.column(p[0] >> 4, p[2] >> 4)?;
         c.built.iter().find(|b| (0..3).all(|i| (b.lo[i]..=b.hi[i]).contains(&p[i]))).map(|b| b.what.as_str())
     }
+    fn treasure(&self, p: [i32; 3]) -> Option<[i32; 3]> {
+        const FAR: i32 = 12;
+        let c = [p[0] >> 4, p[2] >> 4];
+        let all = (-FAR..=FAR).flat_map(|z| (-FAR..=FAR).map(move |x| (c[0] + x, c[1] + z))).filter_map(|(x, z)| self.column(x, z));
+        let sunk = all.flat_map(|c| &c.built).filter(|b| b.what.starts_with("shipwreck") || b.what.starts_with("ocean_ruin"));
+        sunk.map(|b| [(b.lo[0] + b.hi[0]) / 2, p[1], (b.lo[2] + b.hi[2]) / 2]).min_by_key(|t| (t[0] - p[0]).pow(2) + (t[2] - p[2]).pow(2))
+    }
     fn dwellers(&self, x: i32, z: i32) -> &[format::Dweller] {
         self.column(x, z).map_or(&[], |c| &c.dwellers)
     }

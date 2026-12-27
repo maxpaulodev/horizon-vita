@@ -1,5 +1,5 @@
 //! What only some do, tick by tick: `Mob.aiStep` and `customServerAiStep` of each, and how they come into the world.
-use super::goals::Cx;
+use super::goals::{Cx, disturb, enrage};
 use crate::blocks::Kind;
 use super::path;
 use super::{Dust, Event, Goes, Ill, Mob, Species, Who, distance2, flag, wrap};
@@ -98,7 +98,6 @@ impl Place<'_> {
 pub fn finish(m: &mut Mob, place: &Place, first: Option<&Mob>) {
     use Species as S;
     let mut r = m.random.clone();
-    let pick = |r: &mut Random, list: &[u8]| list[r.int(list.len() as i32) as usize];
     match m.species {
         S::Pig | S::Cow | S::Chicken => m.look = place.climate(),
         S::Frog => m.look = place.climate(),
@@ -128,8 +127,17 @@ pub fn finish(m: &mut Mob, place: &Place, first: Option<&Mob>) {
             m.look = first.map_or_else(|| r.int(7) as u8, |f| f.look);
             m.color = r.int(5) as u8;
         }
-        S::Llama | S::TraderLlama => m.look = first.map_or_else(|| r.int(4) as u8, |f| f.look),
-        S::Goat => m.set(flag::SCREAMS, r.int(50) == 0),
+        S::Llama | S::TraderLlama => {
+            m.look = first.map_or_else(|| r.int(4) as u8, |f| f.look);
+            // `setRandomStrength`.
+            m.size = 1 + if r.float() < 0.04 { r.int(5) } else { r.int(3) };
+        }
+        S::Goat => {
+            m.set(flag::SCREAMS, r.int(50) == 0);
+            if !m.baby() && r.float() < 0.1 {
+                m.set(if r.int(2) == 0 { flag::LEFT_LOST } else { flag::RIGHT_LOST }, true);
+            }
+        }
         S::Panda => {
             // `Panda.Gene.getRandom`; the two rare ones only show when both genes are theirs.
             let gene = |r: &mut Random| match r.int(16) {
@@ -184,8 +192,10 @@ pub fn finish(m: &mut Mob, place: &Place, first: Option<&Mob>) {
                 (m.look, m.color, m.second) = (r.int(12) as u8, r.int(16) as u8, r.int(16) as u8);
             }
         }
-        S::Turtle => m.home = Some(m.at.map(|v| v.floor() as i32)),
-        S::ZombieNautilus => m.look = (place.biome == "warm_ocean") as u8,
+        S::Turtle | S::ElderGuardian => m.home = Some(m.at.map(|v| v.floor() as i32)),
+        S::Phantom => m.home = Some([m.at[0].floor() as i32, m.at[1].floor() as i32 + 5, m.at[2].floor() as i32]),
+        S::Nautilus | S::ZombieNautilus => m.count[0] = 2400 + r.int(1201),
+        S::Camel => m.count[4] = -52,
         S::Villager | S::ZombieVillager => {
             m.look = match place.biome {
                 "desert" | "badlands" | "eroded_badlands" | "wooded_badlands" => 1,
@@ -211,9 +221,27 @@ pub fn finish(m: &mut Mob, place: &Place, first: Option<&Mob>) {
         S::Frostbite => m.set(flag::DANCE, r.int(4) == 0),
         _ => {}
     }
-    if m.species == S::Fox && r.float() < 0.2 {
-        m.held = Thing::named(pick(&mut r, &[0, 0, 0, 0, 1, 1, 2, 2, 3, 4]).pipe(|i| ["egg", "rabbit_foot", "rabbit_hide", "wheat", "feather"][i as usize]));
+    if m.species == S::ZombieNautilus {
+        m.look = (place.biome == "warm_ocean") as u8;
     }
+    // `Zombie.populateDefaultEquipmentSlots`: one in a hundred is armed.
+    if matches!(m.species, S::Zombie | S::Husk | S::ZombieVillager) && r.float() < 0.01 {
+        m.held = Thing::named(["iron_sword", "iron_spear", "iron_shovel"][r.int(6).min(2) as usize]);
+        m.might += m.held.map_or(0.0, |t| t.item().damage - 1.0).max(0.0);
+    }
+    if m.species == S::Fox && r.float() < 0.2 {
+        let odds = r.float();
+        m.held = Thing::named(match odds {
+            ..0.05 => "emerald",
+            ..0.2 => "egg",
+            ..0.4 => if r.int(2) == 0 { "rabbit_foot" } else { "rabbit_hide" },
+            ..0.6 => "wheat",
+            ..0.8 => "leather",
+            _ => "feather",
+        });
+    }
+    // `Mob.finalizeSpawn`: some see farther than others.
+    m.range = m.kind().range * (1.0 + r.triangle() * 0.114_85);
     // One in twenty of the walking dead is a child.
     if matches!(m.species, S::Zombie | S::Husk | S::Drowned | S::Frostbite | S::ZombieVillager) && r.float() < 0.05 {
         m.growth = i32::MIN / 2;
@@ -221,13 +249,6 @@ pub fn finish(m: &mut Mob, place: &Place, first: Option<&Mob>) {
     m.health = m.most;
     m.random = r;
 }
-trait Pipe: Sized {
-    fn pipe<T>(self, f: impl FnOnce(Self) -> T) -> T {
-        f(self)
-    }
-}
-impl Pipe for u8 {}
-
 /// Whether two of them can have young: tame ones only, of those that are tamed.
 pub(super) fn breeds(m: &Mob) -> bool {
     use Species as S;
@@ -244,8 +265,10 @@ pub(super) fn quiet(m: &Mob) -> bool {
         Species::Bat => m.random.clone().int(4) != 0,
         Species::Fox | Species::Villager => m.is(flag::SLEEP),
         Species::Cat => false,
-        Species::Armadillo => m.is(flag::SHELL),
-        Species::Creaking => !m.is(flag::ANGRY),
+        Species::Armadillo => m.is(flag::POSE),
+        Species::Creaking => m.is(flag::ANGRY),
+        // Neither while it roars nor in the ground.
+        Species::Warden => m.count[3] > 0 || m.clock[4] != i32::MIN || m.clock[2] != i32::MIN,
         _ => false,
     }
 }
@@ -254,27 +277,60 @@ pub(super) fn struck(m: &mut Mob, amount: f32, by: Option<Who>, events: &mut Vec
     use Species as S;
     match m.species {
         S::Bat => m.set(flag::REST, false),
-        S::Armadillo if m.is(flag::SHELL) => return Some(((amount - 1.0) / 2.0).max(0.0)),
+        S::Armadillo if m.is(flag::POSE) => return Some(((amount - 1.0) / 2.0).max(0.0)),
+        // The one it likes cannot hurt it.
+        S::Allay if by == Some(Who::Player) && m.is(flag::TAME) => return None,
+        S::Warden if m.count[3] > 0 || m.clock[2] != i32::MIN => return None,
+        S::Warden => if let Some(who) = by {
+            enrage(m, who, 100);
+            m.foe = m.foe.or(Some(who));
+        },
+        S::Camel => {
+            m.set(flag::SIT, false);
+            m.count[4] = m.age - 52;
+            m.play(0, false);
+            m.play(1, false);
+        }
+        S::IronGolem => {
+            // `Crackiness`: it cracks at three quarters, a half and a quarter.
+            let worn = |h: f32| [0.75, 0.5, 0.25].iter().filter(|p| h / m.most < **p).count();
+            if worn(m.health - amount) != worn(m.health) {
+                m.say("entity.iron_golem.damage", events);
+            }
+        }
         S::Axolotl if by.is_some() && m.wet && amount < m.health && m.random.int(3) == 0 && (m.random.int(3) < amount as i32 || m.health / m.most < 0.5) => m.count[0] = 200,
         S::Squid | S::GlowSquid => {
-            if m.wet {
-                events.push(Event::Dust { dust: if m.species == S::Squid { Dust::Ink } else { Dust::GlowInk }, at: m.eye(), spread: 0.4, count: 12 });
+            if by.is_some() {
+                events.push(Event::Dust { dust: if m.species == S::Squid { Dust::Ink } else { Dust::GlowInk }, at: m.eye(), spread: 0.4, count: 30 });
                 m.say(if m.species == S::Squid { "entity.squid.squirt" } else { "entity.glow_squid.squirt" }, events);
             }
+            // A glow squid goes dark for five seconds.
             m.count[0] = 100;
         }
         S::Creaking if by.is_some() && m.home.is_some() => {
             // Only its heart can be hurt.
+            if m.count[1] > 0 {
+                return None;
+            }
             m.count[1] = 8;
             m.hurt = 10;
             m.say("entity.creaking.sway", events);
             return None;
         }
         S::Creaking if by.is_none() && m.home.is_some() => return None,
-        S::Panda => m.count[2] = if by == Some(Who::Player) { 32 } else { 0 },
-        S::Villager => m.count[2] = 40,
-        S::Silverfish if by.is_some() => m.count[0] = 20,
-        S::Wolf | S::Cat | S::Parrot | S::Fox => m.set(flag::SIT, false),
+        S::Villager => {
+            if m.is(flag::SLEEP) {
+                m.set(flag::SLEEP, false);
+                m.at[1] += 0.3;
+            }
+            if by == Some(Who::Player) {
+                m.count[5] += 25;
+                events.push(Event::Dust { dust: Dust::Angry, at: [m.at[0], m.at[1] + 1.8, m.at[2]], spread: 0.4, count: 5 });
+            }
+        }
+        S::Silverfish if by.is_some() && m.count[0] == 0 => m.count[0] = 10,
+        S::Wolf | S::Cat | S::Parrot | S::Panda => m.set(flag::SIT, false),
+        S::Horse | S::Donkey | S::Mule | S::SkeletonHorse | S::ZombieHorse if m.random.int(3) == 0 => m.count[1] = 20,
         S::Vex if by.is_none() => return None,
         _ => {}
     }
@@ -372,8 +428,20 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
                     cx.events.push(Event::Drop { name: ["egg", "brown_egg", "blue_egg"][m.look.min(2) as usize], count: 1, at: m.at });
                 }
             }
+            // `Parrot.imitateNearbyMobs`.
+            if m.species == S::Parrot && m.random.int(800) == 0 {
+                let known: Vec<&'static str> = cx.others.iter().filter(|o| distance2(o.at, m.at) < 400.0).filter_map(|o| imitation(o.species)).collect();
+                if !known.is_empty() {
+                    let name = known[m.random.int(known.len() as i32) as usize];
+                    m.say(name, cx.events);
+                }
+            }
         }
         S::Creeper => {
+            // Lit by the player it cannot stop any more.
+            if m.count[0] > 0 {
+                m.swell_dir = 1;
+            }
             if m.swell_dir > 0 && m.swell == 0 {
                 cx.events.push(Event::Sound { sound: Sound::Named("entity.creeper.primed"), at: m.at, high: 0.5 });
             }
@@ -401,7 +469,14 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
                     m.say("entity.puffer_fish.blow_out", cx.events);
                 }
             }
+            // `Pufferfish.aiStep`: it stings whoever it frightens and touches.
             if m.size > 0 && m.age % 10 == 0 {
+                let r = m.width() as f64 / 2.0 + 0.3;
+                let touched: Vec<u32> = cx.others.iter().filter(|o| super::goals::frightens(o.species) && (o.at[0] - m.at[0]).abs() < r + o.width as f64 / 2.0 && (o.at[2] - m.at[2]).abs() < r + o.width as f64 / 2.0 && o.at[1] < m.at[1] + 1.0 && o.at[1] + o.height as f64 > m.at[1] - 0.3).map(|o| o.id).collect();
+                for id in touched {
+                    cx.events.push(Event::Hurt { who: Who::Mob(id), damage: 1.0 + m.size as f32, from: m.at, by: m.id, ill: Some(Ill::Poison(60 * m.size)), push: 0.0 });
+                    m.say("entity.puffer_fish.sting", cx.events);
+                }
                 let p = cx.player;
                 let near = |at: [f64; 3], w: f64| (m.at[0] - at[0]).abs() < 0.45 + w && (m.at[2] - at[2]).abs() < 0.45 + w && (m.at[1] - at[1]).abs() < 1.4;
                 if p.alive && p.hunted && near(p.at, 0.3) {
@@ -425,7 +500,7 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
                 m.yaw = m.head_yaw;
                 m.body_yaw = m.yaw;
             }
-            if m.species == S::ElderGuardian && m.age % 1200 == 0 && cx.player.hunted && distance2(m.at, cx.player.at) < 2500.0 {
+            if m.species == S::ElderGuardian && (m.age + m.id as i32) % 1200 == 0 && cx.player.hunted && distance2(m.at, cx.player.at) < 2500.0 {
                 cx.events.push(Event::Hurt { who: Who::Player, damage: 0.0, from: m.at, by: m.id, ill: Some(Ill::Fatigue(6000)), push: 0.0 });
                 m.say("entity.elder_guardian.curse", cx.events);
             }
@@ -448,47 +523,62 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
             }
             m.count[1] = m.on_ground as i32;
             m.v[1] *= 0.6;
-            if m.might > 0.0
-                && m.age % 5 == 0
-                && let Some(f) = m.foe.and_then(|w| cx.foe(w))
-                && distance2(m.at, f.at) < (0.6 * 0.52 * 2.0 * m.size as f64 + 0.4).powi(2)
-                && m.sees(cx.w, &f)
-            {
-                cx.events.push(Event::Hurt { who: f.who, damage: m.might, from: m.at, by: m.id, ill: None, push: 0.0 });
-                m.say("entity.slime.attack", cx.events);
+            // `AbstractCubeMob.playerTouch`: whoever it touches, players and golems.
+            let harms = m.species == S::Slime && m.size > 1;
+            if harms && m.age % 5 == 0 {
+                let near = |f: &super::Foe| distance2(m.at, f.at) < (0.6 * m.width() as f64).powi(2) + (f.width as f64 * 0.5).powi(2);
+                let player = cx.player.hunted.then(|| cx.foe(Who::Player)).flatten().filter(near);
+                let golem = || m.foe.and_then(|w| cx.foe(w)).filter(|f| f.who != Who::Player).filter(near);
+                if let Some(f) = player.or_else(golem) && m.sees(cx.w, &f) {
+                    cx.events.push(Event::Hurt { who: f.who, damage: m.size as f32, from: m.at, by: m.id, ill: None, push: 0.0 });
+                    m.say("entity.slime.attack", cx.events);
+                }
             }
-        }
-        S::Fox => {
-            ease(&mut m.v[0], m.flags & flag::EATS != 0, 0.4, 0.4, 1.0);
-            if m.is(flag::CROUCH) {
-                m.v[1] = (m.v[1] + 0.2).min(3.0);
-            } else {
-                m.v[1] = 0.0;
-            }
-            if m.is(flag::SLEEP | flag::SIT | flag::PLANTED) {
-                (m.ahead, m.side) = (0.0, 0.0);
-            }
-            if m.is(flag::SLEEP) && m.age % 40 == 0 && m.random.int(4) == 0 {
-                m.say("entity.fox.sleep", cx.events);
-            }
-            // It eats what it carries, in time.
-            if m.held.is_some() && m.foe.is_none() && !m.is(flag::SLEEP) {
-                m.count[0] += 1;
-                if m.count[0] > 600 {
-                    if m.held.is_some_and(|t| t.item().food.is_some()) {
-                        m.say("entity.fox.eat", cx.events);
-                        m.held = None;
-                    }
-                    m.count[0] = 0;
+            if m.is_ball() {
+                m.roll_on(cx);
+            } else if m.species == S::SulfurCube {
+                m.count[3] = (m.count[3] - 1).max(0);
+                if m.size > 1 && m.carries == 0 && m.count[3] == 0 {
+                    picks(m, cx, |t| t.whole);
                 }
             }
         }
+        S::Fox => {
+            m.v[0] += (if m.is(flag::INTERESTED) { 1.0 } else { 0.0 } - m.v[0]) * 0.4;
+            m.v[1] = if m.is(flag::CROUCH) { (m.v[1] + 0.2).min(5.0) } else { 0.0 };
+            if m.foe.is_none() {
+                m.set(flag::CROUCH | flag::INTERESTED | flag::DEFENDS, false);
+            }
+            if m.wet || m.foe.is_some() || cx.thunder {
+                m.set(flag::SLEEP, false);
+            }
+            if m.wet || m.is(flag::SLEEP) {
+                m.set(flag::SIT, false);
+            }
+            if m.is(flag::DEFENDS) && m.random.float() < 0.05 {
+                m.say("entity.fox.aggro", cx.events);
+            }
+            // It eats what it carries, in time.
+            m.count[0] += 1;
+            let eatable = |t: Thing| t.item().food.is_some();
+            if m.held.is_some_and(eatable) && m.foe.is_none() && m.on_ground && !m.is(flag::SLEEP) {
+                if m.count[0] > 600 {
+                    (m.held, m.count[0]) = (None, 0);
+                } else if m.count[0] > 560 && m.random.float() < 0.1 {
+                    m.say("entity.fox.eat", cx.events);
+                    cx.events.push(Event::Dust { dust: Dust::Crumbs, at: m.eye(), spread: 0.2, count: 4 });
+                }
+            }
+            // `canHoldItem`: food rather than anything else.
+            let holds = m.held;
+            picks(m, cx, |t| holds.is_none() || t.food() && !holds.is_some_and(eatable));
+        }
         S::Wolf => {
-            ease(&mut m.v[0], m.flags & flag::EATS != 0, 0.4, 0.4, 1.0);
+            m.v[0] += (if m.is(flag::INTERESTED) { 1.0 } else { 0.0 } - m.v[0]) * 0.4;
             // Wet, it shakes itself once it is out: `v[1]` is how far that has got.
             if m.wet || cx.rain && cx.w.light(m.at[0].floor() as i32, m.at[1].floor() as i32 + 1, m.at[2].floor() as i32).0 == 15 {
                 (m.count[0], m.v[1]) = (1, 0.0);
-            } else if m.count[0] != 0 && m.on_ground && m.idle_nav() {
+            } else if m.count[0] != 0 && (m.v[1] > 0.0 || m.on_ground && m.idle_nav()) {
                 if m.v[1] == 0.0 {
                     m.say("entity.wolf.shake", cx.events);
                 }
@@ -501,55 +591,111 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
                 }
             }
         }
-        S::Cat => {
+        S::Cat | S::Ocelot => {
             let lies = m.is(flag::REST);
             ease(&mut m.v[0], lies, 0.15, 0.22, 1.0);
             ease(&mut m.v[1], lies, 0.08, 0.13, 1.0);
+            // `Cat.customServerAiStep`: slow it creeps, fast it runs.
+            m.set(flag::CROUCH, !m.idle_nav() && m.nav.speed == 0.6);
         }
         S::Panda => {
-            ease(&mut m.v[0], m.flags & flag::SIT != 0, 0.15, 0.19, 1.0);
-            ease(&mut m.v[1], m.flags & flag::REST != 0, 0.15, 0.19, 1.0);
+            let on = m.is(flag::SIT);
+            ease(&mut m.v[0], on, 0.15, 0.19, 1.0);
+            let on = m.is(flag::REST);
+            ease(&mut m.v[1], on, 0.15, 0.19, 1.0);
             ease(&mut m.v[2], m.count[1] > 0, 0.15, 0.19, 1.0);
-            m.set(flag::SCARED, m.look == 2 && cx.thunder);
+            let scared = m.look == 2 && cx.thunder;
+            m.set(flag::SCARED, scared);
+            if m.look == 2 {
+                // The worried ones sit through a storm.
+                if scared && !m.wet {
+                    m.set(flag::SIT, true);
+                    m.count[3] = 0;
+                } else if m.count[3] == 0 {
+                    m.set(flag::SIT, false);
+                }
+            }
+            if m.count[2] == 29 || m.count[2] == 14 {
+                m.say("entity.panda.cant_breed", cx.events);
+            }
             m.count[2] = (m.count[2] - 1).max(0);
             if m.count[0] > 0 {
                 m.count[0] += 1;
                 if m.count[0] > 20 {
+                    // `Panda.afterSneeze`: the old ones near it jump, and now and then there is slime.
                     m.count[0] = 0;
                     m.say("entity.panda.sneeze", cx.events);
+                    cx.events.push(Event::Startle { by: m.id });
                     if m.random.int(700) == 0 {
                         cx.events.push(Event::Drop { name: "slime_ball", count: 1, at: m.at });
                     }
                 }
             }
             if m.count[1] > 0 {
-                m.count[1] += 1;
                 let (s, c) = m.yaw.to_radians().sin_cos();
-                if m.count[1] == 2 {
-                    let k = if m.baby() { 0.1 } else { 0.2 };
-                    m.aim = [(m.velocity[0] - s * k) as f64, 0.0, (m.velocity[2] + c * k) as f64];
-                    m.velocity[1] = 0.27;
-                } else if matches!(m.count[1], 8 | 16 | 24) {
-                    m.velocity = [0.0, if m.on_ground { 0.27 } else { m.velocity[1] }, 0.0];
-                } else {
-                    (m.velocity[0], m.velocity[2]) = (m.aim[0] as f32, m.aim[2] as f32);
+                match m.count[1] {
+                    1 => {
+                        let k = if m.baby() { 0.1 } else { 0.2 };
+                        m.aim = [(m.velocity[0] - s * k) as f64, 0.0, (m.velocity[2] + c * k) as f64];
+                        m.velocity = [m.aim[0] as f32, 0.27, m.aim[2] as f32];
+                    }
+                    7 | 15 | 23 => m.velocity = [0.0, if m.on_ground { 0.27 } else { m.velocity[1] }, 0.0],
+                    _ => (m.velocity[0], m.velocity[2]) = (m.aim[0] as f32, m.aim[2] as f32),
                 }
-                if m.count[1] > 33 {
-                    m.count[1] = 0;
+                m.count[1] = if m.count[1] >= 32 { 0 } else { m.count[1] + 1 };
+            }
+            // `Panda.handleEating`: `count[3]` is how long it has been at it.
+            let sits = m.is(flag::SIT);
+            if m.count[3] == 0 && sits && !scared && m.carries != 0 && m.random.int(80) == 1 {
+                m.count[3] = 1;
+            } else if m.carries == 0 || !sits {
+                m.count[3] = 0;
+            }
+            if m.count[3] > 0 {
+                if m.count[3] % 5 == 0 {
+                    m.say("entity.panda.eat", cx.events);
+                    cx.events.push(Event::Dust { dust: Dust::Crumbs, at: m.eye(), spread: 0.3, count: 3 });
+                }
+                if m.count[3] > 80 && m.random.int(20) == 1 {
+                    if m.count[3] > 100 {
+                        m.carries = 0;
+                        m.set(flag::SIT, false);
+                    }
+                    m.count[3] = 0;
+                } else {
+                    m.count[3] += 1;
                 }
             }
+            m.set(flag::EATS, m.count[3] > 0);
+            if m.carries == 0 && !m.baby() {
+                picks(m, cx, |t| matches!(t.name, "bamboo" | "cake"));
+            }
         }
-        S::PolarBear => ease(&mut m.v[0], m.flags & flag::DANCE != 0, 1.0, 1.0, 6.0),
+        S::Rabbit => {
+            // `Rabbit.customServerAiStep`: how long a carrot keeps it.
+            if m.count[3] > 0 {
+                m.count[3] = (m.count[3] - m.random.int(3)).max(0);
+            }
+        }
+        S::Llama | S::TraderLlama if m.owner.is_some() => led(m, cx),
+        S::PolarBear => {
+            let on = m.is(flag::DANCE);
+            ease(&mut m.v[0], on, 1.0, 1.0, 6.0);
+            m.count[0] = (m.count[0] - 1).max(0);
+        }
         S::Horse | S::Donkey | S::Mule | S::SkeletonHorse | S::ZombieHorse => {
             // `v[0]` how low its head is at the grass, `v[1]` how high it stands, `v[2]` its mouth, `v[3]` its tail.
-            let grass = cx.w.block(m.at[0].floor() as i32, m.at[1].floor() as i32 - 1, m.at[2].floor() as i32) == Some(cx.w.blocks().grass);
-            if m.count[2] == 0 && m.idle_nav() && m.on_ground && grass && m.random.int(300) == 0 && !matches!(m.species, S::SkeletonHorse | S::ZombieHorse) {
-                m.count[2] = 50;
-                m.say("entity.horse.eat", cx.events);
+            let grass = || cx.w.block(m.at[0].floor() as i32, m.at[1].floor() as i32 - 1, m.at[2].floor() as i32) == Some(cx.w.blocks().grass);
+            if m.count[2] == 0 && m.random.clone().int(300) == 0 && grass() {
+                m.count[2] = 51;
+            }
+            m.random.int(300);
+            if m.random.int(900) == 0 {
+                m.health = (m.health + 1.0).min(m.most);
             }
             m.count[2] = (m.count[2] - 1).max(0);
             m.count[1] = (m.count[1] - 1).max(0);
-            let (eats, stands) = (m.count[2] > 0 && m.idle_nav(), m.count[1] > 0);
+            let (eats, stands) = (m.count[2] > 0, m.count[1] > 0);
             m.v[0] = if eats { (m.v[0] + (1.0 - m.v[0]) * 0.4 + 0.05).min(1.0) } else { (m.v[0] - m.v[0] * 0.4 - 0.05).max(0.0) };
             m.v[1] = if stands { (m.v[1] + (1.0 - m.v[1]) * 0.4 + 0.05).min(1.0) } else { (m.v[1] + (0.8 * m.v[1] * m.v[1] * m.v[1] - m.v[1]) * 0.6 - 0.05).max(0.0) };
             m.v[3] = if m.random.int(200) == 0 { 8.0 } else { (m.v[3] - 1.0).max(0.0) };
@@ -559,9 +705,17 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
             m.count[0] = (m.count[0] + if low { 1 } else { -2 }).clamp(0, 20);
         }
         S::Bee => {
-            ease(&mut m.v[2], m.flags & flag::DANCE != 0, 0.2, 0.24, 1.0);
-            m.count[3] = (m.count[3] - 1).max(0);
-            m.set(flag::ANGRY, m.foe.is_some());
+            // `Bee.updateRollAmount`: it turns over just before it stings.
+            let close = m.anger > 0 && m.foe.and_then(|w| cx.foe(w)).is_some_and(|f| distance2(f.at, m.at) < 4.0) && !m.is(flag::STUNG);
+            ease(&mut m.v[2], close, 0.2, 0.24, 1.0);
+            for i in 3..=5 {
+                m.count[i] = (m.count[i] - 1).max(0);
+            }
+            m.count[6] = if m.is(flag::NECTAR) { 0 } else { m.count[6] + 1 };
+            m.count[2] = if m.under { m.count[2] + 1 } else { 0 };
+            if m.count[2] > 20 {
+                m.damage(1.0, None, None, cx.events);
+            }
             if m.is(flag::STUNG) {
                 // It does not outlive its sting for long.
                 m.count[1] += 1;
@@ -570,73 +724,83 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
                     cx.events.push(m.cry(Cry::Death));
                 }
             }
+            // `isHiveValid`: it may have been taken down.
+            if m.age % 20 == 0 && m.home.is_some_and(|h| cx.w.info(h[0], h[1], h[2]).is_some_and(|i| !matches!(i.block.as_str(), "bee_nest" | "beehive"))) {
+                m.home = None;
+            }
             if m.is(flag::NECTAR) && m.random.float() < 0.05 {
                 cx.events.push(Event::Dust { dust: Dust::Nectar, at: [m.at[0], m.at[1] + 0.3, m.at[2]], spread: 0.3, count: 1 });
-            }
-            // With nectar on it, what grows under it grows faster.
-            if m.is(flag::NECTAR) && m.random.int(30) == 0 {
-                let p = m.at.map(|v| v.floor() as i32);
-                for d in 1..=2 {
-                    let at = [p[0], p[1] - d, p[2]];
-                    if let Some(name) = older(cx, at) {
-                        cx.events.push(Event::Put { at, name, loud: false });
-                        cx.events.push(Event::Dust { dust: Dust::Happy, at: at.map(|v| v as f64 + 0.5), spread: 0.5, count: 6 });
-                        break;
-                    }
-                }
             }
             if m.age % 25 == 0 && !m.on_ground {
                 cx.events.push(Event::Sound { sound: Sound::Named(if m.is(flag::ANGRY) { "entity.bee.loop_aggressive" } else { "entity.bee.loop" }), at: m.at, high: if m.baby() { 1.5 } else { 1.0 } });
             }
         }
+        S::Turtle => {
+            // `TurtleLayEggGoal`: sand flies while it digs.
+            if m.is(flag::LAYING) && m.count[0] > 0 && m.count[0] % 5 == 0 {
+                cx.events.push(Event::Dust { dust: Dust::Crumbs, at: m.at, spread: 0.5, count: 4 });
+            }
+        }
+        S::Dolphin => {
+            // `count[6]` is how dry it has become.
+            m.count[6] = if m.wet || cx.rain && cx.w.light(m.at[0].floor() as i32, m.at[1].floor() as i32 + 1, m.at[2].floor() as i32).0 == 15 { 0 } else { m.count[6] + 1 };
+            if m.count[6] >= 2400 {
+                m.damage(1.0, None, None, cx.events);
+            }
+            if m.held.is_none() {
+                picks(m, cx, |_| true);
+            }
+        }
         S::Armadillo => {
-            m.count[0] = (m.count[0] - 1).max(0);
+            m.count[4] = (m.count[4] - 1).max(0);
+            // `ArmadilloState.shouldHideInShell`.
+            m.set(flag::SHELL, match m.count[3] {
+                1 => m.count[2] > 5,
+                2 => true,
+                3 => m.count[2] < 26,
+                _ => false,
+            });
             m.count[1] -= 1;
             if m.count[1] <= 0 && !m.baby() {
                 m.count[1] = 6000 + m.random.int(6000);
                 m.say("entity.armadillo.scute_drop", cx.events);
                 cx.events.push(Event::Drop { name: "armadillo_scute", count: 1, at: m.at });
             }
-            if m.clock[0] != i32::MIN && m.age - m.clock[0] > 30 {
-                m.play(0, false);
-            }
         }
         S::Camel => {
-            if m.clock[2] != i32::MIN && m.age - m.clock[2] > 52 {
-                m.play(2, false);
-            }
-            if m.random.int(400) == 0 && m.idle_nav() {
-                m.clock[3] = m.age;
-            } else if m.clock[3] != i32::MIN && m.age - m.clock[3] > 80 {
-                m.play(3, false);
-            }
-        }
-        S::Frog => {
-            m.play(3, m.wet && m.limb_speed < 0.02);
-            if m.clock[1] != i32::MIN && m.age - m.clock[1] > 60 {
+            // In water it gets up at once.
+            if m.is(flag::SIT) && m.wet {
+                m.set(flag::SIT, false);
+                m.count[4] = m.age - 52;
+                m.play(0, false);
                 m.play(1, false);
-            } else if m.clock[1] == i32::MIN && m.on_ground && m.idle_nav() && m.random.int(400) == 0 {
+            }
+            let posed = m.age - m.count[4];
+            if m.is(flag::SIT) && posed > 40 {
+                m.play(0, false);
                 m.play(1, true);
             }
-            // The shallows are where its spawn goes.
-            if m.is(flag::EGG) && m.random.int(40) == 0 {
-                let p = m.at.map(|v| v.floor() as i32);
-                let q = [p[0] + m.random.int(9) - 4, p[1] + m.random.int(3) - 1, p[2] + m.random.int(9) - 4];
-                if cx.w.info(q[0], q[1], q[2]).is_some_and(|i| i.fluid && i.amount == 8 && !i.lava) && cx.w.block(q[0], q[1] + 1, q[2]) == Some(0) {
-                    m.set(flag::EGG, false);
-                    cx.events.push(Event::Put { at: [q[0], q[1] + 1, q[2]], name: "frogspawn".into(), loud: true });
-                    m.say("entity.frog.lay_spawn", cx.events);
-                }
+            if m.clock[2] != i32::MIN && posed > 52 {
+                m.play(2, false);
+            }
+            m.count[0] -= 1;
+            if m.count[0] <= 0 {
+                m.count[0] = 80 + m.random.int(40);
+                m.clock[3] = m.age;
             }
         }
+        S::Frog => m.play(3, m.wet && m.limb_speed < 0.02),
         S::Tadpole => {
-            if m.age >= super::CHILDHOOD {
+            if m.age + m.growth.max(0) >= super::CHILDHOOD {
+                m.say("entity.tadpole.grow_up", cx.events);
                 m.becomes = Some(S::Frog);
             }
         }
         S::Axolotl => {
             let dead = m.count[0] > 0;
             m.count[0] = (m.count[0] - 1).max(0);
+            m.count[1] = (m.count[1] - 1).max(0);
+            // `Regeneration I` while it plays dead.
             if dead && m.age % 50 == 0 {
                 m.health = (m.health + 1.0).min(m.most);
             }
@@ -654,19 +818,32 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
                 m.count[0] = 10;
             }
             m.count[0] = (m.count[0] - 1).max(0);
-            if m.species == S::Ravager {
+            if m.species == S::IronGolem {
+                // `doPush`: it goes for the enemies it bumps into, one time in twenty.
+                let r = m.width() as f64 / 2.0;
+                let bumped = cx.others.iter().find(|o| o.species.monster() && o.species != S::Creeper && (o.at[0] - m.at[0]).abs() < r + o.width as f64 / 2.0 && (o.at[2] - m.at[2]).abs() < r + o.width as f64 / 2.0 && (o.at[1] - m.at[1]).abs() < 2.5).map(|o| o.id);
+                if let Some(id) = bumped && m.random.int(20) == 0 {
+                    m.foe = Some(Who::Mob(id));
+                }
+            } else {
                 m.count[1] = (m.count[1] - 1).max(0);
                 m.count[2] = (m.count[2] - 1).max(0);
-                // It goes straight through leaves.
-                if m.bumped && m.age % 4 == 0 {
-                    let (s, c) = m.yaw.to_radians().sin_cos();
-                    for y in 0..3 {
-                        for side in [-1.0, 0.0, 1.0] {
-                            let p = [m.at[0] - s as f64 * 1.4 + c as f64 * side, m.at[1] + y as f64, m.at[2] + c as f64 * 1.4 + s as f64 * side].map(|v| v.floor() as i32);
-                            if cx.w.info(p[0], p[1], p[2]).is_some_and(|i| i.block.ends_with("_leaves")) {
-                                cx.events.push(Event::Put { at: p, name: "air".into(), loud: true });
-                            }
+                // `Ravager.aiStep`: while it bites it stands, it gathers speed when it is after somebody.
+                let to = if m.count[0] > 0 { 0.0 } else if m.foe.is_some() { 0.35 } else { 0.3 };
+                m.pace = if to == 0.0 { 0.0 } else { m.pace + (to - m.pace) * 0.1 };
+                // It goes straight through leaves, and over what else is in its way.
+                if m.bumped {
+                    let r = m.width() as f64 / 2.0 + 0.2;
+                    let (lo, hi) = ([m.at[0] - r, m.at[1], m.at[2] - r].map(|v| v.floor() as i32), [m.at[0] + r, m.at[1] + m.height() as f64, m.at[2] + r].map(|v| v.floor() as i32));
+                    let mut broke = false;
+                    for (x, y, z) in (lo[0]..=hi[0]).flat_map(|x| (lo[1]..=hi[1]).flat_map(move |y| (lo[2]..=hi[2]).map(move |z| (x, y, z)))) {
+                        if cx.w.info(x, y, z).is_some_and(|i| i.block.ends_with("_leaves")) {
+                            cx.events.push(Event::Put { at: [x, y, z], name: "air".into(), loud: true });
+                            broke = true;
                         }
+                    }
+                    if !broke && m.on_ground {
+                        m.leap();
                     }
                 }
             }
@@ -674,76 +851,129 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
         S::Evoker => m.count[0] = (m.count[0] - 1).max(0),
         S::Villager => {
             m.count[2] = (m.count[2] - 1).max(0);
+            // What it was wronged with fades by twenty a day.
+            if m.count[5] > 0 && m.age % 1200 == 0 {
+                m.count[5] -= 1;
+            }
+            if m.age % 10 == 0 && cx.others.iter().any(|o| o.species == S::IronGolem && distance2(o.at, m.at) < 256.0) {
+                m.count[7] = m.age + 599;
+            }
             if m.is(flag::SLEEP) {
                 m.velocity = [0.0; 3];
+            } else if m.age % 5 == 0 {
+                gathers(m, cx);
             }
         }
         S::Drowned => {
             ease(&mut m.v[0], m.wet && !m.on_ground, 0.09, 0.09, 1.0);
+            // `Zombie.tick`, for all of them: long under water or in loose snow they turn into others.
+            turns(m, cx, None, Some(S::Zombie));
         }
-        // Long under water it turns.
-        S::Zombie | S::Husk => {
-            m.count[0] = if m.under { m.count[0] + 1 } else { 0 };
-            if m.count[0] > 900 {
-                m.becomes = Some(if m.species == S::Husk { S::Zombie } else { S::Drowned });
-                m.count[0] = 0;
+        S::Zombie => turns(m, cx, Some(S::Drowned), Some(S::Frostbite)),
+        S::Husk => turns(m, cx, Some(S::Zombie), Some(S::Zombie)),
+        S::Frostbite => turns(m, cx, Some(S::Zombie), None),
+        S::ZombieVillager => {
+            // `count[2]` is how long its cure still takes, faster with beds and iron bars about.
+            if m.count[2] > 0 {
+                let mut by = 1;
+                if m.random.float() < 0.01 {
+                    let p = m.at.map(|v| v.floor() as i32);
+                    let mut found = 0;
+                    'all: for (x, y, z) in (-4..4).flat_map(|x| (-4..4).flat_map(move |y| (-4..4).map(move |z| (x, y, z)))) {
+                        if cx.w.info(p[0] + x, p[1] + y, p[2] + z).is_some_and(|i| i.block == "iron_bars" || i.block.ends_with("_bed")) {
+                            by += (m.random.float() < 0.3) as i32;
+                            found += 1;
+                            if found == 14 {
+                                break 'all;
+                            }
+                        }
+                    }
+                }
+                m.count[2] -= by;
+                if m.count[2] <= 0 {
+                    m.say("entity.zombie_villager.converted", cx.events);
+                    m.becomes = Some(S::Villager);
+                }
             }
         }
         S::Skeleton => {
+            // 140 ticks in loose snow, then 300 more.
             let p = m.at.map(|v| (v + 0.1).floor() as i32);
             m.count[0] = if cx.w.info(p[0], p[1], p[2]).is_some_and(|i| i.block == "powder_snow") { m.count[0] + 1 } else { 0 };
             if m.count[0] > 440 {
+                m.say("entity.skeleton.converted_to_stray", cx.events);
                 m.becomes = Some(S::Stray);
             }
         }
         S::Witch => {
-            // Hurt, it drinks: `count[0]` is how long it still does.
+            // `Witch.aiStep`: `count[0]` is how long it still drinks, `count[1]` what: healing, speed, against fire or
+            // for water; `count[3]`, `count[4]` and `count[5]` how long the last three go on working.
+            for i in 3..=5 {
+                m.count[i] = (m.count[i] - 1).max(0);
+            }
+            if m.count[4] > 0 {
+                m.fire = 0;
+            }
+            if m.count[5] > 0 {
+                m.air = 300;
+            }
             if m.count[0] > 0 {
                 m.count[0] -= 1;
                 if m.count[0] == 0 {
                     m.set(flag::EATS, false);
                     m.held = None;
-                    m.health = (m.health + 8.0).min(m.most);
+                    match m.count[1] {
+                        0 => m.health = (m.health + 4.0).min(m.most),
+                        1 => m.count[3] = 3600,
+                        2 => m.count[4] = 3600,
+                        _ => m.count[5] = 3600,
+                    }
                 }
-            } else if m.health < m.most && m.random.float() < 0.05 {
-                m.count[0] = 32;
-                m.set(flag::EATS, true);
-                m.held = Thing::named("potion");
-                m.say("entity.witch.drink", cx.events);
+            } else {
+                let far = m.foe.and_then(|w| cx.foe(w)).is_some_and(|f| distance2(f.at, m.at) > 121.0);
+                let what = if m.random.float() < 0.15 && m.under && m.count[5] == 0 {
+                    3
+                } else if m.random.float() < 0.15 && m.fire > 0 && m.count[4] == 0 {
+                    2
+                } else if m.random.float() < 0.05 && m.health < m.most {
+                    0
+                } else if m.random.float() < 0.5 && far && m.count[3] == 0 {
+                    1
+                } else {
+                    -1
+                };
+                if what >= 0 {
+                    (m.count[0], m.count[1]) = (32, what);
+                    m.set(flag::EATS, true);
+                    m.held = Thing::named("potion");
+                    m.say("entity.witch.drink", cx.events);
+                }
             }
+            // It walks a quarter slower while it drinks, and a fifth faster after a potion of swiftness.
+            m.pace = 0.25 * if m.count[0] > 0 { 0.75 } else { 1.0 } * if m.count[3] > 0 { 1.2 } else { 1.0 };
         }
         S::Enderman => {
             for _ in 0..2 {
-                if m.random.int(3) == 0 {
-                    cx.events.push(Event::Dust { dust: Dust::Portal, at: [m.at[0], m.at[1] + 1.4, m.at[2]], spread: 0.6, count: 1 });
-                }
+                cx.events.push(Event::Dust { dust: Dust::Portal, at: [m.at[0], m.at[1] + 1.4, m.at[2]], spread: 0.6, count: (m.random.int(3) == 0) as u8 });
             }
-            if m.age - m.hurt_at < 2 && m.hurt > 8 && (m.struck.is_none() || m.random.int(10) == 0) {
-                (0..8).any(|_| teleport(m, cx, None));
+            // It hurries after whom it is angry at; `count[2]` is since when.
+            m.pace = if m.foe.is_some() { 0.45 } else { 0.3 };
+            if m.foe.is_none() {
+                m.count[2] = m.age;
             }
-        }
-        S::Silverfish => {
-            // Struck, it wakes those in the stone around it.
-            if m.count[0] > 0 {
-                m.count[0] -= 1;
-                if m.count[0] == 0 {
-                    let p = m.at.map(|v| v.floor() as i32);
-                    let mut woken = 0;
-                    'all: for y in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5] {
-                        for x in -8..=8 {
-                            for z in -8..=8 {
-                                let at = [p[0] + x, p[1] + y, p[2] + z];
-                                if cx.w.info(at[0], at[1], at[2]).is_some_and(|i| i.block.starts_with("infested_")) {
-                                    cx.events.push(Event::Put { at, name: "air".into(), loud: true });
-                                    woken += 1;
-                                    if m.random.int(2) == 0 || woken > 6 {
-                                        break 'all;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            let p = m.at.map(|v| v.floor() as i32);
+            let sun = cx.day() && m.age - m.count[2].min(m.age) >= 600 && cx.w.light(p[0], p[1], p[2]).0 == 15;
+            if sun && m.foe.is_some() && m.random.float() * 30.0 < 1.2 {
+                m.foe = None;
+                teleport(m, cx, None);
+            }
+            // No arrow ever hits it: it is gone before, `count[3]`.
+            if std::mem::take(&mut m.count[3]) > 0 {
+                (0..64).any(|_| teleport(m, cx, None));
+            }
+            // What nobody did to it makes it go elsewhere.
+            if m.age - m.hurt_at < 2 && m.hurt > 8 && m.struck_at != m.hurt_at && m.random.int(10) != 0 {
+                teleport(m, cx, None);
             }
         }
         S::Phantom => {
@@ -762,7 +992,7 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
             }
         }
         S::Allay => {
-            ease(&mut m.v[0], m.held.is_some(), 1.0, 1.0, 5.0);
+            ease(&mut m.v[0], m.carries != 0, 1.0, 1.0, 5.0);
             if m.age % 10 == 0 {
                 m.health = (m.health + 1.0).min(m.most);
             }
@@ -773,6 +1003,11 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
             if m.age % 3 == 0 {
                 cx.events.push(Event::Dust { dust: Dust::Snow, at: m.at, spread: 0.6, count: 1 });
             }
+            m.count[0] -= 1;
+            if m.count[0] <= 0 {
+                m.count[0] = 1 + m.random.int(80);
+                m.say("entity.breeze.whirl", cx.events);
+            }
         }
         S::WanderingTrader => {
             // It drinks itself invisible at night; here it only stands by a while and is gone.
@@ -780,7 +1015,6 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
                 (m.health, m.dying) = (0.0, 100);
             }
         }
-        S::TraderLlama if m.age > 48000 && !m.is(flag::TAME) => (m.health, m.dying) = (0.0, 100),
         _ => {}
     }
     if m.kind().goes == Goes::Swim && m.species == S::Dolphin && !m.wet && m.on_ground {
@@ -789,8 +1023,96 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
         m.on_ground = false;
     }
 }
+/// `LivingEntity.isImmobile`, and what comes to the same: neither thinks nor goes for now.
+pub(super) fn fixed(m: &Mob) -> bool {
+    use Species as S;
+    match m.species {
+        S::Horse | S::Donkey | S::Mule | S::SkeletonHorse | S::ZombieHorse => m.count[1] > 0 || m.count[2] > 0,
+        S::Creaking => m.is(flag::STILL),
+        S::SulfurCube => m.carries != 0,
+        S::Warden => m.count[3] > 0,
+        S::Ravager => m.count[0] > 0,
+        _ => false,
+    }
+}
+/// `Mob.pickUpItem`: takes one of what lies at its feet, and spits out what it had.
+fn picks(m: &mut Mob, cx: &mut Cx, is: impl Fn(super::Ware) -> bool) {
+    let r = m.width() as f64 / 2.0 + 1.0 + 0.125;
+    let near = |at: [f64; 3]| (at[0] - m.at[0]).abs() < r && (at[2] - m.at[2]).abs() < r && at[1] > m.at[1] - 0.25 && at[1] < m.at[1] + m.height() as f64;
+    let Some(l) = cx.lying.iter().find(|l| near(l.at) && is(l.ware)) else { return };
+    match l.ware.thing() {
+        // Blocks are kept as what they are.
+        None if matches!(m.species, Species::Panda | Species::SulfurCube) => m.carries = l.ware.item,
+        None => return,
+        Some(t) => {
+            if let Some(old) = m.held.replace(t) {
+                cx.events.push(Event::Drop { name: old.name(), count: 1, at: m.at });
+            }
+            if m.species == Species::Fox {
+                m.count[0] = 0;
+            }
+        }
+    }
+    cx.events.push(Event::Take { by: m.id, at: l.at });
+}
+/// `Leashable.tickLeash` for those the trader leads: near it, or drawn along, or free once the lead breaks.
+fn led(m: &mut Mob, cx: &mut Cx) {
+    let Some(t) = m.owner.and_then(|t| cx.others.iter().find(|o| o.id == t)).copied() else {
+        // Its trader is gone for good: `TraderLlama.maybeDespawn` counts on by itself.
+        m.owner = None;
+        return;
+    };
+    let l = distance2(m.at, t.at).sqrt();
+    let d: [f64; 3] = std::array::from_fn(|i| (t.at[i] - m.at[i]) / l.max(1e-3));
+    if l > 12.0 {
+        m.owner = None;
+        m.say("item.lead.break", cx.events);
+        cx.events.push(Event::Drop { name: "lead", count: 1, at: m.at });
+    } else if l > 6.0 {
+        // Drawn by it.
+        let pull = (l - 6.0) as f32 * 0.11;
+        (0..3).for_each(|i| m.velocity[i] += d[i] as f32 * pull * [0.8, 0.2, 0.8][i]);
+        m.fall = 0.0;
+    } else if l > 2.0 && !m.frightened() && m.age % 5 == 0 {
+        m.go_to(cx, std::array::from_fn(|i| m.at[i] + d[i] * (l - 2.0)), 1, 2.0);
+    }
+}
+/// `Parrot.MOB_SOUND_MAP`.
+fn imitation(s: Species) -> Option<&'static str> {
+    use Species as S;
+    Some(match s {
+        S::Bogged => "entity.parrot.imitate.bogged",
+        S::Breeze => "entity.parrot.imitate.breeze",
+        S::Spider | S::CaveSpider => "entity.parrot.imitate.spider",
+        S::Creaking => "entity.parrot.imitate.creaking",
+        S::Creeper => "entity.parrot.imitate.creeper",
+        S::Drowned => "entity.parrot.imitate.drowned",
+        S::ElderGuardian => "entity.parrot.imitate.elder_guardian",
+        S::Evoker => "entity.parrot.imitate.evoker",
+        S::Frostbite => "entity.parrot.imitate.frostbite",
+        S::Guardian => "entity.parrot.imitate.guardian",
+        S::Husk => "entity.parrot.imitate.husk",
+        S::Parched => "entity.parrot.imitate.parched",
+        S::Phantom => "entity.parrot.imitate.phantom",
+        S::Pillager => "entity.parrot.imitate.pillager",
+        S::Ravager => "entity.parrot.imitate.ravager",
+        S::Silverfish => "entity.parrot.imitate.silverfish",
+        S::Skeleton => "entity.parrot.imitate.skeleton",
+        S::Slime => "entity.parrot.imitate.slime",
+        S::Stray => "entity.parrot.imitate.stray",
+        S::Vex => "entity.parrot.imitate.vex",
+        S::Vindicator => "entity.parrot.imitate.vindicator",
+        S::Warden => "entity.parrot.imitate.warden",
+        S::Witch => "entity.parrot.imitate.witch",
+        S::Zombie => "entity.parrot.imitate.zombie",
+        S::ZombieHorse => "entity.parrot.imitate.zombie_horse",
+        S::ZombieNautilus => "entity.parrot.imitate.zombie_nautilus",
+        S::ZombieVillager => "entity.parrot.imitate.zombie_villager",
+        _ => return None,
+    })
+}
 /// The next age of what a bee helps to grow.
-fn older(cx: &Cx, p: [i32; 3]) -> Option<String> {
+pub(super) fn older(cx: &Cx, p: [i32; 3]) -> Option<String> {
     let id = cx.w.block(p[0], p[1], p[2])?;
     let i = cx.w.blocks().get(id);
     let most = match i.block.as_str() {
@@ -889,7 +1211,9 @@ fn creaking(m: &mut Mob, cx: &mut Cx) {
     m.play(1, m.count[1] > 0);
     // Without its heart, or by day, it falls apart.
     let gone = m.home.is_some_and(|h| cx.w.info(h[0], h[1], h[2]).is_some_and(|i| i.block != "creaking_heart"));
-    if gone || cx.day() && !m.is(flag::KEEP) {
+    let strayed = m.home.is_some_and(|h| distance2(m.at, h.map(f64::from)) > 34.0 * 34.0);
+    // One that no heart made stays.
+    if gone || strayed || cx.day() && m.home.is_some() {
         m.health = 0.0;
         cx.events.push(Event::Dust { dust: Dust::Smoke, at: [m.at[0], m.at[1] + 1.4, m.at[2]], spread: 0.6, count: 20 });
         cx.events.push(m.cry(Cry::Death));
@@ -926,73 +1250,156 @@ fn creaking(m: &mut Mob, cx: &mut Cx) {
         (m.velocity[0], m.velocity[2]) = (0.0, 0.0);
     }
 }
-/// `Warden`: `count[1]` its anger at the player, `count[2]` ticks of quiet, `count[3]` ticks of climbing out of the ground
-/// or into it.
+/// `Warden.tick` and what it hears, `VibrationSystem`. `count[3]` is how long it still climbs out of the ground,
+/// `count[6]` how long until it can hear again; for the rest see `goals::deep`.
 fn warden(m: &mut Mob, cx: &mut Cx) {
-    if m.age == 1 {
-        m.count[3] = 134;
-        m.play(3, true);
-        m.say("entity.warden.emerge", cx.events);
-    }
     m.v[0] = (m.v[0] - 1.0).max(0.0);
-    m.count[5] -= 1;
-    let beat = 40 - (m.count[1].min(80) * 30 / 80);
-    if m.age % beat.max(10) == 0 {
+    m.count[5] = (m.count[5] - 1).max(0);
+    let angry = match m.foe {
+        Some(Who::Mob(_)) => m.count[4],
+        Some(Who::Player) => m.count[1],
+        None => m.count[1].max(m.count[4]),
+    };
+    if m.age % (40 - (angry.min(80) * 30 / 80)) == 0 {
         m.count[5] = 10;
         m.say("entity.warden.heartbeat", cx.events);
     }
     if m.count[3] > 0 {
+        if m.count[3] == 134 {
+            m.play(3, true);
+            m.say("entity.warden.emerge", cx.events);
+        }
         m.count[3] -= 1;
-        (m.velocity[0], m.velocity[2], m.ahead) = (0.0, 0.0, 0.0);
-        m.stop();
+        m.count[2] = 1200;
+        (m.velocity[0], m.velocity[2]) = (0.0, 0.0);
         if m.count[3] == 0 {
-            if m.clock[2] != i32::MIN {
-                (m.health, m.dying) = (0.0, 100);
-            }
             m.play(3, false);
         }
         return;
     }
     if m.swing == 5 {
-        m.clock[0] = m.age;
+        m.play(0, false);
+        m.play(0, true);
     } else if m.clock[0] != i32::MIN && m.age - m.clock[0] > 7 {
         m.play(0, false);
     }
+    for i in [2, 6, 7] {
+        m.count[i] = (m.count[i] - 1).max(0);
+    }
+    m.anger -= 1;
+    if m.anger <= 0 {
+        m.home = None;
+    }
     let p = cx.player;
-    let speed = p.velocity[0].hypot(p.velocity[2]);
-    let d = distance2(m.at, p.at);
-    // It hears steps, and whoever strikes it or stands beside it.
-    let heard = p.alive && p.hunted && (!p.sneaks && speed > 0.05 && d < 256.0 || d < 4.0 || m.age - m.hurt_at < 5 && m.struck == Some(Who::Player));
-    if heard && m.age % 10 == 0 {
-        m.v[0] = 10.0;
-        m.count[2] = 0;
-        m.count[1] = (m.count[1] + if m.age - m.hurt_at < 20 { 100 } else { 15 }).min(150);
-        m.home = Some(p.at.map(|v| v.floor() as i32));
-        m.say("entity.warden.tendril_clicks", cx.events);
-        if m.count[1] >= 80 && m.foe.is_none() {
-            m.foe = Some(Who::Player);
-            m.clock[4] = m.age;
-            m.say("entity.warden.roar", cx.events);
+    if m.age % 20 == 0 {
+        m.count[1] = if p.alive && p.hunted { (m.count[1] - 1).max(0) } else { 0 };
+        m.count[4] = (m.count[4] - 1).max(0);
+        if m.count[4] == 0 || m.angry_at.is_some_and(|w| cx.foe(w).is_none()) {
+            (m.angry_at, m.count[4]) = (None, 0);
         }
     }
-    if m.age % 20 == 0 {
-        m.count[1] = (m.count[1] - 1).max(0);
-        m.count[2] += 20;
-    }
-    if m.clock[4] != i32::MIN && m.age - m.clock[4] > 84 {
-        m.play(4, false);
-    }
-    if m.foe.is_some() && (m.count[1] < 40 || !p.alive || !p.hunted || d > 48.0 * 48.0) {
-        m.foe = None;
-    }
-    // A minute without a sound, and it goes back down.
-    if m.count[2] > 1200 && m.foe.is_none() && m.on_ground {
-        m.count[3] = 100;
-        m.play(2, true);
-        m.say("entity.warden.dig", cx.events);
-    }
-    if d < 400.0 && p.hunted && m.age % 120 == 0 {
+    if p.alive && p.hunted && distance2(m.at, p.at) < 400.0 && (m.age + m.id as i32) % 120 == 0 {
         cx.events.push(Event::Hurt { who: Who::Player, damage: 0.0, from: m.at, by: m.id, ill: Some(Ill::Dark(260)), push: 0.0 });
+    }
+    if m.clock[2] != i32::MIN {
+        return;
+    }
+    // Who touches it, once a second.
+    let r = m.width() as f64 / 2.0;
+    let touches = |at: [f64; 3], w: f32, h: f32| (at[0] - m.at[0]).abs() < r + w as f64 / 2.0 && (at[2] - m.at[2]).abs() < r + w as f64 / 2.0 && at[1] < m.at[1] + 2.9 && at[1] + h as f64 > m.at[1];
+    if m.age % 20 == 0 {
+        let who = if p.alive && p.hunted && touches(p.at, 0.6, 1.8) { Some((Who::Player, p.at)) } else { cx.others.iter().find(|o| o.id != m.id && o.species != Species::Warden && touches(o.at, o.width, o.height)).map(|o| (Who::Mob(o.id), o.at)) };
+        if let Some((who, at)) = who {
+            enrage(m, who, 35);
+            disturb(m, at.map(|v| v.floor() as i32));
+        }
+    }
+    // Steps, within sixteen blocks; the nearest are heard first. Those that sneak make none.
+    if m.count[6] > 0 {
+        return;
+    }
+    let steps = |v: [f32; 3]| v[0].hypot(v[2]) > 0.05;
+    let mut heard = (p.alive && p.hunted && !p.sneaks && steps(p.velocity)).then_some((distance2(m.at, p.at), Who::Player, p.at));
+    for o in cx.others.iter().filter(|o| o.id != m.id && o.species != Species::Warden && steps(o.velocity) && !matches!(o.species.kind().goes, Goes::Fly | Goes::Swoop | Goes::Ghost)) {
+        let d = distance2(m.at, o.at);
+        if heard.is_none_or(|h| d < h.0) {
+            heard = Some((d, Who::Mob(o.id), o.at));
+        }
+    }
+    if let Some((_, who, at)) = heard.filter(|h| h.0 < 256.0) {
+        m.count[6] = 40;
+        m.v[0] = 10.0;
+        m.say("entity.warden.tendril_clicks", cx.events);
+        enrage(m, who, 35);
+        m.say(if m.count[1].max(m.count[4]) >= 40 { "entity.warden.listening_angry" } else { "entity.warden.listening" }, cx.events);
+        disturb(m, at.map(|v| v.floor() as i32));
+    }
+}
+/// `Zombie.tick`: with the eyes under water for thirty seconds it begins to turn, which takes fifteen more; in loose snow
+/// after seven. `count[0]` and `count[1]` count the ticks.
+fn turns(m: &mut Mob, cx: &mut Cx, water: Option<Species>, snow: Option<Species>) {
+    if let Some(s) = water {
+        m.count[0] = if m.under || m.count[0] > 600 { m.count[0] + 1 } else { 0 };
+        if m.count[0] == 601 {
+            m.say("entity.zombie.ambient", cx.events);
+        }
+        if m.count[0] > 900 {
+            m.say(match m.species {
+                Species::Husk => "entity.husk.converted_to_zombie",
+                Species::Frostbite => "entity.frostbite.converted_to_zombie",
+                _ => "entity.zombie.converted_to_drowned",
+            }, cx.events);
+            (m.count[0], m.becomes) = (0, Some(s));
+            return;
+        }
+    }
+    if let Some(s) = snow {
+        let p = m.at.map(|v| (v + 0.1).floor() as i32);
+        let inside = cx.w.info(p[0], p[1], p[2]).is_some_and(|i| i.block == "powder_snow");
+        m.count[1] = if inside { m.count[1] + 1 } else { 0 };
+        if m.count[1] > 440 {
+            m.say(match m.species {
+                Species::Husk => "entity.husk.converted_to_zombie",
+                Species::Drowned => "entity.drowned.converted_to_zombie",
+                _ => "entity.zombie.converted_to_frostbite",
+            }, cx.events);
+            (m.count[1], m.becomes) = (0, Some(s));
+        }
+    }
+}
+/// `Villager.wantsToPickUp`: what one can eat, and sow; see `goals::village` for how it is counted.
+fn gathers(m: &mut Mob, cx: &mut Cx) {
+    let near = |at: [f64; 3]| (at[0] - m.at[0]).abs() < 1.3 && (at[2] - m.at[2]).abs() < 1.3 && (at[1] - m.at[1]).abs() < 1.5;
+    let found = cx.lying.iter().filter(|l| near(l.at)).find_map(|l| {
+        let (count, by, seed) = match l.ware.name {
+            "bread" => (0, 4, None),
+            "carrot" | "carrots" => (0, 1, Some(1)),
+            "potato" | "potatoes" => (0, 1, Some(2)),
+            "beetroot" => (0, 1, None),
+            "wheat" => (4, 1, None),
+            "wheat_seeds" => (6, 1, Some(0)),
+            "beetroot_seeds" => (6, 1, Some(3)),
+            "bone_meal" => (1, 1, None),
+            _ => return None,
+        };
+        Some((l.at, count, by, seed))
+    });
+    if let Some((at, count, by, seed)) = found.filter(|f| m.count[f.1] < 256) {
+        m.count[count] += by;
+        if let Some(kind) = seed {
+            m.color = kind;
+            // Carrots and potatoes are their own seeds.
+            m.count[6] += (count == 0) as i32;
+        }
+        cx.events.push(Event::Take { by: m.id, at });
+    }
+}
+/// `ageBoundaryReached`: it has just grown up.
+pub(super) fn grown(m: &mut Mob, events: &mut Vec<Event>) {
+    match m.species {
+        Species::Turtle => events.push(Event::Drop { name: "turtle_scute", count: 1, at: m.at }),
+        Species::Goat => m.might = 2.0,
+        _ => {}
     }
 }
 

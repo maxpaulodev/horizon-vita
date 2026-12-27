@@ -126,6 +126,21 @@ impl Species {
     pub fn name(self) -> &'static str {
         self.kind().name
     }
+    /// Those of the game's class `Zombie`.
+    pub fn zombie(self) -> bool {
+        matches!(self, Self::Zombie | Self::Husk | Self::Drowned | Self::Frostbite | Self::ZombieVillager)
+    }
+    /// Those of its class `AbstractIllager`, and with them the others that go on raids.
+    pub fn illager(self) -> bool {
+        matches!(self, Self::Pillager | Self::Vindicator | Self::Evoker)
+    }
+    pub fn raider(self) -> bool {
+        self.illager() || matches!(self, Self::Witch | Self::Ravager)
+    }
+    /// Those of its class `Monster`: neither slimes nor phantoms, which are `Enemy` alone.
+    pub fn monster(self) -> bool {
+        self.kind().hostile() && !matches!(self, Self::Slime | Self::SulfurCube | Self::Phantom | Self::ZombieHorse | Self::ZombieNautilus)
+    }
     pub fn by_name(n: &str) -> Option<Self> {
         // Up to 0.6 the creeper was called so here.
         let n = if n == "puffer" { "creeper" } else { n.strip_prefix("minecraft:").unwrap_or(n) };
@@ -193,7 +208,7 @@ impl Species {
             k("cave_spider", [0.7, 0.5, 0.45], [12.0, 0.3, 2.0, 0.0, 16.0, 0.0], Class::Monster, Goes::Walk, Young::None, false, false, 80, ["entity.spider.ambient", "entity.spider.hurt", "entity.spider.death"], "entity.spider.step", &[]),
             k("enderman", [0.6, 2.9, 2.55], [40.0, 0.3, 7.0, 0.0, 64.0, 0.0], Class::Monster, Goes::Walk, Young::None, false, false, 80, ["entity.enderman.ambient", "entity.enderman.hurt", "entity.enderman.death"], "", &[]),
             k("silverfish", [0.4, 0.3, 0.13], [8.0, 0.25, 1.0, 0.0, 16.0, 0.0], Class::Monster, Goes::Walk, Young::None, false, false, 80, ["entity.silverfish.ambient", "entity.silverfish.hurt", "entity.silverfish.death"], "entity.silverfish.step", &[]),
-            k("slime", [0.52, 0.52, 0.325], [20.0, 0.7, 2.0, 0.0, 16.0, 0.0], Class::Monster, Goes::Cube, Young::None, false, true, 80, ["", "entity.slime.hurt", "entity.slime.death"], "", &[]),
+            k("slime", [0.52, 0.52, 0.325], [20.0, 0.7, 2.0, 0.0, 16.0, 0.0], Class::Monster, Goes::Cube, Young::None, false, false, 80, ["", "entity.slime.hurt", "entity.slime.death"], "", &[]),
             k("sulfur_cube", [0.49, 0.49, 0.175], [20.0, 0.7, 0.0, 0.0, 16.0, 0.0], Class::Monster, Goes::Cube, Young::None, false, false, 80, ["", "entity.sulfur_cube.hurt", "entity.sulfur_cube.death"], "", &[]),
             k("witch", [0.6, 1.95, 1.62], [26.0, 0.25, 2.0, 0.0, 16.0, 0.0], Class::Monster, Goes::Walk, Young::None, false, false, 80, ["entity.witch.ambient", "entity.witch.hurt", "entity.witch.death"], "", &[]),
             k("phantom", [0.9, 0.5, 0.175], [20.0, 0.7, 2.0, 0.0, 16.0, 0.0], Class::Monster, Goes::Swoop, Young::None, true, true, 80, ["entity.phantom.ambient", "entity.phantom.hurt", "entity.phantom.death"], "", &[]),

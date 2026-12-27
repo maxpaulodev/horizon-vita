@@ -728,6 +728,32 @@ impl App {
                 None => models::block(&mut mv.atlas, &look.states[self.blocks.shown(d.stack.item) as usize].quads, uv, tints(d.at), &f(view.size), l),
             }
         }
+        // What an enderman carries, a panda eats, an allay gathers, and the block in a cube of sulfur.
+        for m in sim.mobs.iter().filter(|m| m.carries != 0 && m.held.is_none() && m.alive()) {
+            let s = m.shown(part);
+            let eye = sim.eye();
+            let at: Vec3 = std::array::from_fn(|i| (s.at[i] - eye[i]) as f32);
+            if !shows(at, 1.5) {
+                continue;
+            }
+            let k = if m.baby() { 0.5 } else { 1.0 };
+            let (before, up, size, nod) = match m.species {
+                Species::Enderman => (0.77, 0.87, 0.5, 0.35),
+                Species::SulfurCube => (0.0, 0.283 * m.size as f32, 0.5 * m.size as f32, 0.0),
+                Species::Allay => (0.28, 0.22, 0.2, 0.0),
+                Species::Panda if m.is(flag::SIT) => (0.65 * k, 0.6 * k, 0.5, 0.0),
+                _ => continue,
+            };
+            let (sin, cos) = s.yaw.to_radians().sin_cos();
+            let at = [at[0] - sin * before, at[1] + up, at[2] + cos * before];
+            let turn = s.yaw.to_radians() + if m.species == Species::Enderman { std::f32::consts::FRAC_PI_4 } else { 0.0 };
+            let f = Frame::EYE.at(at, [nod, turn, 0.0], size);
+            let l = light(s.at);
+            match art::flat(&self.blocks.get(m.carries).block) {
+                Some(p) => models::extruded(&mut mv.art, p, &f, &math::moved([0.0; 3]), l),
+                None => models::block(&mut mv.atlas, &look.states[self.blocks.shown(m.carries) as usize].quads, uv, tints(s.at), &f, l),
+            }
+        }
         for o in &sim.orbs {
             let mut at = from_eye(o.last, o.at);
             if !shows(at, 1.0) {

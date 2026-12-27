@@ -408,7 +408,7 @@ version = "0.1.0"
 
 [[package]]
 name = "horizon-vita"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "horizon-vita-core",
  "horizon-vita-land",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "horizon-vita-convert"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "horizon-assets",
  "horizon-core",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "horizon-vita-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "horizon-core",
  "horizon-world",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "horizon-vita-land"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "horizon-core",
  "horizon-vita-core",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "horizon-vita-ogg"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "symphonia",
 ]

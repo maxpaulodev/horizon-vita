@@ -84,22 +84,39 @@ impl Mob {
                 self.hop(cx);
                 self.walk(cx.w, own);
             }
+            Goes::Both if self.species == Species::Turtle => self.trudge(own),
+            // `Drowned.DrownedMoveControl`: it swims only after somebody in the water, or up to the land.
+            Goes::Both if self.species == Species::Drowned => {
+                let foe = self.foe.and_then(|w| cx.foe(w));
+                let lands = self.is(flag::HOMING);
+                self.glides = self.wet && (lands || foe.is_some_and(|f| f.wet));
+                if self.glides {
+                    if lands || foe.is_some_and(|f| f.at[1] > self.at[1]) {
+                        self.velocity[1] += 0.002;
+                    }
+                    self.swim(own, 0.0, 0.005);
+                } else {
+                    if !self.on_ground {
+                        self.velocity[1] -= 0.008;
+                    }
+                    self.walk(cx.w, own);
+                }
+            }
+            // `SmoothSwimmingMoveControl` on land: slowly, and only once it faces where it goes.
             Goes::Both if !self.wet => {
-                // `Turtle.TurtleMoveControl` and `SmoothSwimmingMoveControl` on land.
-                let own = match self.species {
-                    Species::Turtle => (own * 0.5).max(0.06),
-                    Species::Axolotl => own * 0.15,
-                    Species::Frog => own * 0.1 / 0.6,
-                    _ => own,
-                };
-                self.walk(cx.w, own);
+                let Move::To(to) = self.moving else { return self.halt() };
+                self.moving = Move::Wait;
+                self.face(to, 10.0);
+                let off = wrap(facing(self.at, to).0 - self.yaw).abs();
+                self.speed_now = self.speed * own * if self.species == Species::Axolotl { 0.5 } else { 0.1 } * (1.0 - ((off - 10.0) / 50.0).clamp(0.0, 1.0));
+                (self.ahead, self.side) = (self.speed_now, 0.0);
             }
             Goes::Both => {
-                let (turtle, drowned) = (self.species == Species::Turtle, self.species == Species::Drowned);
-                if self.species != Species::Drowned || self.foe.is_some() {
+                let frog = self.species == Species::Frog;
+                if frog {
                     self.velocity[1] += 0.005;
                 }
-                self.swim(own, if turtle || drowned { 0.0 } else if self.species == Species::Axolotl { 0.1 } else { 0.02 }, if drowned { 0.005 } else { 0.0 });
+                self.swim(own, if frog { 0.02 } else { 0.1 }, 0.0);
             }
             Goes::Swim => {
                 self.velocity[1] += 0.005;
@@ -161,6 +178,36 @@ impl Mob {
             Goes::Cube => self.bounce(cx, own),
         }
     }
+    /// `Turtle.TurtleMoveControl`: far from home it swims slowly, and on land it hardly gets on.
+    fn trudge(&mut self, own: f32) {
+        let mut speed = self.speed_now;
+        if self.wet {
+            self.velocity[1] += 0.005;
+            if self.home.is_none_or(|h| distance2(self.at, h.map(|v| v as f64 + 0.5)) > 256.0) {
+                speed = (speed / 2.0).max(0.08);
+            }
+            if self.baby() {
+                speed = (speed / 3.0).max(0.06);
+            }
+        } else if self.on_ground {
+            speed = (speed / 2.0).max(0.06);
+        }
+        self.side = 0.0;
+        if let Move::To(to) = self.moving
+            && !self.idle_nav()
+        {
+            let d: [f64; 3] = std::array::from_fn(|i| to[i] - self.at[i]);
+            let l = d.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-5);
+            self.face(to, 90.0);
+            self.body_yaw = self.yaw;
+            speed += (self.speed * own - speed) * 0.125;
+            self.velocity[1] += speed * (d[1] / l) as f32 * 0.1;
+        } else {
+            speed = 0.0;
+        }
+        self.moving = Move::Wait;
+        (self.speed_now, self.ahead) = (speed, speed);
+    }
     fn walk(&mut self, w: &dyn World, own: f32) {
         match self.moving {
             Move::Strafe(ahead, side) => {
@@ -205,7 +252,7 @@ impl Mob {
     /// Horses, golems and the like walk up whole blocks.
     fn is_tall_stepper(&self) -> bool {
         use Species as S;
-        matches!(self.species, S::IronGolem | S::Horse | S::Donkey | S::Mule | S::SkeletonHorse | S::ZombieHorse | S::Llama | S::TraderLlama | S::Ravager | S::Enderman | S::Camel | S::Frog)
+        matches!(self.species, S::IronGolem | S::Horse | S::Donkey | S::Mule | S::SkeletonHorse | S::ZombieHorse | S::Llama | S::TraderLlama | S::Ravager | S::Enderman | S::Camel | S::Frog | S::Turtle | S::Axolotl | S::Drowned | S::Creaking)
     }
     /// `Rabbit`'s jump and move controls: it gets on by leaps alone, with a rest after each.
     fn hop(&mut self, cx: &mut Cx) {
@@ -337,7 +384,7 @@ impl Mob {
             self.count[0] -= 1;
             if self.count[0] < 0 {
                 self.count[0] = self.random.int(20) + 10;
-                if self.foe.is_some() {
+                if self.count[2] == 1 {
                     self.count[0] /= 3;
                 }
                 self.ahead = self.speed_now;
@@ -357,7 +404,12 @@ impl Mob {
     }
     /// `LivingEntity.jumpFromGround`.
     pub(super) fn leap(&mut self) {
-        self.velocity[1] = 0.42;
+        self.velocity[1] = match self.species {
+            Species::Horse | Species::SkeletonHorse => 0.7,
+            Species::Donkey | Species::Mule | Species::Llama | Species::TraderLlama => 0.5,
+            Species::ZombieHorse => 0.6,
+            _ => 0.42,
+        };
         self.on_ground = false;
     }
 
@@ -464,11 +516,14 @@ impl Mob {
     /// `LivingEntity.travel` on the ground, in the air and in water.
     pub(super) fn travel(&mut self, w: &dyn World) {
         let k = self.kind();
-        let ground = matches!(k.goes, Goes::Walk | Goes::Hop | Goes::Cube) || k.goes == Goes::Both && !self.wet;
+        let ground = matches!(k.goes, Goes::Walk | Goes::Hop | Goes::Cube) || k.goes == Goes::Both && (!self.wet || self.species == Species::Drowned && !(self.glides && self.under));
         if ground {
             self.up = 0.0;
         }
-        let slip = if self.on_ground { 0.6 } else { 1.0 };
+        // What it stands on and in.
+        let feel = |dy: f64| w.info(self.at[0].floor() as i32, (self.at[1] + dy).floor() as i32, self.at[2].floor() as i32).map(|i| (i.feel, i.block.as_str()));
+        let (under, inside) = (feel(-0.500_001).unwrap_or_default(), feel(0.01).unwrap_or_default());
+        let slip = if self.on_ground { under.0.friction } else { 1.0 };
         let swims = self.wet && !ground;
         match k.goes {
             Goes::Squid | Goes::Swoop | Goes::Ghost => {}
@@ -479,10 +534,13 @@ impl Mob {
                 _ => self.speed_now,
             }),
             Goes::Fly if self.species == Species::Allay => self.go(self.speed_now),
-            _ => self.go(if self.wet || !self.on_ground { 0.02 } else { self.speed_now }),
+            _ => self.go(if self.wet || !self.on_ground { 0.02 } else { self.speed_now * 0.216 / slip.powi(3) }),
         }
         let size = [self.width(), self.height()];
-        let want = self.velocity;
+        // `makeStuckInBlock`: webs, bushes and loose snow hold most of them back.
+        let held = inside.0.hold[0] > 0.0
+            && !matches!((inside.1, self.species), ("cobweb", Species::Spider | Species::CaveSpider) | ("powder_snow", Species::Frostbite | Species::Fox | Species::Rabbit | Species::Silverfish) | ("sweet_berry_bush", Species::Fox | Species::Bee));
+        let want: [f32; 3] = if held { std::array::from_fn(|i| self.velocity[i] * inside.0.hold[i]) } else { self.velocity };
         let mut got = if k.goes == Goes::Ghost { want } else { sweep(self.at, want, size, w) };
         if self.on_ground && (got[0] != want[0] || got[2] != want[2]) {
             // Up half steps without a jump, as all walkers.
@@ -499,23 +557,41 @@ impl Mob {
         self.bumped = got[0] != want[0] || got[2] != want[2];
         let landed = want[1] < 0.0 && got[1] != want[1];
         self.on_ground = landed || (self.on_ground && want[1] == 0.0);
-        let safe = match self.species {
-            Species::Goat => 10.0,
-            Species::Fox | Species::Camel | Species::Frog | Species::Rabbit | Species::Horse | Species::Donkey | Species::Mule | Species::Llama => 6.0,
-            _ => 3.0,
-        };
-        if landed && self.fall > safe {
-            self.thud = (self.fall - safe).ceil();
+        if landed && self.fall > 0.0 {
+            // `calculateFallDamage`: how far each falls unharmed, what is left of the rest, and what the ground takes off.
+            let (safe, part, less) = match self.species {
+                Species::Goat => (3.0, 1.0, 10.0),
+                Species::Frog => (3.0, 1.0, 5.0),
+                Species::Fox => (5.0, 1.0, 0.0),
+                Species::Horse | Species::Donkey | Species::Mule | Species::SkeletonHorse | Species::ZombieHorse | Species::Llama | Species::TraderLlama | Species::Camel => (6.0, 0.5, 0.0),
+                _ => (3.0, 1.0, 0.0),
+            };
+            let soft = match under.1 {
+                "hay_block" | "honey_block" => 0.2,
+                "slime_block" => 0.0,
+                n if n.ends_with("_bed") => 0.5,
+                _ => 1.0,
+            };
+            self.thud = ((self.fall + 1e-6 - safe).max(0.0) * soft * part).floor() - less;
+            if self.species == Species::Creeper {
+                self.swell = (self.swell + (self.fall * 1.5) as i32).min(super::FUSE - 5);
+            }
         }
-        self.fall = if landed || self.wet || k.light || matches!(k.goes, Goes::Ghost) { 0.0 } else { self.fall - got[1].min(0.0) };
-        let mut v = self.velocity;
+        self.fall = if landed || self.wet || held || k.light || matches!(k.goes, Goes::Ghost) { 0.0 } else { self.fall - got[1].min(0.0) };
+        let mut v = if held { [0.0; 3] } else { self.velocity };
         (0..3).filter(|&i| got[i] != want[i] && (i == 1 || got[i].abs() < want[i].abs())).for_each(|i| v[i] = 0.0);
         let climbs = matches!(self.species, Species::Spider | Species::CaveSpider);
         if climbs && self.bumped {
             v[1] = 0.2;
             self.fall = 0.0;
         }
-        let still = self.foe.is_none();
+        // Most sink slowly where they have nobody in mind.
+        let sinks = match self.species {
+            Species::Frog | Species::Axolotl | Species::Nautilus | Species::ZombieNautilus | Species::Drowned => false,
+            Species::Turtle => self.foe.is_none() && !(self.is(flag::HOMING) && self.home.is_some_and(|h| distance2(self.at, h.map(f64::from)) < 400.0)),
+            Species::Guardian | Species::ElderGuardian => self.foe.is_none() && !self.is(flag::DANCE),
+            _ => self.foe.is_none(),
+        };
         match k.goes {
             // It pushes itself on, `ways::squid`.
             Goes::Squid => {
@@ -533,7 +609,7 @@ impl Mob {
             Goes::Ghost => v = [v[0] * 0.91, v[1] * 0.98, v[2] * 0.91],
             _ if swims && !matches!(k.goes, Goes::Fly | Goes::Flutter) => {
                 v.iter_mut().for_each(|a| *a *= 0.9);
-                if still {
+                if sinks {
                     v[1] -= 0.005;
                 }
             }
@@ -549,9 +625,11 @@ impl Mob {
                     v[1] = 0.3;
                 }
             }
+            _ if self.is(flag::SOARS) && !self.on_ground => v[1] -= 0.08,
             _ => {
-                v[0] *= slip * 0.91;
-                v[2] *= slip * 0.91;
+                let factor = if inside.0.speed != 1.0 { inside.0.speed } else { under.0.speed };
+                v[0] *= slip * 0.91 * factor;
+                v[2] *= slip * 0.91 * factor;
                 v[1] = (v[1] - 0.08) * 0.98;
                 if matches!(self.species, Species::Parrot | Species::Chicken) && !self.on_ground && v[1] < 0.0 {
                     v[1] *= 0.6;

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 /// Samples a second in the file: as much as the console's speaker gives back.
 const RATE: u32 = 24000;
 /// What is taken along besides what every block is walked on, dug and placed with: names that begin so.
-const WANTED: [&str; 62] = [
+const WANTED: [&str; 64] = [
     "ambient.cave", "ambient.underwater.enter", "ambient.underwater.exit", "enchant.thorns", "item.", "ui.", "weather.rain",
     // Blocks that do something.
     "block.anvil.", "block.bamboo_wood_", "block.barrel.", "block.beehive.", "block.bell.", "block.blastfurnace.", "block.brewing_stand.", "block.bubble_column.", "block.campfire.", "block.cherry_wood_", "block.chest.", "block.composter.",
@@ -19,10 +19,10 @@ const WANTED: [&str; 62] = [
     "block.creaking_heart.", "block.sculk_shrieker.", "block.trial_spawner.", "block.sculk.charge",
     // Who and what moves about besides the mobs, which are all taken.
     "entity.arrow.", "entity.boat.", "entity.evoker_fangs.", "entity.experience_", "entity.fish", "entity.generic.", "entity.item.", "entity.lightning_bolt.", "entity.player.", "entity.snowball.", "entity.splash_potion.", "entity.tnt.",
-    "entity.painting.", "entity.item_frame.", "item.trident.hit",
+    "entity.painting.", "entity.item_frame.", "item.trident.hit", "entity.puffer_fish.", "block.cave_vines.",
 ];
 /// Of those the ones that are large and never heard here.
-const UNWANTED: [&str; 9] = ["item.goat_horn", "item.elytra.flying", "item.trident.r", "item.trident.t", "entity.villager.work_", "item.mace", "item.armor.equip_wolf", "ui.hud", "ui.toast"];
+const UNWANTED: [&str; 8] = ["item.goat_horn", "item.elytra.flying", "item.trident.r", "item.trident.t", "item.mace", "item.armor.equip_wolf", "ui.hud", "ui.toast"];
 /// The old pieces of the game's own music, which it plays now and then.
 const MUSIC: [&str; 12] = ["clark", "danny", "dry_hands", "haggstrom", "key", "living_mice", "mice_on_venus", "minecraft", "oxygene", "subwoofer_lullaby", "sweden", "wet_hands"];
 

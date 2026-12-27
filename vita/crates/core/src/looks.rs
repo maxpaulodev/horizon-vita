@@ -234,7 +234,9 @@ pub fn dress(m: &Mob, out: &mut Vec<Dress>) {
         }
         S::SulfurCube => {
             let small = m.size <= 1;
-            if small { put!("sulfur_cube_small#inner", "sulfur_cube/sulfur_cube_inner_small", white, false, 255) } else { put!("sulfur_cube#inner", "sulfur_cube/sulfur_cube_inner", white, false, 255) }
+            // `SulfurCubeInnerLayer`: a block takes the place of what is inside.
+            if m.is_ball() {
+            } else if small { put!("sulfur_cube_small#inner", "sulfur_cube/sulfur_cube_inner_small", white, false, 255) } else { put!("sulfur_cube#inner", "sulfur_cube/sulfur_cube_inner", white, false, 255) }
             if small { put!("sulfur_cube_small#main", "sulfur_cube/sulfur_cube_outer_small", white, false, 255) } else { put!("sulfur_cube#main", "sulfur_cube/sulfur_cube_outer", white, false, 255) }
         }
         S::Witch => put!("witch#main", "witch/witch", white, false, 255),
@@ -438,7 +440,7 @@ mod tests {
             for look in 0..16 * 32 * 2 {
                 (m.look, m.second, m.color, m.size) = ((look % 16) as u8, (look % 15) as u8, (look % 16) as u8, look % 3);
                 m.growth = if look & 512 != 0 { -1 } else { 0 };
-                m.flags = look as u32 / 16 % 32 * 7;
+                m.flags = look as u64 / 16 % 32 * 7;
                 m.health = (look % 100) as f32;
                 dress(&m, &mut out);
             }

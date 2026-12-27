@@ -410,7 +410,7 @@ pub fn setup(m: &Mob, s: &State, p: &mut Poses) {
         S::Turtle => turtle(p, s, &Turtle { on_land: !m.wet && m.on_ground, laying_egg: m.is(flag::LAYING), has_egg: m.is(flag::EGG) }),
         S::Fox => fox(p, s, &Fox { crouching: m.is(flag::CROUCH), sleeping: m.is(flag::SLEEP), sitting: m.is(flag::SIT), pouncing: m.is(flag::POUNCE), faceplanted: m.is(flag::PLANTED), head_roll_angle: v[0] * 0.11 * PI, crouch_amount: v[1], leg_motion_pos: s.age * 0.67 * 3.0 }),
         S::Wolf => wolf(p, s, m, v),
-        S::Cat | S::Ocelot => feline(p, s, &Feline { crouching: m.is(flag::CROUCH), sprinting: m.speed_wanted() >= 1.33, sitting: m.is(flag::SIT), lie_down: v[0], lie_down_tail: v[1], relax_one: v[2] }),
+        S::Cat | S::Ocelot => feline(p, s, &Feline { crouching: m.is(flag::CROUCH), sprinting: m.speed_wanted() >= 1.33, sitting: m.is(flag::SIT | flag::POSE) && !m.is(flag::REST), lie_down: v[0], lie_down_tail: v[1], relax_one: v[2] }),
         S::Parrot => parrot(p, s, if m.is(flag::DANCE) { ParrotPose::Party } else if m.is(flag::SIT) { ParrotPose::Sitting } else if !m.on_ground { ParrotPose::Flying } else { ParrotPose::Standing }, (v[0].msin() + 1.0) * v[1]),
         S::Bee => bee(p, s, &Bee { has_stinger: !m.is(flag::STUNG), on_ground: m.on_ground && m.velocity.iter().all(|v| v.abs() < 1e-3), angry: m.is(flag::ANGRY), roll_amount: v[2] }),
         S::Bat => bat(p, s, m.is(flag::REST), &clock(0), &clock(1)),

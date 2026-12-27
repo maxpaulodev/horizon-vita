@@ -34,6 +34,9 @@ impl Random {
         (((self.next(26) as i64) << 27) + self.next(27) as i64) as f64 / (1i64 << 53) as f64
     }
     /// -1..1, most often near 0.
+    pub fn gaussian(&mut self) -> f64 {
+        (-2.0 * (1.0 - self.double()).ln()).sqrt() * (std::f64::consts::TAU * self.double()).cos()
+    }
     pub fn triangle(&mut self) -> f32 {
         self.float() - self.float()
     }

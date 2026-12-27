@@ -129,6 +129,7 @@ impl Sim {
         let mut damage = (damage * (0.2 + full * full * 0.8) - self.weakened()).max(0.0);
         let p = &self.player;
         let (from, yaw) = (p.pos, p.yaw);
+        let eye = self.eye();
         let hard = full > 0.9 && p.fall > 0.0 && !p.on_ground && !p.wet && !p.climbing && !self.sprinting;
         if hard {
             damage *= 1.5;
@@ -136,10 +137,22 @@ impl Sim {
         let push = self.sprinting && full > 0.9;
         let mut events = Vec::new();
         let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) else { return };
+        if m.is_ball() {
+            let sight = math::forward(self.player.yaw, self.player.pitch);
+            m.kick(land.world(), damage, eye, from, sight, &mut events);
+            self.tire(0.1);
+            self.carry_out(land, events);
+            return;
+        }
         let struck = m.damage(damage, Some(from), Some(Who::Player), &mut events);
         if struck && push {
             m.knock(0.5, yaw.sin() as f64, -yaw.cos() as f64);
         }
+        // `Guardian.hurtServer`: its thorns, while it stays where it is.
+        if struck && matches!(m.species, Species::Guardian | Species::ElderGuardian) && !m.is(flag::DANCE) {
+            events.push(Event::Hurt { who: Who::Player, damage: 2.0, from: m.at, by: id, ill: None, push: 0.0 });
+        }
+        let murdered = struck && m.species == Species::Villager && !m.alive();
         let at = [m.at[0], m.at[1] + m.height() as f64 * 0.7, m.at[2]];
         let blow = if !struck {
             "entity.player.attack.nodamage"
@@ -155,6 +168,12 @@ impl Sim {
             self.say("entity.player.attack.knockback", from, 1.0, 1.0);
         }
         if struck {
+            // `Villager.tellWitnessesThatIWasMurdered`.
+            if murdered {
+                for w in self.mobs.iter_mut().filter(|w| w.id != id && w.species == Species::Villager && distance2(w.at, at) < 256.0) {
+                    w.count[5] += 125;
+                }
+            }
             self.quarry = Some((id, self.ticks));
             self.tire(0.1);
             if hard {
@@ -243,9 +262,39 @@ impl Sim {
         (!self.sneaking || self.inventory.hand().empty()) && self.use_block(land, h)
     }
 
+    /// `BeehiveBlock.useItemOn`: shears for its comb, a bottle for its honey, once it is full.
+    fn harvest(&mut self, land: &mut dyn Land, p: [i32; 3]) -> bool {
+        let held = Thing::of(self.inventory.hand().item).map_or("", |t| t.name());
+        if !matches!(held, "shears" | "glass_bottle") || self.hives.get(&p).is_none_or(|h| h.honey < 5) {
+            return false;
+        }
+        if held == "shears" {
+            self.say("block.beehive.shear", middle(p), 1.0, 1.0);
+            if let Some(i) = items::by_name(land.blocks(), "honeycomb") {
+                self.drop(Stack::new(i, 3), [p[0] as f64 + 0.5, p[1] as f64 + 0.5, p[2] as f64 + 0.5]);
+            }
+            self.wear(1);
+        } else {
+            self.say("item.bottle.fill", middle(p), 1.0, 1.0);
+            self.swap("honey_bottle");
+        }
+        if let Some(h) = self.hives.get_mut(&p) {
+            h.honey = 0;
+        }
+        self.sweeten(land, p, 0);
+        // `CampfireBlock.isSmokeyPos`: smoke keeps them calm.
+        let smoke = (1..=5).map(|i| [p[0], p[1] - i, p[2]]).find(|q| land.info(q[0], q[1], q[2]).is_none_or(|i| !i.boxes.is_empty())).and_then(|q| land.block(q[0], q[1], q[2])).is_some_and(|id| land.blocks().get(id).block.ends_with("campfire") && land.blocks().property(id, "lit") == Some("true"));
+        if !smoke {
+            self.rouse(p, true);
+        }
+        true
+    }
     fn use_block(&mut self, land: &mut dyn Land, h: Hit) -> bool {
         let p = h.at;
         let Some(id) = land.block(p[0], p[1], p[2]) else { return false };
+        if matches!(land.blocks().get(id).block.as_str(), "beehive" | "bee_nest") {
+            return self.harvest(land, p);
+        }
         let b = land.blocks();
         let info = b.get(id);
         let property = |k: &str| b.property(id, k).unwrap_or("");
@@ -337,8 +386,23 @@ impl Sim {
             self.weather.clear();
             (self.awake, self.days) = (0, self.days + 1);
             self.mobs.retain(|m| m.kind().class != Class::Monster || m.is(flag::KEEP));
+            self.morning_gift();
             "Good morning"
         });
+    }
+
+    /// `Cat.CatRelaxOnOwnerGoal`: one that was free to lie down beside its owner brings something, seven times in ten.
+    fn morning_gift(&mut self) {
+        let me = self.player.pos;
+        let near = |m: &&Mob| m.species == Species::Cat && m.is(flag::TAME) && !m.is(flag::SIT) && m.alive() && distance2(m.at, me) <= 100.0;
+        let Some(at) = self.mobs.iter().find(near).map(|m| m.at) else { return };
+        if self.random.float() >= 0.7 {
+            return;
+        }
+        let all = ["rabbit_hide", "rabbit_foot", "chicken", "feather", "rotten_flesh", "string", "phantom_membrane"];
+        if let Some(t) = Thing::named(all[(self.random.int(62) / 10) as usize]) {
+            self.drop(Stack::new(t.id(), 1), [at[0], at[1] + 0.2, at[2]]);
+        }
     }
 
     /// Uses the held thing on whatever is pointed at.
@@ -458,6 +522,9 @@ impl Sim {
         }
         for (p, id) in made.iter().rev() {
             self.change(land, *p, *id);
+            if matches!(land.blocks().get(*id).block.as_str(), "beehive" | "bee_nest") {
+                self.hives.insert(*p, super::wild::Hive { bees: 0, honey: 0, wait: 0 });
+            }
         }
         // Its neighbours may reach out for it at once.
         self.sound(Sound::Block(Deed::Place, made[0].1), middle(made[0].0));
@@ -468,7 +535,14 @@ impl Sim {
     /// Offers what is held to a mob. Returns whether it answered.
     fn use_on(&mut self, id: u32, thing: Option<Thing>, land: &dyn Land) -> bool {
         use Species as S;
-        let name = thing.map_or("", |t| t.name());
+        let held = self.inventory.hand();
+        let name = match thing {
+            Some(t) => t.name(),
+            None if held.empty() => "",
+            None => land.blocks().get(held.item).block.as_str(),
+        };
+        let whole = thing.is_none() && !held.empty() && land.blocks().get(held.item).solid();
+        let near = distance2(self.player.pos, self.mobs.iter().find(|m| m.id == id).map_or([0.0; 3], |m| m.at)) < 9.0;
         let Some(m) = self.mobs.iter_mut().find(|m| m.id == id && m.alive()) else { return false };
         let (at, top, s) = (m.at, m.height() as f64, m.species);
         let above = [at[0], at[1] + top * 0.8, at[2]];
@@ -481,6 +555,8 @@ impl Sim {
             S::Wolf => Some((name == "bone" && !m.is(flag::ANGRY), 3)),
             S::Cat => Some((matches!(name, "cod" | "salmon"), 3)),
             S::Parrot => Some((name.ends_with("_seeds"), 10)),
+            // It has to come by itself.
+            S::Ocelot => Some((matches!(name, "cod" | "salmon") && m.is(flag::TEMPTED) && near, 3)),
             _ => None,
         };
         match (name, s) {
@@ -534,16 +610,78 @@ impl Sim {
                 self.say("entity.iron_golem.repair", at, 1.0, 1.0);
                 self.swap("");
             }
-            (_, S::Allay) if thing.is_some() && m.held.is_none() => {
-                m.held = thing;
-                m.set(flag::KEEP, true);
+            (_, S::Allay) if name != "" && m.carries == 0 => {
+                (m.held, m.carries) = (thing, held.item);
+                m.set(flag::KEEP | flag::TAME, true);
                 self.say("entity.allay.item_given", at, 2.0, 1.0);
                 self.swap("");
             }
-            ("", S::Allay) if m.held.is_some() => {
-                let t = m.held.take().expect("it holds something");
+            ("", S::Allay) if m.carries != 0 => {
+                // With what it gathered.
+                let (item, more) = (std::mem::take(&mut m.carries), std::mem::take(&mut m.count[1]));
+                m.held = None;
+                m.set(flag::TAME, false);
                 self.say("entity.allay.item_taken", at, 2.0, 1.0);
-                self.drop(Stack::new(t.id(), 1), above);
+                self.drop(Stack::new(item, 1 + more.clamp(0, 63) as u8), above);
+            }
+            // `Creeper.mobInteract`.
+            ("flint_and_steel" | "fire_charge", S::Creeper) if m.count[0] == 0 => {
+                m.count[0] = 1;
+                self.say(if name == "fire_charge" { "item.firecharge.use" } else { "item.flintandsteel.use" }, at, 1.0, 1.0);
+                if name == "fire_charge" { self.swap("") } else { self.wear(1) }
+            }
+            // `ZombieVillager.mobInteract`: weak, it can be cured.
+            ("golden_apple", S::ZombieVillager) if m.count[2] == 0 && mobs::ills(&m.ills) & 4 != 0 => {
+                m.count[2] = 3600 + m.random.int(2401);
+                m.set(flag::KEEP, true);
+                m.ills.retain(|i| !matches!(i, Ill::Weak(_)));
+                self.say("entity.zombie_villager.cure", at, 1.0, 1.0);
+                self.swap("");
+            }
+            ("shears", S::SulfurCube) if m.carries != 0 => {
+                let item = std::mem::take(&mut m.carries);
+                m.count[3] = 100;
+                self.say("entity.sulfur_cube.eject", at, 1.0, 1.0);
+                self.drop(Stack::new(item, 1), above);
+                self.wear(1);
+            }
+            ("flint_and_steel" | "fire_charge", S::SulfurCube) if m.is_ball() => {
+                let mut events = Vec::new();
+                if !m.prime(land.world(), 120, &mut events) {
+                    return false;
+                }
+                self.say(if name == "fire_charge" { "item.firecharge.use" } else { "item.flintandsteel.use" }, at, 1.0, 1.0);
+                self.say("entity.tnt.primed", at, 1.0, 1.0);
+                if name == "fire_charge" { self.swap("") } else { self.wear(1) }
+            }
+            // For another block it gives back the one it has.
+            (_, S::SulfurCube) if whole && m.size > 1 && m.carries != held.item && m.count[4] == 0 && m.carries != 0 => {
+                let old = std::mem::replace(&mut m.carries, held.item);
+                self.say("entity.sulfur_cube.absorb", at, 1.0, 1.0);
+                self.swap("");
+                self.drop(Stack::new(old, 1), above);
+            }
+            (_, S::SulfurCube) if whole && m.size > 1 && m.carries == 0 => {
+                m.carries = held.item;
+                m.set(flag::KEEP, true);
+                self.say("entity.sulfur_cube.absorb", at, 1.0, 1.0);
+                self.swap("");
+            }
+            // `Dolphin.mobInteract`: for a fish it shows the way to a wreck.
+            ("cod" | "salmon" | "tropical_fish" | "pufferfish" | "cooked_cod" | "cooked_salmon", S::Dolphin) => {
+                if grown {
+                    m.set(flag::FED, true);
+                } else {
+                    m.growth += -m.growth / 10;
+                }
+                self.say("entity.dolphin.eat", at, 1.0, 1.0);
+                self.swap("");
+            }
+            // Chocolate is poison to them.
+            ("cookie", S::Parrot) => {
+                m.damage(1000.0, None, Some(Who::Player), &mut Vec::new());
+                self.say("entity.parrot.death", at, 1.0, 1.0);
+                self.swap("");
             }
             (_, S::Sheep) if dye.is_some_and(|d| d != m.color) && !m.is(flag::SHORN) => {
                 m.color = dye.expect("just looked at");
@@ -571,11 +709,27 @@ impl Sim {
                 self.dust(if lucky { mobs::Dust::Heart } else { mobs::Dust::Smoke }, above, 0.5, 7);
             }
             _ => {
-                let eats = thing.is_some_and(|t| m.eats(t));
-                if eats && tame && m.health < m.most {
-                    let t = thing.expect("it eats it");
-                    m.health = (m.health + t.item().food.map_or(2.0, |f| f.0 as f32 * 2.0)).min(m.most);
-                } else if eats && m.feed(thing.expect("it eats it")) {
+                let eats = m.eats(name);
+                // What each food heals: `Wolf`, `Cat`, `AbstractHorse.handleEating` and their like.
+                let points = thing.and_then(|t| t.item().food).map_or(1.0, |f| f.0 as f32);
+                let heals = match s {
+                    S::Wolf if tame => points * 2.0,
+                    S::Cat if tame => points,
+                    S::Horse | S::Donkey | S::Mule | S::SkeletonHorse | S::ZombieHorse => match name {
+                        "wheat" => 2.0,
+                        "sugar" => 1.0,
+                        "hay_block" => 20.0,
+                        "apple" | "carrot" => 3.0,
+                        "golden_carrot" => 4.0,
+                        _ => 10.0,
+                    },
+                    S::Llama | S::TraderLlama => if name == "hay_block" { 10.0 } else { 2.0 },
+                    S::Camel | S::Nautilus => 2.0,
+                    _ => 0.0,
+                };
+                if eats && heals > 0.0 && m.health < m.most {
+                    m.health = (m.health + heals).min(m.most);
+                } else if eats && !m.is(flag::POSE) | (s != S::Armadillo) && m.feed(name) {
                     self.dust(mobs::Dust::Heart, [at[0], at[1] + top * 0.8, at[2]], 0.6, 7);
                 } else if tame && matches!(s, S::Wolf | S::Cat | S::Parrot) {
                     let sits = m.is(flag::SIT);
@@ -649,7 +803,7 @@ impl Sim {
                     Shot::Ice => Some(Ill::Freeze(100)),
                     _ => None,
                 };
-                let push = if a.shot == Shot::Wind { 1.1 } else { 0.0 };
+                let push = 0.0;
                 let from = a.at;
                 let mut events = Vec::new();
                 match who {
@@ -661,11 +815,23 @@ impl Sim {
                         }
                         let m = self.mobs.iter_mut().find(|m| m.id == id).expect("it was just hit");
                         // `Breeze.hurtServer` and an enderman that is gone before it arrives.
-                        if m.species == Species::Breeze || m.species == Species::Enderman {
-                            m.hurt_at = m.age;
+                        if m.species == Species::Enderman && !matches!(a.shot, Shot::Wind) {
+                            m.count[3] = 1;
                             return false;
                         }
-                        if m.damage(damage, Some([m.at[0] - dir[0], 0.0, m.at[2] - dir[2]]), by, &mut events) {
+                        // `Breeze.deflection`: back it flies, at half its speed.
+                        if m.species == Species::Breeze {
+                            if a.shot != Shot::Wind {
+                                a.velocity = a.velocity.map(|v| v * -0.5);
+                                (a.by, a.own) = (Some(id), false);
+                                self.say("entity.breeze.deflect", from, 1.0, 1.0);
+                                return true;
+                            }
+                            return false;
+                        }
+                        if m.is_ball() {
+                            m.bat(land.world(), damage, a.last, &mut events);
+                        } else if m.damage(damage, Some([m.at[0] - dir[0], 0.0, m.at[2] - dir[2]]), by, &mut events) {
                             if let Some(ill) = ill {
                                 m.sicken(ill);
                             }
@@ -709,6 +875,21 @@ impl Sim {
             Shot::Wind => {
                 self.say("entity.breeze.wind_burst", at, 1.0, 1.0);
                 self.dust(mobs::Dust::Boom, at, 0.6, 3);
+                // `BreezeWindCharge.explode`: it hurts nobody, but all within six blocks are blown away.
+                let blown = |to: [f64; 3], feet: [f64; 3]| {
+                    let far = distance2(feet, at).sqrt() / 6.0;
+                    let l = distance2(to, at).sqrt().max(1e-3);
+                    (far < 1.0).then(|| std::array::from_fn::<f32, 3, _>(|i| ((to[i] - at[i]) / l * (1.0 - far)) as f32))
+                };
+                if let Some(v) = blown(self.eye(), self.player.pos).filter(|_| !self.player.flying) {
+                    (0..3).for_each(|i| self.player.velocity[i] += v[i]);
+                    self.player.on_ground = false;
+                }
+                for m in self.mobs.iter_mut().filter(|m| m.alive() && m.species != Species::Breeze) {
+                    if let Some(v) = blown(m.eye(), m.at) {
+                        (0..3).for_each(|i| m.velocity[i] += v[i]);
+                    }
+                }
             }
             Shot::Ice | Shot::Spit => self.dust(mobs::Dust::Snow, at, 0.2, 8),
             _ => self.say("entity.arrow.hit", at, 1.0, pitch),
@@ -721,7 +902,8 @@ impl Sim {
         let by = a.by.unwrap_or(0);
         let share = |p: [f64; 3]| 1.0 - distance2(p, at).sqrt() as f32 / 4.0;
         let mut on = vec![(Who::Player, share(self.player.pos))];
-        on.extend(self.mobs.iter().filter(|m| m.alive() && m.species != Species::Witch).map(|m| (Who::Mob(m.id), share(m.at))));
+        // Witches feel little of it.
+        on.extend(self.mobs.iter().filter(|m| m.alive()).map(|m| (Who::Mob(m.id), share(m.at) * if m.species == Species::Witch { 0.15 } else { 1.0 })));
         let events = on.into_iter().filter(|o| o.1 > 0.0).map(|(who, part)| {
             let some = |t: i32| ((t as f32 * part) as i32).max(20);
             let (damage, ill) = match a.shot {

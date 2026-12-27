@@ -225,7 +225,7 @@ impl Maker {
         }
         let built = chunk.structures().into_iter().filter_map(|(name, _, lo, hi)| {
             let what = bare(name);
-            matches!(what, "swamp_hut" | "monument" | "pillager_outpost" | "trial_chambers" | "ancient_city").then(|| Built { what: what.into(), lo, hi })
+            matches!(what, "swamp_hut" | "monument" | "pillager_outpost" | "trial_chambers" | "ancient_city" | "shipwreck" | "shipwreck_beached" | "ocean_ruin_cold" | "ocean_ruin_warm").then(|| Built { what: what.into(), lo, hi })
         }).collect();
         Column { x: at.x, z: at.z, sections, tints, loot, biomes: Some(biomes), dwellers, built }
     }

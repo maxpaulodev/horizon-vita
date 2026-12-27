@@ -162,6 +162,8 @@ pub struct Info {
     pub way: Way,
     /// What mining it gives; 0 = nothing.
     pub loot: u16,
+    /// What villagers have a use for.
+    pub site: Option<crate::mobs::goals::Site>,
 }
 
 pub struct Blocks {
@@ -404,6 +406,7 @@ impl Info {
             drops_down: matches!(block, "sand" | "red_sand" | "gravel") || block.ends_with("concrete_powder"),
             way: if matches!(kind, Kind::Door | Kind::Gate) && properties.contains("open=true") { Way::Open } else if kind == Kind::Cactus || kind == Kind::Fire { Way::Blocked } else if fluid { if lava { Way::Lava } else { Way::Water } } else if tall { Way::Fence } else if boxes.is_empty() { Way::Open } else { Way::Blocked },
             loot: 0,
+            site: crate::mobs::goals::Site::of(&s.name),
             boxes,
         }
     }
@@ -447,6 +450,10 @@ pub trait World {
     fn built(&self, _p: [i32; 3]) -> Option<&str> {
         None
     }
+    /// The nearest wreck or ruin that a dolphin may lead to.
+    fn treasure(&self, _p: [i32; 3]) -> Option<[i32; 3]> {
+        None
+    }
     /// Who and what the buildings of a column came with.
     fn dwellers(&self, _x: i32, _z: i32) -> &[crate::format::Dweller] {
         &[]
@@ -456,6 +463,9 @@ pub trait World {
     }
 }
 /// A world that can be changed. Light and meshes follow by themselves.
+/// The sea's level in the overworld.
+pub const SEA: i32 = 63;
+
 pub trait Land: World {
     fn set(&mut self, x: i32, y: i32, z: i32, id: u16) -> bool;
     fn world(&self) -> &dyn World;
@@ -639,6 +649,10 @@ pub mod tests {
         }
         all.push(part("oak_slab[type=top]".into(), vec![[0, 16, 0, 32, 32, 32]]));
         all.push(cube("oak_slab[type=double]"));
+        all.extend((0..9).map(|l| cube(&format!("composter[level={l}]"))));
+        for p in ["head", "foot"] {
+            all.push(part(format!("red_bed[facing=north,occupied=false,part={p}]"), vec![[0, 0, 0, 32, 18, 32]]));
+        }
         all
     }
     /// A small world for tests: grass at y 63 over dirt, and whatever is set on it.

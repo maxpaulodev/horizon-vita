@@ -338,7 +338,10 @@ pub fn run() {
             if let Some(l) = look {
                 (m.look, m.second, m.color) = (l as u8, l as u8, l as u8);
             }
-            m.flags |= after("--flags", 1).unwrap_or(0.0) as u32;
+            m.flags |= after("--flags", 1).unwrap_or(0.0) as u64;
+            if let Some(n) = text("--carries") {
+                (m.held, m.carries) = (None, app.blocks.state(n).unwrap_or(0));
+            }
             m.age = 45;
             let (yaw, pitch) = (sim.player.yaw + (i as f32 % 4.0 - 1.5) * 0.44, sim.player.pitch + ((i / 4) as f32 - 1.12) * 0.36);
             let far = (m.height().max(m.width() * 1.5) * 3.0 + 0.6) as f64;

@@ -132,6 +132,8 @@ pub struct Player {
     pub climbing: bool,
     pub sprinting: bool,
     pub swimming: bool,
+    /// Swims as fast as a dolphin, `DolphinsGrace`.
+    pub grace: bool,
     pub pose: Pose,
     /// The height of the eyes, which follows the pose, now and a tick before.
     looks: [f32; 2],
@@ -163,6 +165,7 @@ impl Player {
             climbing: false,
             sprinting: false,
             swimming: false,
+            grace: false,
             pose: Pose::Standing,
             looks: [Pose::Standing.eye(); 2],
             crouching: false,
@@ -629,7 +632,7 @@ impl<G: Ground> LivingFluidWorld for Body<'_, G> {
         Ok(0.0)
     }
     fn dolphins_grace(&mut self) -> Never<bool> {
-        Ok(false)
+        Ok(self.p.grace)
     }
     fn fluid_height(&mut self, tag: TravelFluidTag) -> Never<f64> {
         Ok(self.p.fluids.0.fluid_height(&Tags, if tag == TravelFluidTag::Lava { LAVA } else { WATER }))

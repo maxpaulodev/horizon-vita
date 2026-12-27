@@ -181,6 +181,10 @@ pub struct Sim {
     /// What ails the player.
     pub ills: Vec<Ill>,
     pub hives: BTreeMap<[i32; 3], Hive>,
+    /// What villagers have a use for.
+    sites: wild::Sites,
+    /// Ticks the player still swims like a dolphin.
+    grace: i32,
     lairs: Vec<wild::Lair>,
     pub fangs: Vec<Fang>,
     /// Mobs far away, as they are saved, by the column they are in.
@@ -259,6 +263,8 @@ impl Sim {
             walked: 0.0,
             ills: Vec::new(),
             hives: BTreeMap::new(),
+            sites: wild::Sites::default(),
+            grace: 0,
             lairs: Vec::new(),
             fangs: Vec::new(),
             asleep: BTreeMap::new(),
@@ -354,6 +360,8 @@ impl Sim {
     fn walk(&mut self, land: &mut dyn Land, input: &Input) {
         let was_wet = self.player.wet;
         let slow = self.slowed();
+        self.grace = (self.grace - 1).max(0);
+        self.player.grace = self.grace > 0;
         let input = &Input { hungry: self.survival && self.needs.food <= 6 || slow < 1.0, walk: input.walk.map(|v| v * slow), ..*input };
         self.player.tick(input, &Dyn(land.world()));
         self.sprinting = self.player.sprinting;
@@ -480,6 +488,7 @@ impl Sim {
         }
         if land.set(p[0], p[1], p[2], id) {
             self.stir(p);
+            self.sites.changed(land.blocks(), p, id);
             // A chest or a furnace that is gone lets go of what it held; one that only lights up does not.
             if land.blocks().get(old).block != land.blocks().get(id).block && let Some(store) = self.stores.remove(&p) {
                 store.items.into_iter().filter(|s| !s.empty()).for_each(|s| self.drop(s, middle(p)));
@@ -636,6 +645,12 @@ impl Sim {
         for m in &mut self.mobs {
             let c = [m.at[0], m.at[1] + m.height() as f64 / 2.0, m.at[2]];
             if let Some(i) = blow(c, land.world()) {
+                if m.is_ball() {
+                    let fuse = 15 + (m.id % 30) as i32;
+                    if !m.prime(land.world(), fuse, &mut events) {
+                        m.bat(land.world(), hurt(i), at, &mut events);
+                    }
+                }
                 m.damage(hurt(i), Some(at), None, &mut events);
             }
         }
@@ -1174,10 +1189,9 @@ mod tests {
         let (mut s, mut w) = sim(true);
         s.time = 6000;
         s.birth(Species::Cow, [6.5, 64.0, 6.5], false);
-        s.mobs[0].hurt_at = 0;
         // Fleeing at a run.
         while s.mobs[0].shown(1.0).limb_speed < 0.5 {
-            s.mobs[0].hurt_at = s.mobs[0].age;
+            s.mobs[0].damage(0.0, None, Some(mobs::Who::Player), &mut Vec::new());
             run(&mut s, &mut w, 1, Act::default());
         }
         s.mobs[0].health = 0.0;

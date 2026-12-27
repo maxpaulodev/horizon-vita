@@ -322,9 +322,14 @@ fn stance(m: &Mob, s: &Shown, part: f32, at: Vec3) -> Frame {
             f = f.sized([(1.0 + k * 0.4) * wobble, (1.0 + k * 0.1) / wobble, (1.0 + k * 0.4) * wobble]);
         }
         S::Slime | S::SulfurCube => {
-            let squish = s.v[0] / (m.size as f32 * 0.5 + 1.0);
+            let squish = if m.is_ball() { 0.0 } else { s.v[0] / (m.size as f32 * 0.5 + 1.0) };
             let k = 1.0 / (squish + 1.0);
             f = f.sized([0.999 * k, 0.999 / k, 0.999 * k]);
+            // `SulfurCubeRenderer.scale`: its model is twice as large as a slime's, and higher.
+            if m.species == S::SulfurCube {
+                let (down, small) = if m.size <= 1 { (1.24, 1.0) } else { (0.98, 0.5) };
+                f = f.sized([small; 3]).shift([0.0, down - 0.0625, 0.0]);
+            }
         }
         S::Phantom => f = f.shift([0.0, 1.3125, 0.1875]),
         _ => {}
@@ -445,7 +450,7 @@ fn draw(desk: &mut Desk, out: &mut Vec<Vertex>, glass: &mut Vec<Vertex>, m: &Mob
             }
             let light = if d.bright { [1.0; 3] } else { mood(light) };
             // What one sees through comes after all else.
-            let through = d.alpha < 255 || i == 1 && matches!(m.species, Species::Slime | Species::SulfurCube | Species::Breeze);
+            let through = d.alpha < 255 || m.is_ball() || i == 1 && matches!(m.species, Species::Slime | Species::SulfurCube | Species::Breeze);
             let out = if through { &mut *glass } else { &mut *out };
             wear(out, model, poses, frames, [skin.0, skin.1], sheet, std::array::from_fn(|i| light[i] * d.color[i]), d.alpha);
         }
