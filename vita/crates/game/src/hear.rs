@@ -3,7 +3,7 @@
 use horizon_vita_core::blocks::Blocks;
 use horizon_vita_core::random::Random;
 use horizon_vita_core::recordings::{Book, unfold};
-use horizon_vita_core::sound::{Heard, Made, Mixer, RATE, Sound, synthesize};
+use horizon_vita_core::sound::{Heard, Hum, Made, Mixer, RATE, Sound, synthesize};
 use horizon_vita_ogg::Ogg;
 use std::collections::HashMap;
 use std::fs::File;
@@ -29,7 +29,16 @@ struct Way {
 enum Order {
     Take(u16, Way),
     Made(Made, Way),
+    /// A recording that goes on, by the number of its hum.
+    Hum(u32, u16),
     Music(PathBuf),
+    /// No more of it.
+    Hush,
+}
+/// A record on a jukebox: where that stands, and how long it plays already.
+struct Record {
+    at: [f64; 3],
+    time: f32,
 }
 
 pub struct Speaker {
@@ -41,6 +50,10 @@ pub struct Speaker {
     /// Seconds until the next piece, and which was last.
     until: f32,
     last: usize,
+    folder: String,
+    record: Option<Record>,
+    /// The hums there are: their numbers, what they are and how loud their recording is to be.
+    hums: Vec<(u32, &'static str, f32, f32)>,
 }
 
 impl Speaker {
@@ -71,13 +84,30 @@ impl Speaker {
         if let Err(e) = spawned {
             crate::platform::log(&format!("no sounds: {e}"));
         }
-        Self { mixer, orders, book, random: Random::new(seed), music, until: 40.0, last: usize::MAX }
+        Self { mixer, orders, book, random: Random::new(seed), music, until: 40.0, last: usize::MAX, folder: folder.into(), record: None, hums: Vec::new() }
     }
 
     /// Plays something `off` from the ear, for one who looks toward `yaw`.
     pub fn play(&mut self, h: &Heard, blocks: &Blocks, off: [f32; 3], yaw: f32, master: f32) {
         let (mut volume, mut pitch) = (h.volume, h.pitch);
         let mut take = None;
+        let near = |r: &Record| (0..3).all(|i| (r.at[i] - h.at[i]).abs() < 0.1);
+        if h.sound == Sound::Hush {
+            if self.record.as_ref().is_some_and(near) {
+                self.record = None;
+                self.silence();
+            }
+            return;
+        }
+        if let Some(disc) = h.sound.event().and_then(|e| e.strip_prefix("music_disc.")) {
+            let path = PathBuf::from(format!("{}/music/records/{disc}.ogg", self.folder));
+            if path.exists() {
+                self.silence();
+                self.record = Some(Record { at: h.at, time: 0.0 });
+                let _ = self.orders.send(Order::Music(path));
+            }
+            return;
+        }
         if let Some(book) = &self.book {
             let event = match h.sound {
                 Sound::Block(deed, id) => {
@@ -113,9 +143,52 @@ impl Speaker {
         let _ = self.orders.send(order);
     }
 
-    /// Lets a piece begin now and then.
-    pub fn tick(&mut self, dt: f32, volume: f32) {
+    /// What goes on sounding now.
+    pub fn hum(&mut self, all: &[Hum], ear: [f64; 3], yaw: f32, master: f32) {
+        let Some(book) = &self.book else { return };
+        if all.is_empty() && self.hums.is_empty() {
+            return;
+        }
+        self.hums.retain(|h| all.iter().any(|a| (a.key, a.name) == (h.0, h.1)));
+        for a in all {
+            if self.hums.iter().all(|h| h.0 != a.key) && let Some(t) = book.choose(a.name, &mut self.random) {
+                self.hums.push((a.key, a.name, t.volume, t.pitch));
+                let _ = self.orders.send(Order::Hum(a.key, t.clip));
+            }
+        }
+        let (sin, cos) = yaw.sin_cos();
+        let now: Vec<_> = self
+            .hums
+            .iter()
+            .filter_map(|h| {
+                let a = all.iter().find(|a| a.key == h.0)?;
+                let off: [f32; 3] = std::array::from_fn(|i| (a.at[i] - ear[i]) as f32);
+                let far = off.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let loud = (a.volume * h.2).min(1.0) * (1.0 - far / 16.0).max(0.0) * master;
+                Some((a.key, loud, (-off[0] * cos - off[2] * sin) / far.max(2.0), (a.pitch * h.3).clamp(0.5, 2.0)))
+            })
+            .collect();
+        if let Ok(mut m) = self.mixer.lock() {
+            m.hums(&now);
+        }
+    }
+    fn silence(&mut self) {
+        let _ = self.orders.send(Order::Hush);
+    }
+    /// Lets a piece begin now and then, and a record sound from where it is: `ear`, and how loud all that is no
+    /// music is.
+    pub fn tick(&mut self, dt: f32, volume: f32, ear: [f64; 3], master: f32) {
         let Ok(mut mixer) = self.mixer.lock() else { return };
+        if let Some(r) = &mut self.record {
+            r.time += dt;
+            let far = (0..3).map(|i| (r.at[i] - ear[i]).powi(2)).sum::<f64>().sqrt() as f32;
+            // It goes on where nobody hears it.
+            mixer.music.volume = ((1.0 - far / 64.0) * master).max(1e-5);
+            if r.time > 3.0 && mixer.music.samples.is_empty() {
+                (self.record, self.until) = (None, SILENCE.0);
+            }
+            return;
+        }
         mixer.music.volume = volume;
         if self.music.is_empty() || volume == 0.0 {
             mixer.music.samples.clear();
@@ -171,6 +244,19 @@ impl Reader {
                 Ok(Order::Made(m, way)) => {
                     if let Some(data) = self.made.get(&m).cloned() {
                         self.play(data, RATE, way);
+                    }
+                }
+                Ok(Order::Hum(key, clip)) => {
+                    if let Some((data, rate)) = self.take(clip)
+                        && let Ok(mut m) = self.mixer.lock()
+                    {
+                        m.hum(key, data, rate);
+                    }
+                }
+                Ok(Order::Hush) => {
+                    music = None;
+                    if let Ok(mut m) = self.mixer.lock() {
+                        m.music.samples.clear();
                     }
                 }
                 Ok(Order::Music(path)) => match Ogg::file(&path) {

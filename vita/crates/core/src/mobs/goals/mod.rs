@@ -4,6 +4,7 @@
 use crate::math::Vec3;
 use super::{Bit, Event, Foe, Ill, Lying, Mob, Move, Prey, Seen, Shot, Species, Who, distance2, facing, flag, path, ways};
 use crate::blocks::World;
+use crate::effects;
 use crate::items::Thing;
 use path::Medium;
 use std::f32::consts::{PI, TAU};
@@ -69,7 +70,7 @@ macro_rules! copy {
     };
 }
 mod deep;
-mod minds;
+pub(super) mod minds;
 mod own;
 mod village;
 pub(super) use deep::{disturb, enrage};
@@ -311,16 +312,15 @@ fn in_reach(m: &Mob, f: &Foe) -> bool {
 pub(super) fn strike(m: &mut Mob, f: &Foe, cx: &mut Cx) {
     use Species as S;
     let ill = match m.species {
-        S::CaveSpider => Some(Ill::Poison(140)),
-        S::Husk if m.held.is_none() => Some(Ill::Hunger(140)),
-        S::Bee => Some(Ill::Poison(200)),
-        S::Frostbite => Some(Ill::Freeze(60)),
+        S::CaveSpider => Some(Ill::new(effects::POISON, 140)),
+        S::Husk if m.held.is_none() => Some(Ill::new(effects::HUNGER, 140)),
+        S::Bee => Some(Ill::new(effects::POISON, 200)),
+        S::Frostbite => Some(Ill::new(effects::FREEZING, 60)),
         S::Zombie | S::ZombieVillager | S::Drowned if m.fire > 0 && m.held.is_none() && m.random.float() < 0.45 => Some(Ill::Fire(40)),
         _ => None,
     };
     let push = if matches!(m.species, S::Ravager | S::Warden) { 0.75 } else { 0.0 };
-    let weak = if m.ills.iter().any(|i| matches!(i, Ill::Weak(_))) { 4.0 } else { 0.0 };
-    let might = (m.might - weak).max(0.0);
+    let might = (m.might + m.ills.might()).max(0.0);
     let damage = if m.species == S::IronGolem { might / 2.0 + m.random.int((might as i32).max(1)) as f32 } else { might };
     m.set(flag::BIT, true);
     cx.events.push(Event::Hurt { who: f.who, damage, from: m.at, by: m.id, ill, push });
@@ -1393,13 +1393,13 @@ fn potion(m: &mut Mob, f: &Foe, cx: &mut Cx) {
         Who::Mob(id) => cx.others.iter().find(|o| o.id == id).map_or((20.0, 0), |o| (o.health, o.ills)),
     };
     let shot = if flat >= 8.0 && has & 1 == 0 {
-        Shot::Potion(Ill::Slow(1800))
+        Shot::Potion(crate::wares::potion("slowness"))
     } else if health >= 8.0 && has & 2 == 0 {
-        Shot::Potion(Ill::Poison(900))
+        Shot::Potion(crate::wares::potion("poison"))
     } else if flat <= 3.0 && has & 4 == 0 && m.random.float() < 0.25 {
-        Shot::Potion(Ill::Weak(1800))
+        Shot::Potion(crate::wares::potion("weakness"))
     } else {
-        Shot::Harm
+        Shot::Potion(crate::wares::potion("harming"))
     };
     let f = Foe { at: aim, ..*f };
     throw(m, &f, ((f.eye[1] - 1.1 - f.at[1]) / f.height as f64).max(0.0), 0.2, if flat <= 2.0 { 0.45 } else { 0.75 }, 6.0, shot, 6.0, cx);

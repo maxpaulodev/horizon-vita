@@ -11,7 +11,7 @@ Not made or endorsed by the Horizon team, Mojang or Microsoft. No Minecraft file
 
 It starts in the demo world, in this project's own looks.
 
-For **Minecraft's looks and rules** (textures, mobs, over 800 blocks and 600 items, recipes, drops, hardness, the crafting and furnace screens), on a PC:
+For **Minecraft's looks and rules** (textures, mobs, every block and item, recipes, drops, hardness, the game's screens), on a PC:
 
 ```sh
 JAR=.minecraft/versions/26.4.1/26.4.1.jar
@@ -39,7 +39,7 @@ For **Minecraft's sounds and music**, from the assets your launcher has download
 cargo run --release -p horizon-vita-convert -- sounds prepared ~/.minecraft/assets out
 ```
 
-Copy `out/sounds.hvs` and the folder `out/music` to `ux0:data/HorizonVita/`. Any Ogg Vorbis file in `music` is played.
+Copy `out/sounds.hvs` and the folder `out/music` to `ux0:data/HorizonVita/`. Any Ogg Vorbis file in `music` is played now and then; those in `music/records` are for the jukebox.
 
 For **your own world**:
 
@@ -54,12 +54,16 @@ The jar is your own game's, `.minecraft/versions/<version>/<version>.jar`. Copy 
 - **Minecraft's land**, made by Horizon's generator, which follows the game's own seed for seed: hills, ores, caves, trees and buildings. The PC and the console use the same tables, so what one makes fits what the other made. Chests in them hold what the game's tables say.
 - **Building:** break and place blocks, with light, water, lava, falling sand and the terrain's mesh following at once. Doors, trapdoors, gates, beds, ladders, torches on walls, chests that join in pairs; fences, panes and walls join, stairs turn corners.
 - **The game's own rules for blocks**, as Horizon has them (`horizon-world`'s `level`): water in stairs, slabs and fences, redstone with dust, repeaters, comparators, pistons, observers, plates and lamps, dispensers, droppers and hoppers, what falls when its support goes, what grows, spreads, burns and melts, and the light each block gives. This needs `land` and `game.hvp`; without them simpler rules of this project's own hold.
-- **Two modes:** creative (every block and item in lists, flying) and survival.
+- **Two modes:** creative (every block and item in the game's own tabs, with all potions, books and pictures there are, flying) and survival.
 - **Moving** as the game does, by Horizon's port of its code: running, sneaking along edges, swimming, currents, ladders, ice, honey, cobwebs and slime.
-- **Survival** with the game's own data: mining times and the tool each block wants, drops, 1000 crafting recipes, furnace, blast furnace, smoker, stonecutter, hunger, armour, wear, blows that need time to gather, bow, bucket, fields and crops, bone meal, saplings that become trees, fire, TNT, sleep, experience. Beside the crafting grid is a list of all that can be made of what one has.
+- **Survival** with the game's own data: mining times and the tool each block wants, drops, every crafting recipe, furnace, blast furnace, smoker, stonecutter, hunger, armour, wear, blows that need time to gather, bow, bucket, fields and crops, bone meal, saplings that become trees, fire, TNT, sleep, experience. Beside the crafting grid is a list of all that can be made of what one has.
 - **Seventy mobs:** all that Minecraft's Overworld has by itself, with your own game's shapes, coats, motions, voices and loot, from pigs and foxes to guardians, the warden and the villagers. Each has the goals of its original, with their order, ranges and odds: they find their way on land, in water and in the air, breed, hunt in packs, shoot, cast spells, carry blocks off, make honey, and some can be tamed. Villagers have a bed, a workplace and hours for work, for the bell and for sleep; farmers sow and reap; a sulfur cube with a block inside is a ball. Without `game.hvp` there are eight, drawn by this project, one of them a creature of its own in the creeper's place.
 - **Each in its place:** who appears goes by the biome, the light, the ground and the building, as in the game: witches in their huts, guardians in monuments, villagers, golems and cats in villages, creakings at night in pale gardens. Spawners, trial spawners, bee nests and shriekers do their work; phantoms, traders and patrols come by themselves.
-- **Trade:** villagers and the wandering trader offer what the game's tables say, by trade, level and region. Prices follow demand and what they think of one; they learn, sell out, and restock at their work. Enchanted gear comes without its enchantment and costs the least it could; books, maps and tipped arrows are left out until there are such things.
+- **Trade:** villagers and the wandering trader offer what the game's tables say, by trade, level and region. Prices follow demand and what they think of one; they learn, sell out, and restock at their work. Books, maps, tipped arrows, dyed leather and enchanted gear among them.
+- **Riding:** horses, donkeys, mules, camels, llamas, pigs and nautiluses, tamed, saddled, armoured and laden as in the game; boats and rafts, the five minecarts, and cushions to sit on.
+- **Leads, maps, compasses, clocks and bundles:** what is led follows, is tied to fences and tears loose; maps are drawn from the land as one walks, hang in frames, grow, are copied, locked and marked, and lead to treasure; compasses follow home, a lodestone or the place one died.
+- **Working blocks:** enchanting table, anvil, grindstone, smithing table, loom, cartography table, brewing stand, beacon, lectern, shelves, jukebox, campfire, decorated pots, shulker boxes and ender chests, signs one writes on with the console's keyboard, books, banners, frames, paintings and armour stands.
+- **What else is thrown, worn and blown:** potions of every sort and their effects, tridents, spears, maces, crossbows, shields, the other hand, wings and rockets, pearls and eyes, fishing, goat horns, brushes, spyglasses, totems, lightning.
 - **Particles:** 85 of the game's kinds with their pictures and motions, from the smoke of a torch to falling leaves, drips and fireflies. Fire, water, lava and all other textures that move do.
 - **Day and night** in twenty minutes, with sun, moon, stars and dusk. Rain, snow and thunder come and go.
 - **Saving:** when you say so (Save game in the menu), and by itself every 1 to 30 minutes unless you turn that off; a disk in the corner shows it. What changed waits in memory until then, so closing the game without saving loses it. New land nobody touched goes to the card by itself, many columns at once. Each world has its folder in `ux0:data/HorizonVita/saves`; delete it to start over.
@@ -74,13 +78,13 @@ The jar is your own game's, `.minecraft/versions/<version>/<version>.jar`. Copy 
 | ✕ | Jump; twice quickly to fly (creative) |
 | ◯ | Sneak, fly down |
 | △ | Inventory and crafting; in creative the lists of everything |
-| D-pad down | Inventory and crafting in creative |
-| □ | Take the block looked at (creative) |
+| D-pad down | Throw one away, held all of it; in creative inventory and crafting |
+| □ | Swap hands; in creative take the block looked at |
 | D-pad left / right, or touch the bar | Choose what to hold |
 | D-pad up | Run on or off |
 | START / SELECT | Menu / fps |
 
-In a window: ✕ takes or puts all, □ half or one, △ sends it to the other side, ◯ closes; touch works too. Left of the slots are the recipes.
+In a window: ✕ takes or puts all, □ half or one, △ sends it to the other side, R throws it away, L puts it in the other hand, ◯ closes; touch works too. Left of the slots are the recipes.
 
 The menu has saving, the mode, a new survival with empty hands, time, mobs, sound, music, a page for graphics (render distance of 2 to 8 chunks, brightness, moving textures, particles, how far grass is drawn, view bobbing, whether an explosion opens its hole at once, fps) and the benchmark: twelve scenes in about five minutes, vsync off, every frame saved to `ux0:data/HorizonVita/bench-r<chunks>.csv`. `log.txt` beside it holds the results and any error. The first six scenes are the same in every version. The others play by the real rules: blocks put and taken, explosions, water and redstone, rain and particles, all of the game at once, and a walk into new land; they also tell how long a change took to be seen, how many chunks were lacking on the way, how much memory is in use and what the card takes. What they do to the land is taken back.
 
@@ -121,7 +125,7 @@ cargo run --release -p horizon-vita -- world.hvw out.png --mobs --press r:0.5,ri
 - What lies wholly in the haze is not drawn, nor is far grass seen from high above.
 - `game.hvp` is one sheet of pictures, the mobs' boxes and motions, and who lives where. The boxes and motions come from the tables of Horizon's preparation (`entity-models.json`, `mob-data.json`); faces with nothing on them are left out. `core/src/looks.rs` says who wears what, `anim.rs` how it moves, both after Horizon's `mobs/render.rs` and `mobs/anim.rs`.
 - The hand's place, swing and sway are Minecraft's own chain of moves (`core/src/hand.rs`), after Horizon's `first_person.rs`.
-- A changed block mends the light around it in place (`core/src/edit.rs`); the sections it touches are meshed again. Near the player they go before anything else, even in the middle of a column; those farther off, and light alone, wait where further changes join them, and go a few at a time by distance and age (`game/src/stream.rs`). Copies of a column share their sections until one is written to.
+- Light is mended in place, once a tick for all blocks that changed in it, as the game's own light engine does (`core/src/edit.rs`); the sections it touches are meshed again. Near the player they go before anything else, even in the middle of a column; those farther off, and light alone, wait where further changes join them, and go a few at a time by distance and age (`game/src/stream.rs`). Copies of a column share their sections until one is written to.
 - What nobody sees costs no mesh: dark sections out of sight are only looked at, states that look alike change nothing, and what grows or runs by itself far away waits (the farther, the longer) and is meshed once for many changes. The faces that only a near section shows have a buffer of their own, which is dropped as one goes away.
 - The view is as round as the original's. Columns are wanted by distance from a point a little ahead of whoever walks (`Stream::update`).
 - Saves (`game/src/store.rs`): sixteen by sixteen columns to a file, appended with their sums, changed ones apart from those as they were made. An index in memory says what is there, so no file is looked for in vain.
@@ -129,7 +133,7 @@ cargo run --release -p horizon-vita -- world.hvw out.png --mobs --press r:0.5,ri
 - Blocks go by `horizon-world`'s `level`: `core/src/rules.rs` shows it this client's world, `core/src/sim/rule.rs` hands it clicks, neighbours and ticks and carries out what comes of them. A state's number is the game's own, so the registry's tables serve as they are. `core/tests/rules.rs` plays scenes with it, given `HORIZON_VITA_GAME`, a folder with `world.hvw`, `game.hvp` and `land`.
 - Particles are after Horizon's `horizon-client-render/src/particles.rs` (`core/src/specks.rs`), what throws them by itself after `animate_tick.rs` (`core/src/sim/hum.rs`).
 - Textures that move are written over in the atlas, those in sight only and straight into the GPU's memory: vitaGL's own way would copy all of it each time.
-- What blocks and items do goes by the player's own jar: `convert/src/facts.rs` reads hardness from the code that lists the blocks, and tags, recipes and loot tables from its data. `core/src/loot.rs`, `recipes.rs` and `window.rs` play by them; `place.rs` holds how blocks are put down and join.
+- What blocks and items do goes by the player's own jar: `convert/src/facts.rs` reads hardness and blast resistance from the preparation's facts of every state, and tags, recipes and loot tables from the game's data; `wares.rs` what each item can do from its components. `core/src/loot.rs`, `recipes.rs` and `window.rs` play by them; `place.rs` holds how blocks are put down and join.
 - The sides of grass blocks come in the greens of all biomes, a texture each: tinting a second layer would cost every hillside its speed.
 - A column knows its biomes, who its buildings came with, and the boxes of those buildings that have inhabitants of their own (`Column` in `core/src/format.rs`). Animals and villagers are put on a column once, when somebody first comes near; far from the player they are kept as they would be saved.
 - Things grow in the 7 by 7 chunks around the player, three blocks a section each tick as in the game.
@@ -138,13 +142,21 @@ cargo run --release -p horizon-vita -- world.hvw out.png --mobs --press r:0.5,ri
 
 ## Where mobs still differ from the game
 
-- What the client does not have yet: riding and taming horses, raids, hiding from the bell, leads, shields, jukeboxes, parrots on shoulders, what lightning turns into something else.
+- What the client does not have yet: raids, hiding from the bell, parrots on shoulders, happy ghasts and their harnesses.
 - Two searches for a way in a tick, for all of them together, and 192 places looked at in each; far ones think less often.
 - A warden is angry at the player and at one other at a time, and hears steps alone. A villager keeps count of food, seeds, wheat and bone meal, not of stacks. Dolphins know wrecks and ruins within twelve chunks.
-- Nobody wears armour or breaks doors: worlds here are new and on normal difficulty, where the game allows neither at first.
+- Zombies and skeletons wear armour where the game's regional difficulty has them do so, counted by 64 by 64 blocks, but pick up none, and what they hold is never enchanted.
+
+## Where things still differ from the game
+
+- A map redraws six columns a tick instead of sixteen, and on wide scales looks at four places for each of its points.
+- Boats and carts stand still beyond 112 blocks. Boats are not solid ground to stand on.
+- Frames and paintings are drawn within 64 blocks, what is written on signs within 24, what lies on shelves, fires and lecterns within 32.
+- The shine of what is enchanted is a tint that pulses, not the game's moving pattern. Fireworks have fewer sparks. The clouds of lingering potions are particles alone.
+- Where a structure is, for eyes of ender and maps to treasure, is worked out beside the game and known some ticks later.
 
 ## Not there yet
 
-Riding, raids, minecarts, boats, writing on signs, enchanting, brewing, anvils, crafters, banners' patterns, snow and copper golems, lightning bolts, other dimensions. Items for these can be made or had, but do nothing. Without `game.hvp` there are no recipes. Imports cover the Overworld from y -64 to 319, without the mobs saved in it.
+Raids, crafters, snow and copper golems, the game's own menus, other dimensions. Without `game.hvp` there are no recipes. Imports cover the Overworld from y -64 to 319, without the mobs saved in it.
 
 LGPL-3.0-or-later, as Horizon. Drawn with Rinnegatamante's [vitaGL](https://github.com/Rinnegatamante/vitaGL).

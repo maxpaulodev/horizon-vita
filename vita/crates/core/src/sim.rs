@@ -1,9 +1,12 @@
 //! The game's rules, a twentieth of a second at a time: the player and what it does to blocks and mobs, mobs, items on
 //! the ground, water, falling sand, explosions, day and night, and what is written to the memory card.
 use crate::DIRS;
-use crate::blocks::{Blocks, Hit, Kind, Land, Material, World, aim, clear, enter};
+use crate::blocks::{Blocks, Hit, Kind, Land, Material, World, aim, clear, exposure, enter};
 pub use needs::{Cause, Needs};
 use crate::clock;
+use crate::effects::{self, Effects};
+use crate::enchant;
+use crate::hand::Swing;
 use crate::items::{self, Inventory, Stack, Thing};
 use crate::math::{self, Vec3};
 use crate::mobs::goals::Cx;
@@ -14,26 +17,58 @@ use crate::place;
 use crate::recipes::Recipes;
 use crate::recordings::Deed;
 use crate::sound::{Cry, Heard, Sound};
-use crate::window::{Store, Window};
+use crate::window::{self, Store, Window};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod bits;
+mod craft;
+mod fishing;
+mod fittings;
 mod fluids;
+mod frames;
 mod grow;
 mod hands;
 mod hum;
+mod leads;
+mod lightning;
+mod maps;
+mod quests;
 mod needs;
+mod riding;
+mod shots;
+mod uses;
 mod rule;
 mod stores;
 mod trade;
 mod weather;
 mod wild;
 mod worth;
+pub use craft::{Craft, Make, PLAYER};
+pub use fishing::Hook;
+pub use fittings::{Ask, Fitting, reading_of};
+pub use frames::{Fixture, What, left_of};
+pub use leads::Tie;
+pub use lightning::Bolt;
+pub use maps::{Map, Mark, SIDE};
+pub use quests::{Answer, Quest, places as chart_places};
+pub use riding::{clad, dresses, plate};
+pub use uses::winding;
+pub use shots::{Arrow, Cloud};
 pub use stores::ENDER;
 pub use weather::{Falls, Weather, falls};
 pub use wild::{Fang, Hive};
 pub use worth::{Levels, Orb};
 
+/// What can be pointed at besides blocks and mobs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Aim {
+    Craft(u32),
+    Fixture(u32),
+    Knot([i32; 3]),
+}
+fn near_of(s: &Sim, eye: [f64; 3], dir: [f64; 3], id: u32) -> Option<f64> {
+    s.mobs.iter().find(|m| m.id == id).and_then(|m| enter(eye, dir, m.bounds(0.1))).map(|e| e.0)
+}
 /// What the player's hands do this tick.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Act {
@@ -64,24 +99,9 @@ pub struct Falling {
     pub id: u16,
     pub at: [f64; 3],
     pub last: [f64; 3],
-    pub speed: f32,
+    pub velocity: Vec3,
     /// Lit TNT: ticks until it goes off.
     pub fuse: Option<i32>,
-}
-#[derive(Clone, Copy, Debug)]
-pub struct Arrow {
-    pub at: [f64; 3],
-    pub last: [f64; 3],
-    pub velocity: Vec3,
-    pub age: i32,
-    pub stuck: bool,
-    /// Shot by the player, and with the bow fully drawn.
-    pub own: bool,
-    pub full: bool,
-    pub shot: Shot,
-    /// The mob that sent it, and how hard it hits.
-    pub by: Option<u32>,
-    pub damage: f32,
 }
 pub use crate::specks::{Bit, Particle, Puff, Speck};
 
@@ -130,14 +150,19 @@ pub struct Sim {
     /// The block pointed at, and the mob if one is nearer.
     pub hit: Option<Hit>,
     pub target: Option<u32>,
-    pub swing: i32,
+    /// What else is pointed at that is neither block nor mob.
+    pub aimed: Option<Aim>,
+    pub swing: Swing,
+    /// Ticks until the hand that struck at nothing goes on; when a charge last met someone.
+    missed: i32,
+    pub met: u32,
     pub eating: i32,
     /// Ticks the bow has been drawn.
     pub drawing: i32,
     /// Goes from 20 to 0 after a night slept through.
     pub slept: i32,
     /// Something to tell the player.
-    pub notice: Option<&'static str>,
+    pub notice: Option<std::borrow::Cow<'static, str>>,
     /// The chests and furnaces that hold something, by where they are.
     pub stores: BTreeMap<[i32; 3], Store>,
     pub window: Option<Window>,
@@ -178,8 +203,53 @@ pub struct Sim {
     /// Leaves whose tree may be gone.
     bare: BTreeSet<[i32; 3]>,
     walked: f32,
-    /// What ails the player.
-    pub ills: Vec<Ill>,
+    /// What works on the player, and the hearts that absorb blows.
+    pub ills: Effects,
+    pub spare: f32,
+    /// What he rides: a mob, or a boat or cart; how long he winds up a jump, and how far that is.
+    pub mount: Option<u32>,
+    pub craft: Option<u32>,
+    windup: i32,
+    wound: f32,
+    pub crafts: Vec<Craft>,
+    pub fixtures: Vec<Fixture>,
+    pub hook: Option<Hook>,
+    pub clouds: Vec<Cloud>,
+    pub bolts: Vec<Bolt>,
+    pub maps: BTreeMap<u32, Map>,
+    pub fittings: BTreeMap<[i32; 3], Fitting>,
+    /// What is in the way of blocks that just went: for the things they leave.
+    gone: Option<([i32; 3], Fitting)>,
+    boxed: Option<([i32; 3], Vec<(u8, Stack)>)>,
+    unhived: Option<([i32; 3], [u8; 2])>,
+    rods: BTreeSet<[i32; 3]>,
+    unpower: Vec<(u32, [i32; 3])>,
+    /// A book that lies open, and the lectern it lies on; and what the player is asked to write, with what is there.
+    pub reading: Option<(Stack, Option<[i32; 3]>)>,
+    pub ask: Option<(Ask, String)>,
+    /// Ticks until a thing can be used again, and how many those were.
+    cools: Vec<(u16, i32, i32)>,
+    /// It is the other hand that eats, draws or holds up a shield.
+    pub with_other: bool,
+    /// Whom a spear has struck, and until when it spares them; ticks one whirls with a trident; ticks a totem is seen.
+    charged: Vec<(u32, u32)>,
+    pub spin: i32,
+    pub revived: i32,
+    /// How high one was blown up from: only what is below that counts as a fall.
+    leapt: Option<f64>,
+    shot_at: bool,
+    /// What is asked of whoever makes the land, and ticks until an eye may be thrown again.
+    pub quests: std::collections::VecDeque<Quest>,
+    asked: i32,
+    /// Ticks in loose snow, and ticks on wings.
+    pub frozen: i32,
+    glided: i32,
+    on_soul: bool,
+    /// Where one died last, and where the world begins.
+    pub grave: Option<[f64; 3]>,
+    pub home: [f64; 3],
+    /// What the next enchantments come from.
+    enchanting: u64,
     pub hives: BTreeMap<[i32; 3], Hive>,
     /// What villagers have a use for.
     sites: wild::Sites,
@@ -193,6 +263,8 @@ pub struct Sim {
     peopled: BTreeMap<(i32, i32), [u64; 4]>,
     round: u32,
     pub days: u32,
+    /// For how many ticks somebody has been about each part of the world.
+    lived: BTreeMap<(i32, i32), u32>,
     pub seed: i64,
     /// Whom the player struck last and who struck the player, and when: tame wolves care.
     quarry: Option<(u32, u32)>,
@@ -243,7 +315,10 @@ impl Sim {
             mining: None,
             hit: None,
             target: None,
-            swing: 0,
+            aimed: None,
+            swing: Swing::default(),
+            missed: 0,
+            met: 0,
             eating: 0,
             drawing: 0,
             slept: 0,
@@ -274,7 +349,41 @@ impl Sim {
             rising: VecDeque::new(),
             bare: BTreeSet::new(),
             walked: 0.0,
-            ills: Vec::new(),
+            ills: Effects::default(),
+            spare: 0.0,
+            mount: None,
+            craft: None,
+            windup: 0,
+            wound: 0.0,
+            crafts: Vec::new(),
+            fixtures: Vec::new(),
+            hook: None,
+            clouds: Vec::new(),
+            bolts: Vec::new(),
+            maps: BTreeMap::new(),
+            fittings: BTreeMap::new(),
+            gone: None,
+            boxed: None,
+            unhived: None,
+            rods: BTreeSet::new(),
+            unpower: Vec::new(),
+            reading: None,
+            ask: None,
+            cools: Vec::new(),
+            with_other: false,
+            charged: Vec::new(),
+            spin: 0,
+            revived: 0,
+            leapt: None,
+            shot_at: false,
+            quests: Default::default(),
+            asked: 0,
+            frozen: 0,
+            glided: 0,
+            on_soul: false,
+            grave: None,
+            home: spawn,
+            enchanting: 1,
             hives: BTreeMap::new(),
             sites: wild::Sites::default(),
             grace: 0,
@@ -284,6 +393,7 @@ impl Sim {
             peopled: BTreeMap::new(),
             round: 0,
             days: 0,
+            lived: BTreeMap::new(),
             seed: 0,
             quarry: None,
             bane: None,
@@ -317,11 +427,16 @@ impl Sim {
     pub fn start_over(&mut self, spawn: [f64; 3]) {
         let mut new = Self::new(spawn, self.player.yaw);
         new.book = std::mem::take(&mut self.book);
+        new.enchanting = self.enchanting;
         new.stores = std::mem::take(&mut self.stores);
         (new.survival, new.wild, new.clock_runs) = (true, self.wild, self.clock_runs);
         (new.random, new.seed, new.hives) = (self.random.clone(), self.seed, std::mem::take(&mut self.hives));
         // The land goes on as it was, and what is due in it is counted in ticks.
         (new.hoppers, new.dust, new.ticks) = (std::mem::take(&mut self.hoppers), self.dust, self.ticks);
+        (new.fittings, new.fixtures, new.crafts) = (std::mem::take(&mut self.fittings), std::mem::take(&mut self.fixtures), std::mem::take(&mut self.crafts));
+        new.crafts.iter_mut().for_each(|c| c.riders.clear());
+        new.lived = std::mem::take(&mut self.lived);
+        (new.maps, new.rods, new.home, new.next_id) = (std::mem::take(&mut self.maps), std::mem::take(&mut self.rods), self.home, self.next_id);
         (new.rules, new.course) = (self.rules.take(), std::mem::replace(&mut self.course, rule::Course::new(0)));
         *self = new;
     }
@@ -341,6 +456,7 @@ impl Sim {
         (self.needs, self.fire, self.eating, self.drawing) = (Needs::default(), 0, 0, 0);
         (self.awake, self.warned) = (0, 0);
         self.ills.clear();
+        (self.spare, self.mount, self.craft, self.hook, self.leapt) = (0.0, None, None, None, None);
         self.mobs.iter_mut().filter(|m| m.foe == Some(mobs::Who::Player)).for_each(|m| m.foe = None);
     }
     /// Has a sound heard, a little higher or lower each time.
@@ -364,9 +480,10 @@ impl Sim {
             self.days += (self.time == 0) as u32;
         }
         self.hurt = (self.hurt - 1).max(0);
-        self.swing = (self.swing - 1).max(0);
+        self.swing.tick();
         self.wait = (self.wait - 1).max(0);
         self.slept = (self.slept - 1).max(0);
+        self.revived = (self.revived - 1).max(0);
         self.calm += 1;
         self.sneaking = input.sneak;
         let under = self.player.under;
@@ -375,12 +492,27 @@ impl Sim {
             self.walk(land, input);
             self.point(land.world());
             self.hands(land, act);
+        } else {
+            self.sail(land, &Input::default());
         }
         self.blocks(land);
+        self.lead_on(land);
         self.live(land);
+        self.hold_on(land);
         self.things(land);
+        self.fish(land);
+        self.hang_on(land);
+        self.flicker(land);
+        self.survey(land);
+        self.keep_shop(land);
+        if self.window.is_some() {
+            self.settle_bench(land);
+            self.reckon(land);
+            self.redraw_all();
+        }
         self.weather(land);
         self.nature(land);
+        self.dwell();
         self.trade();
         self.pass_on(land);
         self.hum(land.world(), under);
@@ -390,15 +522,30 @@ impl Sim {
             self.grow(land);
         }
         self.cook(land);
+        land.lighten();
     }
 
     fn walk(&mut self, land: &mut dyn Land, input: &Input) {
+        // Whoever crouches gets off what he rides.
+        if input.sneak && (self.mount.is_some() || self.craft.is_some()) {
+            self.dismount(land);
+        }
+        self.steer(input);
+        self.sail(land, input);
+        if self.mount.is_some() || self.craft.is_some() {
+            (self.sprinting, self.sneaking) = (false, false);
+            self.suffer(land);
+            return;
+        }
         let was_wet = self.player.wet;
-        let slow = self.slowed();
         self.grace = (self.grace - 1).max(0);
-        self.player.grace = self.grace > 0;
-        let input = &Input { hungry: self.survival && self.needs.food <= 6 || slow < 1.0, walk: input.walk.map(|v| v * slow), ..*input };
+        self.player.grace = self.grace > 0 || self.ills.has(effects::DOLPHIN);
+        let drawn = if self.eating > 0 || self.drawing > 0 && !self.inventory.hand().name().ends_with("_spear") { 0.2 } else { 1.0 };
+        let input = &Input { hungry: self.survival && self.needs.food <= 6 || drawn < 1.0 || self.ills.has(effects::BLINDNESS), walk: input.walk.map(|v| v * drawn), ..*input };
+        // A rocket that pushes was noted in the last tick.
+        self.player.traits.rocket = self.arrows.iter().any(|a| a.carried);
         self.player.tick(input, &Dyn(land.world()));
+        self.glide_on();
         self.sprinting = self.player.sprinting;
         let p = &self.player;
         let at = p.pos;
@@ -431,9 +578,22 @@ impl Sim {
         let dir = math::forward(self.player.yaw, self.player.pitch).map(f64::from);
         self.hit = aim(w, eye, dir, if self.survival { REACH } else { REACH + 0.5 });
         let far = self.hit.map_or(f64::INFINITY, |h| h.distance).min(if self.survival { 3.0 } else { 5.0 });
-        let near = self.mobs.iter().filter(|m| m.alive()).filter_map(|m| enter(eye, dir, m.bounds(0.1)).map(|e| (e.0, m.id)));
+        let near = self.mobs.iter().filter(|m| m.alive() && Some(m.id) != self.mount).filter_map(|m| enter(eye, dir, m.bounds(0.1)).map(|e| (e.0, m.id)));
         self.target = near.filter(|n| n.0 <= far).min_by(|a, b| a.0.total_cmp(&b.0)).map(|n| n.1);
-        if self.target.is_some() {
+        // Boats, carts, paintings and the rest are pointed at like mobs, and so are knots.
+        let far = self.target.and_then(|t| near_of(self, eye, dir, t)).unwrap_or(far);
+        let craft = self.craft_ahead(eye, dir, far).map(|c| (c.0, Aim::Craft(c.1)));
+        let fixed = self.fixture_ahead(eye, dir, far).map(|c| (c.0, Aim::Fixture(c.1)));
+        let knots = self.knots();
+        let knot = knots.iter().filter_map(|k| {
+            let b = std::array::from_fn(|i| k[i % 3] as f64 + if i < 3 { 0.3125 } else { 0.6875 } + if i % 3 == 1 { if i < 3 { -0.0625 } else { 0.0625 } } else { 0.0 });
+            enter(eye, dir, b).map(|e| (e.0, Aim::Knot(*k)))
+        }).filter(|k| k.0 <= far + 0.2);
+        self.aimed = craft.into_iter().chain(fixed).chain(knot).min_by(|a, b| a.0.total_cmp(&b.0)).map(|a| a.1);
+        if self.aimed.is_some() {
+            self.target = None;
+        }
+        if self.target.is_some() || self.aimed.is_some() {
             self.hit = None;
         }
     }
@@ -449,13 +609,24 @@ impl Sim {
             let block = info.block;
             let (survival, by_hand) = (self.survival, self.by_hand);
             let at = crate::rules::at(p);
+            let tool = self.inventory.hand();
+            let silk = by_hand && enchant::of(&tool, "silk_touch") > 0;
             let gone = self.act(land, |r, l, t| if by_hand { r.blocks.player_destroy_block(l, t, at, !survival, loot, None) } else { r.blocks.destroy_block(l, t, at, loot) });
-            if gone == Some(true)
-                && loot
-                && let Some((least, most)) = worth::of_block(block)
-            {
-                let points = least + self.random.int(most - least + 1);
-                self.reward(points, middle(p));
+            if gone == Some(true) && loot {
+                // `Block.playerDestroy`: a player's own blow leaves the loot to the caller, tool and all.
+                if by_hand {
+                    self.spoils(land.blocks(), id, p, None);
+                    let was = horizon_world::registry::BlockStateId(id as u32);
+                    self.act(land, |r, l, t| match block {
+                        "ice" => r.blocks.ice_destroyed_by_player(l, t, at, was, silk),
+                        "turtle_egg" => r.blocks.turtle_egg_destroyed_by_player(l, t, at, was),
+                        _ => {}
+                    });
+                }
+                if !silk && let Some((least, most)) = worth::of_block(block) {
+                    let points = least + self.random.int(most - least + 1);
+                    self.reward(points, middle(p));
+                }
             }
             return;
         }
@@ -474,22 +645,34 @@ impl Sim {
                 let points = least + self.random.int(most - least + 1);
                 self.reward(points, at);
             }
-            self.spoils(land.blocks(), id, at);
+            self.spoils(land.blocks(), id, p, None);
         }
     }
-    /// What a broken block leaves.
-    fn spoils(&mut self, blocks: &Blocks, id: u16, at: [f64; 3]) {
-        let shears = self.inventory.hand().name() == "shears" && (self.by_hand || !self.ruled());
-        match blocks.loot(id, shears, &mut self.random) {
+    /// What a broken block leaves. `blast`: how strong the explosion was, where such loses things.
+    fn spoils(&mut self, blocks: &Blocks, id: u16, p: [i32; 3], blast: Option<f32>) {
+        let at = middle(p);
+        let tool = if self.by_hand || !self.ruled() { self.inventory.hand() } else { Stack::default() };
+        let info = blocks.get(id);
+        match blocks.loot(id, tool, blast, &mut self.random) {
             Some(list) => {
-                for (name, count) in list {
-                    if let Some(item) = items::by_name(blocks, &name) {
-                        self.drop(Stack::new(item, count), at);
+                // The sherds of a smashed pot come from the pot, not from its table.
+                if info.block == "decorated_pot" && blocks.property(id, "cracked") == Some("true") {
+                    self.shards(p, blocks).into_iter().for_each(|s| self.drop(s, at));
+                }
+                for f in list {
+                    let Some(s) = f.stack(blocks).filter(|s| !s.empty()) else { continue };
+                    for s in self.endow(p, s, &f.name) {
+                        self.drop(s, at);
                     }
                 }
             }
-            None if blocks.get(id).loot != 0 => self.drop(Stack::new(blocks.get(id).loot, 1), at),
-            None if blocks.get(id).block == "short_grass" && self.random.int(8) == 0 => {
+            None if info.loot != 0 => {
+                let name = blocks.get(info.loot).block;
+                for s in self.endow(p, Stack::new(info.loot, 1), name) {
+                    self.drop(s, at);
+                }
+            }
+            None if info.block == "short_grass" && self.random.int(8) == 0 => {
                 if let Some(seeds) = Thing::named("wheat_seeds") {
                     self.drop(Stack::new(seeds.id(), 1), at);
                 }
@@ -545,7 +728,6 @@ impl Sim {
     fn blocks(&mut self, land: &mut dyn Land) {
         for _ in 0..self.burst {
             let Some((p, all)) = self.blast.pop_front() else { break };
-            let chance = all || self.random.int(3) == 0;
             let id = land.block(p[0], p[1], p[2]).unwrap_or(0);
             let info = land.blocks().get(id);
             if id == 0 || info.fluid || info.hardness < 0.0 {
@@ -557,8 +739,8 @@ impl Sim {
                 continue;
             }
             self.change(land, p, 0);
-            if chance && self.survival {
-                self.spoils(land.blocks(), id, middle(p));
+            if self.survival {
+                self.spoils(land.blocks(), id, p, (!all).then_some(3.0));
             }
         }
         // A few blocks a tick: light has to follow each.
@@ -584,7 +766,7 @@ impl Sim {
             } else if info.drops_down && below.is_some_and(|b| b.gives_way || b.boxes.is_empty()) && p[1] > land.heights().0 {
                 self.change(land, p, 0);
                 let at = [p[0] as f64 + 0.5, p[1] as f64, p[2] as f64 + 0.5];
-                self.falling.push(Falling { id, at, last: at, speed: 0.0, fuse: None });
+                self.falling.push(Falling { id, at, last: at, velocity: [0.0; 3], fuse: None });
             } else if info.kind == Kind::Fire {
                 self.burn(land, p);
             } else if !place::stands(land.world(), p, id) {
@@ -605,21 +787,25 @@ impl Sim {
         let mut booms = Vec::new();
         let mut all = std::mem::take(&mut self.falling);
         all.retain_mut(|f| {
+            // `PrimedTnt.tick` and `FallingBlockEntity.tick`.
             f.last = f.at;
-            f.speed = (f.speed - 0.04) * 0.98;
-            let got = sweep(f.at, [0.0, f.speed, 0.0], [0.98, 0.98], land.world())[1];
-            f.at[1] += got as f64;
+            f.velocity[1] -= 0.04;
+            let want = f.velocity;
+            let got = sweep(f.at, want, [0.98, 0.98], land.world());
+            (0..3).for_each(|i| f.at[i] += got[i] as f64);
+            let landed = got[1] != want[1] && want[1] < 0.0;
+            f.velocity = std::array::from_fn(|i| if got[i] == want[i] { want[i] * 0.98 } else { 0.0 });
+            if landed {
+                (f.velocity[0], f.velocity[2]) = (f.velocity[0] * 0.7, f.velocity[2] * 0.7);
+            }
             if let Some(fuse) = &mut f.fuse {
                 *fuse -= 1;
-                if got != f.speed {
-                    f.speed = 0.0;
-                }
                 if *fuse <= 0 {
-                    booms.push([f.at[0], f.at[1] + 0.06, f.at[2]]);
+                    booms.push([f.at[0], f.at[1] + 0.98 * 0.0625, f.at[2]]);
                 }
                 return *fuse > 0;
             }
-            if got == f.speed && f.at[1] > land.heights().0 as f64 - 8.0 {
+            if !landed && f.at[1] > land.heights().0 as f64 - 8.0 {
                 return true;
             }
             let p = [f.at[0].floor() as i32, (f.at[1] + 0.01).floor() as i32, f.at[2].floor() as i32];
@@ -643,11 +829,11 @@ impl Sim {
         booms.into_iter().for_each(|at| self.explode(land, at, 4.0));
     }
 
-    /// `Explosion`: rays from the middle, each spent on the blocks it passes.
+    /// `ServerExplosion`: rays from the middle, each spent on the blocks it passes, and a push for all that is near.
     pub fn explode(&mut self, land: &mut dyn Land, at: [f64; 3], power: f32) {
         let pitch = (1.0 + self.random.triangle() * 0.2) * 0.7;
         self.say("entity.generic.explode", at, 4.0, pitch);
-        let from = [at[0], at[1] + 0.5, at[2]];
+        let from = at;
         let mut broken = std::collections::HashSet::new();
         for i in 0..16 {
             for j in 0..16 {
@@ -689,28 +875,74 @@ impl Sim {
             if i % 2 == 0 { self.puff(Bit::Poof, half, away) } else { self.puff(Bit::Smoke, p, away) }
         }
         self.blast.extend(broken.into_iter().map(|p| (p, power > 3.5)));
+        self.shove_all(land, from, power);
+    }
+    /// `ServerExplosion.hurtEntities`: who is near is hurt and pushed away by how near they are and how much of them
+    /// the middle sees. What the blast itself sets off, such as other TNT, comes only after.
+    fn shove_all(&mut self, land: &mut dyn Land, from: [f64; 3], power: f32) {
         let reach = power as f64 * 2.0;
-        let blow = |to: [f64; 3], w: &dyn World| -> Option<f32> {
-            let d = distance2(from, to).sqrt() / reach;
-            (d < 1.0).then(|| ((1.0 - d) * if clear(w, from, to) { 1.0 } else { 0.25 }) as f32)
+        // The harm, and the push from the middle toward `point`.
+        let blow = |feet: [f64; 3], point: [f64; 3], [wide, high]: [f32; 2], w: &dyn World| -> Option<(f32, Vec3)> {
+            let far = distance2(from, feet).sqrt() / reach;
+            if far > 1.0 {
+                return None;
+            }
+            let hit = (1.0 - far) as f32 * exposure(w, from, feet, [wide, high]);
+            let l = distance2(from, point).sqrt().max(1e-4);
+            Some((((hit * hit + hit) / 2.0 * 7.0 * reach as f32 + 1.0).floor(), std::array::from_fn(|i| ((point[i] - from[i]) / l) as f32 * hit)))
         };
-        let hurt = |i: f32| ((i * i + i) / 2.0 * 7.0 * reach as f32 + 1.0).floor();
-        if let Some(i) = blow([self.player.pos[0], self.player.pos[1] + 0.9, self.player.pos[2]], land.world()) {
-            self.harm(hurt(i), Cause::Blow(at));
+        let push = |v: &mut Vec3, by: Vec3| (0..3).for_each(|i| v[i] += by[i]);
+        let me = [WIDTH, self.player.height()];
+        if let Some((harm, by)) = blow(self.player.pos, self.eye(), me, land.world()) {
+            self.harm(harm, Cause::Blast);
+            if !self.player.flying {
+                push(&mut self.player.velocity, by);
+            }
         }
         let mut events = Vec::new();
         for m in &mut self.mobs {
-            let c = [m.at[0], m.at[1] + m.height() as f64 / 2.0, m.at[2]];
-            if let Some(i) = blow(c, land.world()) {
-                if m.is_ball() {
-                    let fuse = 15 + (m.id % 30) as i32;
-                    if !m.prime(land.world(), fuse, &mut events) {
-                        m.bat(land.world(), hurt(i), at, &mut events);
-                    }
+            let Some((harm, by)) = blow(m.at, m.eye(), [m.width(), m.height()], land.world()) else { continue };
+            if m.is_ball() {
+                let fuse = 15 + (m.id % 30) as i32;
+                if !m.prime(land.world(), fuse, &mut events) {
+                    m.bat(land.world(), harm, from, &mut events);
                 }
-                m.damage(hurt(i), Some(at), None, &mut events);
+            }
+            m.damage(harm, None, None, &mut events);
+            push(&mut m.velocity, by);
+        }
+        for f in &mut self.falling {
+            // `PrimedTnt` is taken by its feet, all else by its eyes.
+            let point = [f.at[0], f.at[1] + if f.fuse.is_some() { 0.0 } else { 0.833 }, f.at[2]];
+            if let Some((_, by)) = blow(f.at, point, [0.98, 0.98], land.world()) {
+                push(&mut f.velocity, by);
             }
         }
+        // Things that lie about bear five points.
+        let w = land.world();
+        self.drops.retain_mut(|d| {
+            let hit = blow(d.at, [d.at[0], d.at[1] + 0.2125, d.at[2]], [0.25, 0.25], w);
+            if let Some((_, by)) = hit {
+                push(&mut d.velocity, by);
+            }
+            hit.is_none_or(|h| h.0 < 5.0)
+        });
+        self.orbs.retain_mut(|o| {
+            let hit = blow(o.at, [o.at[0], o.at[1] + 0.425, o.at[2]], [0.5, 0.5], w);
+            if let Some((_, by)) = hit {
+                o.push(by);
+            }
+            hit.is_none_or(|h| h.0 < 5.0)
+        });
+        for a in self.arrows.iter_mut().filter(|a| !a.stuck) {
+            if let Some((_, by)) = blow(a.at, a.at, [0.5, 0.5], w) {
+                push(&mut a.velocity, by);
+            }
+        }
+        let known: Vec<([f64; 3], [f32; 2], Option<(f32, Vec3)>)> = self.crafts.iter().map(|c| (c.at, c.size(), blow(c.at, c.at, c.size(), w))).collect();
+        let near: Vec<([f64; 3], bool)> = self.fixtures.iter().map(|f| (f.at, blow(f.at, f.at, [0.5, 0.5], w).is_some())).collect();
+        self.blast_crafts(land, &mut |at, _| known.iter().find(|k| k.0 == at).and_then(|k| k.2));
+        self.blast_fixtures(land, &mut |at| near.iter().any(|n| n.0 == at && n.1));
         self.carry_out(land, events);
     }
 
@@ -754,7 +986,7 @@ impl Sim {
         let p = &self.player;
         let mut o = format!("horizon-vita 1\ntime {}\nrules {} {} {}\nplayer {} {} {} {} {} {} {} {}\nheld {}\n", self.time, self.survival as u8, self.wild as u8, self.clock_runs as u8, p.pos[0], p.pos[1], p.pos[2], p.yaw, p.pitch, p.flying as u8, self.health, self.air, self.inventory.held);
         o += &format!("needs {} {} {} {}\nspawn {} {} {}\nlevels {} {}\nweather {} {} {} {}\n", self.needs.food, self.needs.rest, self.needs.tired, self.fire, self.spawn[0], self.spawn[1], self.spawn[2], self.levels.level, self.levels.part, self.weather.raining as u8, self.weather.thundering as u8, self.weather.until[0], self.weather.until[1]);
-        let line = |kind: &str, i: usize, s: &Stack| format!("{kind} {i} {} {} {}\n", s.count, items::name(blocks, s.item), s.worn);
+        let line = |kind: &str, i: usize, s: &Stack| format!("{kind} {i} {} {} {} {}\n", s.count, items::name(blocks, s.item), s.worn, crate::extra::text(blocks, s.more));
         // What lies on an open crafting grid is saved with the rest.
         let laid = self.window.iter().flat_map(|w| w.grid.iter().chain([&w.carried])).filter(|s| !s.empty());
         for (i, s) in self.inventory.slots.iter().enumerate().filter(|s| !s.1.empty()) {
@@ -763,6 +995,14 @@ impl Sim {
         for (i, s) in self.inventory.armor.iter().enumerate().filter(|s| !s.1.empty()) {
             o += &line("armor", i, s);
         }
+        if !self.inventory.off.empty() {
+            o += &line("other", 0, &self.inventory.off);
+        }
+        o += &format!("self {} {} {} {} {} {}\n", self.spare, self.enchanting, self.home[0], self.home[1], self.home[2], self.ills.text());
+        if let Some(g) = self.grave {
+            o += &format!("grave {} {} {}\n", g[0], g[1], g[2]);
+        }
+        o += &self.map_lines();
         for p in &self.hoppers {
             o += &format!("hopper {} {} {}\n", p[0], p[1], p[2]);
         }
@@ -770,9 +1010,14 @@ impl Sim {
             o += &format!("store {} {} {} {} {} {} {} {} {} {}\n", p[0], p[1], p[2], s.furnace as u8, s.items.len(), s.burn, s.burns, s.cook, s.cooks, s.worth);
             s.items.iter().enumerate().filter(|s| !s.1.empty()).for_each(|(i, s)| o += &line("in", i, s));
         }
+        let lies = |at: [f64; 3], s: &Stack| format!("drop {} {} {} {} {} {} {}\n", at[0], at[1], at[2], s.count, items::name(blocks, s.item), s.worn, crate::extra::text(blocks, s.more));
         for s in laid {
-            o += &format!("drop {} {} {} {} {} {}\n", p.pos[0], p.pos[1], p.pos[2], s.count, items::name(blocks, s.item), s.worn);
+            o += &lies(p.pos, s);
         }
+        o += &self.fitting_lines(blocks);
+        o += &self.fixture_lines(blocks);
+        self.crafts.iter().for_each(|c| o += &self.craft_line(blocks, c));
+        self.rods.iter().for_each(|p| o += &format!("rod {} {} {}\n", p[0], p[1], p[2]));
         for m in self.mobs.iter().filter(|m| m.alive()) {
             o += &format!("mob {}\n", wild::mob_line(m, blocks));
         }
@@ -785,15 +1030,36 @@ impl Sim {
         for (p, h) in &self.hives {
             o += &format!("hive {} {} {} {} {}\n", p[0], p[1], p[2], h.bees, h.honey);
         }
+        self.lived.iter().for_each(|((x, z), n)| o += &format!("lived {x} {z} {n}\n"));
         o += &format!("wild {} {} {} {}\n", self.days, self.awake, self.luck, self.waits.map(|w| w.to_string()).join(" "));
         for d in &self.drops {
-            o += &format!("drop {} {} {} {} {} {}\n", d.at[0], d.at[1], d.at[2], d.stack.count, items::name(blocks, d.stack.item), d.stack.worn);
+            o += &lies(d.at, &d.stack);
         }
         for f in &self.falling {
             o += &format!("drop {} {} {} 1 {}\n", f.at[0], f.at[1], f.at[2], items::name(blocks, f.id));
         }
         o += &self.course_lines();
         o + "end\n"
+    }
+    /// Who sits on whom has to agree once all of a saved game is there.
+    fn settle_riders(&mut self) {
+        let ids: Vec<u32> = self.mobs.iter().map(|m| m.id).collect();
+        for c in &mut self.crafts {
+            c.riders.retain(|r| ids.contains(r));
+            self.next_id = self.next_id.max(c.id);
+        }
+        self.next_id = self.fixtures.iter().map(|f| f.id).fold(self.next_id, u32::max);
+        self.mount = self.mobs.iter().find(|m| m.rider == Some(PLAYER)).map(|m| m.id);
+        let on: Vec<(u32, u32)> = self.mobs.iter().filter_map(|m| Some((m.id, m.mount?))).collect();
+        for (id, on) in on {
+            let craft = self.crafts.iter().any(|c| c.id == on && c.riders.contains(&id));
+            let mob = self.mobs.iter_mut().find(|m| m.id == on);
+            if let Some(m) = mob {
+                m.rider = Some(id);
+            } else if !craft && let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+                m.mount = None;
+            }
+        }
     }
     /// Takes up a saved game. `None` for a file that is damaged; unknown lines are passed over.
     pub fn load(&mut self, blocks: &Blocks, text: &str) -> Option<()> {
@@ -803,6 +1069,7 @@ impl Sim {
         let mut new = Self::new(self.spawn, self.player.yaw);
         new.seed = self.seed;
         let mut last = None;
+        let mut homed = false;
         for line in text.lines() {
             let mut words = line.split(' ');
             let kind = words.next()?;
@@ -829,15 +1096,16 @@ impl Sim {
                 }
                 "levels" => new.levels = Levels { level: n(0)?.clamp(0.0, 21863.0) as i32, part: n(1)?.clamp(0.0, 0.999) as f32 },
                 "spawn" => new.spawn = [n(0)?, n(1)?, n(2)?],
-                "slot" | "armor" | "in" => {
+                "slot" | "armor" | "in" | "other" => {
                     let i = n(0)? as usize;
                     let to = match kind {
                         "slot" => new.inventory.slots.get_mut(i),
                         "armor" => new.inventory.armor.get_mut(i),
+                        "other" => Some(&mut new.inventory.off),
                         _ => last.and_then(|p| new.stores.get_mut(&p)).and_then(|s| s.items.get_mut(i)),
                     };
                     if let (Some(s), Some(item)) = (to, words.get(2).and_then(|w| items::by_name(blocks, w))) {
-                        *s = Stack { worn: n(3).unwrap_or(0.0) as u16, ..Stack::new(item, n(1)?.clamp(1.0, 64.0) as u8) };
+                        *s = Stack { worn: n(3).unwrap_or(0.0) as u16, more: words.get(4).map_or_else(Default::default, |w| crate::extra::parse(blocks, w)), ..Stack::new(item, n(1)?.clamp(1.0, 64.0) as u8) };
                     }
                 }
                 "hopper" => _ = new.hoppers.insert([n(0)? as i32, n(1)? as i32, n(2)? as i32]),
@@ -853,29 +1121,50 @@ impl Sim {
                     // Those far away stay asleep.
                     let far = (n(1)? - new.player.pos[0]).abs().max((n(3)? - new.player.pos[2]).abs()) > 150.0;
                     if far && words.len() > 9 {
+                        // Its number stays its own.
+                        let id = words.iter().find_map(|w| w.strip_prefix("+id=")?.parse().ok());
+                        new.next_id = new.next_id.max(id.unwrap_or(0));
                         new.asleep.entry((n(1)?.floor() as i32 >> 4, n(3)?.floor() as i32 >> 4)).or_default().push(words.join(" "));
                     } else {
                         new.take_mob(blocks, &words.join(" "));
                     }
                 }
+                "self" => {
+                    (new.spare, new.home) = (n(0)?.clamp(0.0, 1000.0) as f32, [n(2)?, n(3)?, n(4)?]);
+                    new.enchanting = words.get(1).and_then(|w| w.parse().ok()).unwrap_or(1);
+                    new.ills = Effects::read(words.get(5).unwrap_or(&""));
+                    homed = true;
+                }
+                "grave" => new.grave = Some([n(0)?, n(1)?, n(2)?]),
+                "map" => _ = new.take_map(&words),
+                "fitting" => _ = new.take_fitting(blocks, &words),
+                "fixed" => _ = new.take_fixture(blocks, &words),
+                "craft" => _ = new.take_craft(blocks, &words),
+                "rod" => _ = new.rods.insert([n(0)? as i32, n(1)? as i32, n(2)? as i32]),
                 "tick" => _ = new.course_line(n),
                 "peopled" => {
                     let bits = |i: usize| words.get(i).and_then(|w| u64::from_str_radix(w, 16).ok()).unwrap_or(0);
                     new.peopled.insert((n(0)? as i32, n(1)? as i32), [bits(2), bits(3), bits(4), bits(5)]);
                 }
                 "hive" => _ = new.hives.insert([n(0)? as i32, n(1)? as i32, n(2)? as i32], Hive { bees: n(3)? as u8, honey: n(4)? as u8, wait: 200 }),
+                "lived" => _ = new.lived.insert((n(0)? as i32, n(1)? as i32), n(2)? as u32),
                 "wild" => {
                     (new.days, new.awake, new.luck) = (n(0)? as u32, n(1)? as i32, n(2)? as i32);
                     new.waits = std::array::from_fn(|i| n(3 + i).unwrap_or(1200.0) as i32);
                 }
                 "drop" => {
                     if let Some(item) = words.get(4).and_then(|w| items::by_name(blocks, w)) {
-                        new.drop(Stack { worn: n(5).unwrap_or(0.0) as u16, ..Stack::new(item, n(3)?.clamp(1.0, 64.0) as u8) }, [n(0)?, n(1)?, n(2)?]);
+                        new.drop(Stack { worn: n(5).unwrap_or(0.0) as u16, more: words.get(6).map_or_else(Default::default, |w| crate::extra::parse(blocks, w)), ..Stack::new(item, n(3)?.clamp(1.0, 64.0) as u8) }, [n(0)?, n(1)?, n(2)?]);
                     }
                 }
                 _ => {}
             }
         }
+        // An older game did not tell where the world begins.
+        if !homed {
+            new.home = self.home;
+        }
+        new.settle_riders();
         new.book = std::mem::take(&mut self.book);
         new.rules = self.rules.take();
         *self = new;
@@ -917,8 +1206,12 @@ pub fn middle(p: [i32; 3]) -> [f64; 3] {
 }
 /// What a block withstands of a blast.
 fn toughness(i: &crate::blocks::Info) -> f32 {
+    // Water around a block shields it as well as it does itself.
     if i.fluid {
-        return 100.0;
+        return i.resists.unwrap_or(0.0).max(100.0);
+    }
+    if let Some(r) = i.resists {
+        return r;
     }
     match i.hardness {
         h if h < 0.0 => 1e6,
@@ -1077,14 +1370,29 @@ mod tests {
         }
     }
     #[test]
+    fn a_blast_throws_lit_tnt_that_stands_beside_it() {
+        let (mut s, mut w) = sim(true);
+        s.player.pos = [0.5, 64.0, -20.0];
+        for x in [2, 3] {
+            w.put([x, 64, 8], "tnt");
+        }
+        s.prime(&mut w, [2, 64, 8], 2);
+        s.prime(&mut w, [3, 64, 8], 60);
+        run(&mut s, &mut w, 20, Act::default());
+        // One is gone; the other flew off to its own side, and burns on.
+        assert_eq!(s.falling.iter().filter(|f| f.fuse.is_some()).count(), 1);
+        let left = s.falling.iter().find(|f| f.fuse.is_some()).unwrap();
+        assert!(left.at[0] > 5.0, "{:?}", left.at);
+    }
+    #[test]
     fn a_creeper_leaves_a_crater_but_bedrock_stands() {
         let (mut s, mut w) = sim(true);
-        w.put([3, 63, 3], "bedrock");
+        w.put([4, 63, 3], "bedrock");
         s.explode(&mut w, [3.5, 64.0, 3.5], 3.0);
         run(&mut s, &mut w, 40, Act::default());
         let gone = w.set.values().filter(|&&b| b == 0).count();
         assert!((20..200).contains(&gone), "{gone} blocks");
-        assert_eq!(w.block(3, 63, 3), Some(w.id("bedrock")));
+        assert_eq!(w.block(4, 63, 3), Some(w.id("bedrock")));
         assert!(s.health < 20.0);
     }
     #[test]

@@ -1,6 +1,7 @@
 //! What each mob is drawn with: which of the game's models, which skins on them, in which colours. The names are the
 //! game's own; the choices are those of its renderers, after Horizon's `mobs/render.rs`.
 use crate::anim::key;
+use crate::items::Stack;
 use crate::math::Vec3;
 use crate::mobs::{Mob, Species, flag};
 
@@ -278,12 +279,140 @@ pub fn dress(m: &Mob, out: &mut Vec<Dress>) {
             }
         }
     }
+    if m.species == S::Creeper && m.is(flag::CHARGED) {
+        put!("creeper#armor", "creeper/creeper_armor", white, true, 110);
+    }
+    clothe(m, out);
+}
+/// A saddle, armour, a carpet: what it wears over its skin (`EquipmentLayerRenderer`).
+fn clothe(m: &Mob, out: &mut Vec<Dress>) {
+    use Species as S;
+    let mut put = |model: &str, skin: &str, color: Vec3| out.push(Dress { model: key(model), skin: key(skin), color, bright: false, alpha: 255 });
+    let white = [1.0; 3];
+    if !m.saddle.empty() {
+        let (model, skin) = match m.species {
+            S::Horse => ("horse#saddle", "equipment/horse_saddle/saddle"),
+            S::Donkey => ("donkey#saddle", "equipment/donkey_saddle/saddle"),
+            S::Mule => ("mule#saddle", "equipment/mule_saddle/saddle"),
+            S::SkeletonHorse => ("skeleton_horse#saddle", "equipment/skeleton_horse_saddle/saddle"),
+            S::ZombieHorse => ("zombie_horse#saddle", "equipment/zombie_horse_saddle/saddle"),
+            S::Pig => ("pig#saddle", "equipment/pig_saddle/saddle"),
+            S::Camel => ("camel#saddle", "equipment/camel_saddle/saddle"),
+            _ => ("nautilus#saddle", "equipment/nautilus_saddle/saddle"),
+        };
+        put(model, skin, white);
+    }
+    if !m.gear.empty() {
+        let name = m.gear.info().map_or("", |i| i.name.as_str());
+        let color = match m.gear.more.get().color {
+            0 => 0xa06540,
+            c => c,
+        };
+        let dyed: Vec3 = [16, 8, 0].map(|s| (color >> s & 255) as f32 / 255.0);
+        match m.species {
+            S::Horse | S::ZombieHorse => {
+                let model = if m.species == S::Horse { "horse_armor#main" } else { "undead_horse_armor#main" };
+                match name.strip_suffix("_horse_armor").unwrap_or("") {
+                    "leather" => {
+                        put(model, "equipment/horse_body/leather", dyed);
+                        put(model, "equipment/horse_body/leather_overlay", white);
+                    }
+                    "golden" => put(model, "equipment/horse_body/gold", white),
+                    n => put(model, &format!("equipment/horse_body/{n}"), white),
+                }
+            }
+            S::Nautilus | S::ZombieNautilus => {
+                let n = name.strip_suffix("_nautilus_armor").unwrap_or("").replace("golden", "gold");
+                put("nautilus_armor#main", &format!("equipment/nautilus_body/{n}"), white);
+            }
+            S::Llama | S::TraderLlama if !m.baby() => put("llama#decor", &format!("equipment/llama_body/{}", name.trim_end_matches("_carpet")), white),
+            S::Wolf => {
+                put("wolf_armor#main", "equipment/wolf_body/armadillo_scute", white);
+                if m.gear.more.get().color != 0 {
+                    put("wolf_armor#main", "equipment/wolf_body/armadillo_scute_overlay", dyed);
+                }
+                // `Crackiness.WOLF_ARMOR`.
+                let left = 1.0 - m.gear.worn as f32 / 64.0;
+                if left < 0.95 {
+                    put("wolf_armor#main", if left < 0.32 { "wolf/wolf_armor_crackiness_high" } else if left < 0.69 { "wolf/wolf_armor_crackiness_medium" } else { "wolf/wolf_armor_crackiness_low" }, white);
+                }
+            }
+            _ => {}
+        }
+    }
+    if m.wears.iter().any(|w| !w.empty()) {
+        let on = match m.species {
+            S::ZombieVillager => "zombie_villager",
+            S::Drowned => "drowned",
+            S::Skeleton | S::Stray | S::Bogged | S::Parched => "skeleton",
+            _ => "zombie",
+        };
+        mail(on, m.wears.each_ref().map(made_of), m.baby() && on == "zombie", &mut put);
+    }
+}
+/// What a piece of armour is made of: 1 and its place in [`MAILS`].
+pub fn made_of(s: &Stack) -> u8 {
+    let made = if s.empty() { "" } else { s.name().rsplit_once('_').map_or("", |n| n.0) };
+    let made = match made { "golden" => "gold", "turtle" => "turtle_scute", m => m };
+    MAILS.iter().position(|m| *m == made).map_or(0, |m| m as u8 + 1)
+}
+/// People's armour, piece by piece: 1 and its place in [`MAILS`].
+pub fn mail(on: &str, wears: [u8; 4], small: bool, put: &mut dyn FnMut(&str, &str, Vec3)) {
+    for (i, w) in wears.into_iter().enumerate().filter(|w| w.1 > 0) {
+        let of = MAILS[(w as usize - 1).min(MAILS.len() - 1)];
+        let layer = if small { "humanoid_baby" } else if i == 2 { "humanoid_leggings" } else { "humanoid" };
+        let model = format!("{on}{}#{}", if small { "_baby" } else { "" }, PIECES[i]);
+        put(&model, &format!("equipment/{layer}/{of}"), if of == "leather" { [0.627, 0.396, 0.251] } else { [1.0; 3] });
+        if of == "leather" {
+            put(&model, &format!("equipment/{layer}/leather_overlay"), [1.0; 3]);
+        }
+    }
 }
 fn join_static(s: Species) -> &'static str {
     if s == Species::Villager { "villager/villager" } else { "zombie_villager/zombie_villager" }
 }
 
-/// Every model with the skins it wears, for the converter: what is not here is not in the pack.
+/// The woods boats are made of, and what armour for people and for horses is made of, as the game's pictures are named.
+pub const WOODS: [&str; 11] = ["oak", "spruce", "birch", "jungle", "acacia", "cherry", "dark_oak", "pale_oak", "mangrove", "bamboo", "poplar"];
+pub const MAILS: [&str; 8] = ["leather", "chainmail", "iron", "gold", "diamond", "netherite", "turtle_scute", "copper"];
+pub const BARDINGS: [&str; 6] = ["leather", "iron", "gold", "diamond", "netherite", "copper"];
+/// Those among the dead that may come in armour, by the model it is laid on.
+pub const CLAD: [&str; 6] = ["armor_stand", "zombie", "skeleton", "zombie_villager", "drowned", "player"];
+const PIECES: [&str; 4] = ["helmet", "chestplate", "leggings", "boots"];
+
+/// All of the models with their skins, for the converter: what is not here is not in the pack.
+pub fn wardrobe() -> Vec<(String, Vec<String>)> {
+    let own = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let mut all: Vec<(String, Vec<String>)> = WARDROBE.iter().map(|(m, s)| (m.to_string(), own(s))).collect();
+    for w in WOODS {
+        all.push((format!("boat/{w}#main"), vec![format!("boat/{w}")]));
+        all.push((format!("chest_boat/{w}#main"), vec![format!("chest_boat/{w}")]));
+    }
+    all.push(("cushion#main".into(), COLORS.iter().map(|c| format!("cushion/{c}_cushion")).collect()));
+    for who in CLAD {
+        for (i, p) in PIECES.iter().enumerate() {
+            let layer = if i == 2 { "humanoid_leggings" } else { "humanoid" };
+            let mut skins: Vec<String> = MAILS.iter().filter(|m| **m != "turtle_scute" || i == 0).map(|m| format!("equipment/{layer}/{m}")).collect();
+            skins.push(format!("equipment/{layer}/leather_overlay"));
+            all.push((format!("{who}#{p}"), skins));
+        }
+    }
+    for p in PIECES {
+        let mut skins: Vec<String> = MAILS.iter().map(|m| format!("equipment/humanoid_baby/{m}")).collect();
+        skins.push("equipment/humanoid_baby/leather_overlay".into());
+        all.push((format!("zombie_baby#{p}"), skins));
+    }
+    let mut barding: Vec<String> = BARDINGS.iter().map(|m| format!("equipment/horse_body/{m}")).collect();
+    barding.push("equipment/horse_body/leather_overlay".into());
+    all.push(("horse_armor#main".into(), barding.clone()));
+    all.push(("undead_horse_armor#main".into(), barding));
+    all.push(("nautilus_armor#main".into(), ["iron", "gold", "diamond", "netherite", "copper"].map(|m| format!("equipment/nautilus_body/{m}")).to_vec()));
+    let mut rugs: Vec<String> = COLORS.iter().map(|c| format!("equipment/llama_body/{c}")).collect();
+    rugs.push("equipment/llama_body/trader_llama".into());
+    all.push(("llama#decor".into(), rugs));
+    all
+}
+/// The rest of them.
 #[rustfmt::skip]
 pub const WARDROBE: &[(&str, &[&str])] = &[
     ("pig#main", &["pig/pig_temperate", "pig/pig_warm"]),
@@ -319,7 +448,6 @@ pub const WARDROBE: &[(&str, &[&str])] = &[
     ("zombie_horse_baby#main", &["horse/horse_zombie_baby"]),
     ("llama#main", &["llama/llama_creamy", "llama/llama_white", "llama/llama_brown", "llama/llama_gray"]),
     ("llama_baby#main", &["llama/llama_creamy_baby", "llama/llama_white_baby", "llama/llama_brown_baby", "llama/llama_gray_baby"]),
-    ("llama#decor", &["equipment/llama_body/trader_llama"]),
     ("llama_baby#decor", &["equipment/llama_body/trader_llama_baby"]),
     ("goat#main", &["goat/goat"]),
     ("goat_baby#main", &["goat/goat_baby"]),
@@ -418,6 +546,24 @@ pub const WARDROBE: &[(&str, &[&str])] = &[
     ("evoker#main", &["illager/evoker"]),
     ("ravager#main", &["illager/ravager"]),
     ("vex#main", &["illager/vex", "illager/vex_charging"]),
+    ("minecart#main", &["minecart/minecart"]),
+    ("end_crystal#main", &["end_crystal/end_crystal"]),
+    ("armor_stand#main", &["armorstand/armorstand"]),
+    ("horse#saddle", &["equipment/horse_saddle/saddle"]),
+    ("donkey#saddle", &["equipment/donkey_saddle/saddle"]),
+    ("mule#saddle", &["equipment/mule_saddle/saddle"]),
+    ("skeleton_horse#saddle", &["equipment/skeleton_horse_saddle/saddle"]),
+    ("zombie_horse#saddle", &["equipment/zombie_horse_saddle/saddle"]),
+    ("pig#saddle", &["equipment/pig_saddle/saddle"]),
+    ("camel#saddle", &["equipment/camel_saddle/saddle"]),
+    ("nautilus#saddle", &["equipment/nautilus_saddle/saddle"]),
+    ("wolf_armor#main", &["equipment/wolf_body/armadillo_scute", "equipment/wolf_body/armadillo_scute_overlay", "wolf/wolf_armor_crackiness_low", "wolf/wolf_armor_crackiness_medium", "wolf/wolf_armor_crackiness_high"]),
+    ("leash_knot#main", &["lead_knot/lead_knot"]),
+    ("trident#main", &["trident/trident"]),
+    ("shield#main", &["shield/shield_base", "shield/shield_base_nopattern"]),
+    ("elytra#main", &["equipment/wings/elytra"]),
+    ("book#main", &["enchantment/enchanting_table_book"]),
+    ("creeper#armor", &["creeper/creeper_armor"]),
     ("evoker_fangs#main", &["illager/evoker_fangs"]),
     ("llama_spit#main", &["llama/llama_spit"]),
     ("warden#main", &["warden/warden"]),
@@ -440,6 +586,7 @@ mod tests {
     #[test]
     fn everything_worn_is_in_the_wardrobe() {
         let mut out = Vec::new();
+        let all = wardrobe();
         for s in Species::ALL {
             let mut m = Mob::new(1, s, [0.0; 3], 0.0, 1);
             for look in 0..16 * 32 * 2 {
@@ -451,14 +598,15 @@ mod tests {
             }
             assert!(!out.is_empty());
             for d in out.drain(..) {
-                let model = WARDROBE.iter().find(|w| key(w.0) == d.model).unwrap_or_else(|| panic!("{s:?} wears a model that is not there"));
+                let model = all.iter().find(|w| key(&w.0) == d.model).unwrap_or_else(|| panic!("{s:?} wears a model that is not there"));
                 assert!(model.1.iter().any(|k| key(k) == d.skin), "{s:?} wears a skin {} has not", model.0);
             }
         }
     }
     #[test]
     fn no_two_names_share_a_key() {
-        let mut all: Vec<&str> = WARDROBE.iter().flat_map(|w| w.1.iter().copied().chain([w.0])).collect();
+        let w = wardrobe();
+        let mut all: Vec<&str> = w.iter().flat_map(|w| w.1.iter().map(String::as_str).chain([w.0.as_str()])).collect();
         all.sort();
         all.dedup();
         let mut keys: Vec<u32> = all.iter().map(|n| key(n)).collect();

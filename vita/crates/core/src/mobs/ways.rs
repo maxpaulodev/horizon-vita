@@ -1,6 +1,7 @@
 //! What only some do, tick by tick: `Mob.aiStep` and `customServerAiStep` of each, and how they come into the world.
 use super::goals::{Cx, disturb, enrage};
 use crate::blocks::Kind;
+use crate::effects;
 use super::path;
 use super::{Bit, Event, Goes, Ill, Mob, Species, Who, distance2, flag, wrap};
 use crate::items::Thing;
@@ -46,6 +47,11 @@ pub(super) fn born(m: &mut Mob) {
         S::Donkey | S::Mule | S::Llama | S::TraderLlama => {
             let health = 15 + m.random.int(8) + m.random.int(9);
             horse(m, health, false);
+            if matches!(m.species, S::Llama | S::TraderLlama) {
+                // `Llama.setRandomStrength`.
+                let most = if m.random.float() < 0.04 { 5 } else { 3 };
+                m.size = 1 + m.random.int(most);
+            }
         }
         S::Creeper => m.might = 0.0,
         _ => {}
@@ -56,6 +62,7 @@ fn horse(m: &mut Mob, health: i32, quick: bool) {
     m.most = health as f32;
     if quick {
         // `AbstractHorse.generateSpeed`.
+        m.spring = 0.4 + (m.random.float() + m.random.float() + m.random.float()) * 0.2;
         m.pace = (0.45 + (m.random.float() + m.random.float() + m.random.float()) * 0.3) * 0.25;
     }
 }
@@ -477,13 +484,13 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
                 let r = m.width() as f64 / 2.0 + 0.3;
                 let touched: Vec<u32> = cx.others.iter().filter(|o| super::goals::frightens(o.species) && (o.at[0] - m.at[0]).abs() < r + o.width as f64 / 2.0 && (o.at[2] - m.at[2]).abs() < r + o.width as f64 / 2.0 && o.at[1] < m.at[1] + 1.0 && o.at[1] + o.height as f64 > m.at[1] - 0.3).map(|o| o.id).collect();
                 for id in touched {
-                    cx.events.push(Event::Hurt { who: Who::Mob(id), damage: 1.0 + m.size as f32, from: m.at, by: m.id, ill: Some(Ill::Poison(60 * m.size)), push: 0.0 });
+                    cx.events.push(Event::Hurt { who: Who::Mob(id), damage: 1.0 + m.size as f32, from: m.at, by: m.id, ill: Some(Ill::new(effects::POISON, 60 * m.size)), push: 0.0 });
                     m.say("entity.puffer_fish.sting", cx.events);
                 }
                 let p = cx.player;
                 let near = |at: [f64; 3], w: f64| (m.at[0] - at[0]).abs() < 0.45 + w && (m.at[2] - at[2]).abs() < 0.45 + w && (m.at[1] - at[1]).abs() < 1.4;
                 if p.alive && p.hunted && near(p.at, 0.3) {
-                    cx.events.push(Event::Hurt { who: Who::Player, damage: 1.0 + m.size as f32, from: m.at, by: m.id, ill: Some(Ill::Poison(60 * m.size)), push: 0.0 });
+                    cx.events.push(Event::Hurt { who: Who::Player, damage: 1.0 + m.size as f32, from: m.at, by: m.id, ill: Some(Ill::new(effects::POISON, 60 * m.size)), push: 0.0 });
                     m.say("entity.puffer_fish.sting", cx.events);
                 }
             }
@@ -504,7 +511,7 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
                 m.body_yaw = m.yaw;
             }
             if m.species == S::ElderGuardian && (m.age + m.id as i32) % 1200 == 0 && cx.player.hunted && distance2(m.at, cx.player.at) < 2500.0 {
-                cx.events.push(Event::Hurt { who: Who::Player, damage: 0.0, from: m.at, by: m.id, ill: Some(Ill::Fatigue(6000)), push: 0.0 });
+                cx.events.push(Event::Hurt { who: Who::Player, damage: 0.0, from: m.at, by: m.id, ill: Some(Ill::Has(effects::Effect::new(effects::FATIGUE, 6000, 2))), push: 0.0 });
                 m.say("entity.elder_guardian.curse", cx.events);
             }
         }
@@ -737,9 +744,6 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
             }
             if m.is(flag::NECTAR) && m.random.float() < 0.05 {
                 cx.events.push(Event::Dust { dust: Bit::FallingNectar, at: [m.at[0], m.at[1] + 0.3, m.at[2]], spread: 0.3, count: 1 });
-            }
-            if m.age % 25 == 0 && !m.on_ground {
-                cx.events.push(Event::Sound { sound: Sound::Named(if m.is(flag::ANGRY) { "entity.bee.loop_aggressive" } else { "entity.bee.loop" }), at: m.at, high: if m.baby() { 1.5 } else { 1.0 } });
             }
         }
         S::Turtle => {
@@ -1306,7 +1310,7 @@ fn warden(m: &mut Mob, cx: &mut Cx) {
         }
     }
     if p.alive && p.hunted && distance2(m.at, p.at) < 400.0 && (m.age + m.id as i32) % 120 == 0 {
-        cx.events.push(Event::Hurt { who: Who::Player, damage: 0.0, from: m.at, by: m.id, ill: Some(Ill::Dark(260)), push: 0.0 });
+        cx.events.push(Event::Hurt { who: Who::Player, damage: 0.0, from: m.at, by: m.id, ill: Some(Ill::new(effects::DARKNESS, 260)), push: 0.0 });
     }
     if m.clock[2] != i32::MIN {
         return;

@@ -124,14 +124,7 @@ impl Sim {
         {
             self.stores.get_mut(&p).expect("it is there").items[i].take(1);
         }
-        let over = [p[0], p[1] + 1, p[2]];
-        if let Some(kind) = self.shelf(land, over) {
-            // Of a furnace only what is done, and emptied buckets.
-            let may = |i: usize, s: &Stack| !s.empty() && (!matches!(kind, Kind::Furnace(_)) || i == 2 || i == 1 && s.name() == "bucket");
-            let Some(i) = self.stores[&over].items.iter().enumerate().position(|(i, s)| may(i, s)) else { return };
-            if self.insert(land, p, self.stores[&over].items[i], 1) {
-                self.stores.get_mut(&over).expect("it is there").items[i].take(1);
-            }
+        if self.draw_from(land, [p[0], p[1] + 1, p[2]], p) {
             return;
         }
         // What lies on it or over it.
@@ -149,6 +142,23 @@ impl Sim {
                 self.drops[i].stack = left;
             }
         }
+    }
+
+    /// `HopperBlockEntity.suckInItems`: one thing out of what stands over it, into the store `into`. Returns whether
+    /// anything with places stands there.
+    pub(super) fn draw_from(&mut self, land: &mut dyn Land, over: [i32; 3], into: [i32; 3]) -> bool {
+        let Some(kind) = self.shelf(land, over) else { return false };
+        // Of a furnace only what is done, and emptied buckets.
+        let may = |i: usize, s: &Stack| !s.empty() && (!matches!(kind, Kind::Furnace(_)) || i == 2 || i == 1 && s.name() == "bucket");
+        let Some(i) = self.stores[&over].items.iter().enumerate().position(|(i, s)| may(i, s)) else { return true };
+        let mut one = Stack { count: 1, ..self.stores[&over].items[i] };
+        if let Some(s) = self.stores.get_mut(&into) {
+            s.items.iter_mut().for_each(|t| t.put(&mut one));
+        }
+        if one.empty() {
+            self.stores.get_mut(&over).expect("it is there").items[i].take(1);
+        }
+        true
     }
 
     /// `DispenserBlock.dispenseFrom`, `DropperBlock.dispenseFrom`.
@@ -217,7 +227,9 @@ impl Sim {
             "arrow" | "spectral_arrow" | "tipped_arrow" => {
                 let from: [f64; 3] = std::array::from_fn(|i| p[i] as f64 + 0.5 + d[i] as f64 * 0.7);
                 let velocity = std::array::from_fn(|i| (d[i] as f32 + if i == 1 { 0.1 } else { 0.0 } + self.random.triangle() * 0.0172275 * 6.0) * 1.1);
-                self.arrows.push(Arrow { at: from, last: from, velocity, age: 0, stuck: false, own: true, full: false, shot: Shot::Arrow, by: None, damage: 2.0 });
+                let what = Stack { count: 1, ..what };
+                let ill = shots::tip(&what);
+                self.arrows.push(Arrow { at: from, last: from, velocity, own: true, lies: true, damage: 2.0, what, ill, ..Default::default() });
                 self.signal(land, 1002, p, 0);
                 Some("")
             }
@@ -243,7 +255,8 @@ impl Sim {
             }
             "tnt" => {
                 let at = [to[0] as f64 + 0.5, to[1] as f64, to[2] as f64 + 0.5];
-                self.falling.push(Falling { id: what.item, at, last: at, speed: 0.0, fuse: Some(80) });
+                let velocity = self.primed();
+                self.falling.push(Falling { id: what.item, at, last: at, velocity, fuse: Some(80) });
                 self.say("entity.tnt.primed", at, 1.0, 1.0);
                 Some("")
             }

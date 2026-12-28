@@ -1,13 +1,16 @@
 //! What lies over the world: the bar, hearts, the bag, the menu and the numbers.
 use crate::app::{App, Entry, GRAPHICS, HINT, MENU, SCENES, Screen};
 use crate::render::{HEIGHT, Renderer, Sheet, Stats, WIDTH};
-use horizon_vita_core::art::{self, Picture};
+use horizon_vita_core::art::{self, Patch, Picture, State};
 use horizon_vita_core::blocks::Blocks;
+use horizon_vita_core::effects as fx;
 use horizon_vita_core::items::{self, BAR, Stack, Thing};
+use horizon_vita_core::wares::{self, Category};
 use horizon_vita_core::font;
 use horizon_vita_core::mesh::Models;
 use horizon_vita_core::pack::{View, Where, pack};
-use horizon_vita_core::sim::AIR;
+use horizon_vita_core::sim::{AIR, Sim};
+use horizon_vita_core::special;
 
 pub const WHITE: [u8; 4] = [255, 255, 255, 255];
 pub const YELLOW: [u8; 4] = [255, 214, 90, 255];
@@ -41,6 +44,200 @@ pub fn spelled(name: &str) -> String {
     words.collect::<Vec<_>>().join(" ")
 }
 
+/// What a stack is called: the name it was given, or the thing's own.
+pub fn called(blocks: &Blocks, s: &Stack) -> String {
+    let e = s.more.get();
+    if !e.name.is_empty() {
+        return e.name.clone();
+    }
+    let name = title(blocks, s.item);
+    // `PotionItem.getName`.
+    match s.name() {
+        "potion" | "splash_potion" | "lingering_potion" | "tipped_arrow" => {
+            let kind = match s.name() { "splash_potion" => "Splash ", "lingering_potion" => "Lingering ", _ => "" };
+            let what = if s.name() == "tipped_arrow" { "Arrow" } else { "Potion" };
+            match wares::potion_name(e.potion) {
+                "" => format!("{kind}Uncraftable {what}"),
+                "water" if what == "Arrow" => "Arrow of Splashing".into(),
+                "water" => format!("{kind}Water Bottle"),
+                n @ ("mundane" | "thick" | "awkward") => format!("{} {kind}{what}", spelled(n)),
+                n => format!("{kind}{what} of {}", match n {
+                    "swiftness" | "slowness" | "strength" | "healing" | "harming" | "leaping" | "regeneration" | "poison" | "weakness" | "luck" | "infested" => spelled(n),
+                    "fire_resistance" => "Fire Resistance".into(),
+                    "turtle_master" => "the Turtle Master".into(),
+                    "wind_charged" => "Wind Charging".into(),
+                    "weaving" => "Weaving".into(),
+                    "oozing" => "Oozing".into(),
+                    n => spelled(n),
+                }),
+            }
+        }
+        _ => name,
+    }
+}
+/// `ItemStack.getStyledHoverName`: white, yellow, aqua, light purple; one rarer with an enchantment.
+pub fn rarity(s: &Stack) -> [u8; 4] {
+    let mut n = s.info().map_or(0, |i| i.rarity);
+    if !s.more.get().enchants.is_empty() && s.name() != "enchanted_book" {
+        n = if n >= 2 { 3 } else { 2 };
+    }
+    [WHITE, [255, 255, 85, 255], [85, 255, 255, 255], [255, 85, 255, 255]][n.min(3) as usize]
+}
+/// What else is told of a thing under its name.
+pub fn lore(s: &Stack, blocks: &Blocks) -> Vec<(String, [u8; 4])> {
+    const DULL: [u8; 4] = [170, 170, 170, 255];
+    const BLUE: [u8; 4] = [85, 85, 255, 255];
+    const RED: [u8; 4] = [255, 85, 85, 255];
+    let e = s.more.get();
+    let mut out = Vec::new();
+    if matches!(s.name(), "potion" | "splash_potion" | "lingering_potion" | "tipped_arrow") {
+        let part = match s.name() { "tipped_arrow" => 8, "lingering_potion" => 4, _ => 1 };
+        let all = fx::of_potion(e.potion, &e.effects);
+        for f in &all {
+            let w = &wares::effects()[f.kind as usize];
+            let level = if f.amp > 0 { [" II", " III", " IV", " V", " VI"][(f.amp as usize - 1).min(4)] } else { "" };
+            let time = if w.instant || f.ticks < 20 { String::new() } else { let t = f.ticks / part / 20; format!(" ({}:{:02})", t / 60, t % 60) };
+            out.push((format!("{}{level}{time}", spelled(w.id)), if w.category == Category::Harmful { RED } else { BLUE }));
+        }
+        if all.is_empty() {
+            out.push(("No Effects".into(), DULL));
+        }
+    }
+    for &(k, level) in &e.enchants {
+        let w = &wares::enchants()[k as usize];
+        out.push((w.title(level), if w.is('c') { RED } else { DULL }));
+    }
+    if let Some((metal, pattern)) = e.trim {
+        let l = wares::lists();
+        out.push((format!("Upgrade: {} Armor Trim", l.trims.get(pattern as usize).map_or(String::new(), |t| spelled(t))), DULL));
+        out.push((format!("  {} Material", l.materials.get(metal as usize).map_or(String::new(), |t| spelled(t))), DULL));
+    }
+    if e.color != 0 {
+        out.push(("Dyed".into(), DULL));
+    }
+    if !e.author.is_empty() {
+        out.push((format!("by {}", e.author), DULL));
+    }
+    if s.name() == "firework_rocket" && e.flight > 0 {
+        out.push((format!("Flight Duration: {}", e.flight), DULL));
+    }
+    for b in &e.bursts {
+        out.push((["Small Ball", "Large Ball", "Star-shaped", "Creeper-shaped", "Burst"][b.shape.min(4) as usize].into(), DULL));
+    }
+    if e.horn > 0 && let Some(h) = wares::lists().horns.get(e.horn as usize - 1) {
+        out.push((spelled(h.name.trim_end_matches("_goat_horn")), DULL));
+    }
+    if let Some(p) = (e.picture as usize).checked_sub(1).and_then(|i| wares::lists().paintings.get(i)) {
+        out.push((spelled(&p.name), [255, 255, 85, 255]));
+        out.push((format!("{}x{}", p.wide, p.high), DULL));
+    }
+    for &(p, c) in &e.layers {
+        let n = wares::lists().patterns.get(p as usize).map_or(String::new(), |t| spelled(t));
+        out.push((format!("{} {n}", spelled(horizon_vita_core::looks::COLORS[c as usize % 16])), DULL));
+    }
+    if s.name().ends_with("bundle") {
+        out.push((if e.inside.is_empty() { "Can hold a mixed stack of items".into() } else { format!("{}/64", special::load(s)) }, DULL));
+    } else if !e.inside.is_empty() {
+        for (_, s) in e.inside.iter().take(5) {
+            out.push((format!("{} x{}", called(blocks, s), s.count), WHITE));
+        }
+        if e.inside.len() > 5 {
+            out.push((format!("and {} more...", e.inside.len() - 5), DULL));
+        }
+    }
+    if e.map > 0 {
+        out.push((format!("Id #{}", e.map - 1), DULL));
+    }
+    if e.target.is_some() && s.name() == "compass" {
+        out.push(("Lodestone".into(), DULL));
+    }
+    out
+}
+/// What lies over the eyes: frost, a pumpkin, a spyglass, and a totem that has just saved one.
+fn veils(r: &mut Renderer, sim: &Sim) {
+    let (w, h) = (WIDTH as f32, HEIGHT as f32);
+    if sim.zoom() < 0.5 {
+        if let Some(p) = art::named("misc/spyglass_scope") {
+            let side = h * 1.05;
+            let (x, y) = ((w - side) / 2.0, (h - side) / 2.0);
+            r.picture(x, y, side, side, p);
+            for (a, b) in [(0.0, x + 1.0), (x + side - 1.0, w)] {
+                r.rect(a, 0.0, b - a, h, [0, 0, 0, 255]);
+            }
+        }
+    } else if sim.inventory.armor[0].name() == "" && !sim.inventory.armor[0].empty() && let Some(p) = art::named("misc/pumpkinblur") {
+        r.picture(0.0, 0.0, w, h, p);
+    }
+    if sim.frozen > 0 && let Some(p) = art::named("misc/powder_snow_outline") {
+        r.tinted(0.0, 0.0, w, h, p, [255, 255, 255, (sim.frozen.min(140) * 255 / 140) as u8]);
+    }
+    if sim.revived > 0 && let Some(t) = Thing::named("totem_of_undying") {
+        // `GameRenderer.renderItemActivationAnimation`, without its turning.
+        let t2 = (40 - sim.revived) as f32 / 40.0;
+        let size = 60.0 + 260.0 * (t2 * std::f32::consts::PI).sin();
+        r.picture((w - size) / 2.0, (h - size) / 2.0, size, size, art::icon(t));
+    }
+    if sim.spin > 0 || sim.ills.has(fx::NAUSEA) {
+        let t = (sim.ticks as f32 * 0.2).sin() * 20.0 + 40.0;
+        r.rect(0.0, 0.0, w, h, [60, 120, 60, if sim.spin > 0 { 0 } else { t as u8 }]);
+    }
+}
+/// A book's page: 114 pixels to a line and fourteen lines (`BookViewScreen`).
+fn book(r: &mut Renderer, sim: &Sim, page: usize) {
+    let Some((s, stand)) = sim.reading else { return };
+    const K: f32 = 2.5;
+    let (left, top) = ((WIDTH as f32 - 192.0 * K) / 2.0, 12.0);
+    match art::named("gui/book") {
+        Some(p) => r.picture(left, top, 192.0 * K, 192.0 * K, Patch(p.0, p.1, 192, 192)),
+        None => r.rect(left, top, 192.0 * K, 192.0 * K, [240, 230, 200, 255]),
+    }
+    let e = s.more.get();
+    let writes = s.name() == "writable_book" && stand.is_none();
+    let of = format!("Page {} of {}", page + 1, e.pages.len().max(page + 1));
+    r.text(left + (148.0 - width(&of, 1.0)) * K, top + 18.0 * K, K, &of, [0, 0, 0, 255]);
+    let text = e.pages.get(page).map_or("", String::as_str);
+    for (i, l) in wrapped(text, 114.0).iter().take(14).enumerate() {
+        r.text(left + 36.0 * K, top + (30.0 + i as f32 * 9.0) * K, K, l, [0, 0, 0, 255]);
+    }
+    let keys = if writes { "X write   Triangle sign it   Left / right turn the page   Circle close" } else if stand.is_some() { "Left / right turn the page   Square take the book   Circle close" } else { "Left / right turn the page   Circle close" };
+    middle(r, HEIGHT as f32 - 26.0, 2.0, keys, WHITE);
+}
+/// Text in lines no wider than so much, broken between words where that goes.
+pub fn wrapped(text: &str, wide: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in text.split('\n') {
+        let mut line = String::new();
+        for word in part.split_inclusive(' ') {
+            if width(&line, 1.0) + width(word.trim_end(), 1.0) > wide && !line.is_empty() {
+                out.push(std::mem::take(&mut line));
+            }
+            for c in word.chars() {
+                if width(&line, 1.0) + font::letter(c).1 > wide && c != ' ' {
+                    out.push(std::mem::take(&mut line));
+                }
+                line.push(c);
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+/// The effects at work, as little pictures at the upper right (`Gui.renderEffects`).
+fn effects(r: &mut Renderer, sim: &Sim) {
+    let Some(back) = art::named("gui/sprites/hud/effect_background") else { return };
+    let mut n = [0.0, 0.0];
+    for e in sim.ills.shown() {
+        let w = &wares::effects()[e.kind as usize];
+        let Some(p) = art::named(&format!("mob_effect/{}", w.id)) else { continue };
+        let row = (w.category == Category::Harmful) as usize;
+        n[row] += 1.0;
+        let (x, y) = (WIDTH as f32 - n[row] * 50.0 - 4.0, 6.0 + row as f32 * 52.0);
+        r.picture(x, y, 48.0, 48.0, back);
+        // One that ends soon blinks.
+        let alpha = if e.ticks > 0 && e.ticks <= 200 { (((e.ticks as f32 * 0.31).cos() * 0.35 + 0.65) * 255.0) as u8 } else { 255 };
+        r.tinted(x + 6.0, y + 6.0, 36.0, 36.0, p, [255, 255, 255, alpha]);
+    }
+}
 /// A place of the lists: its ground. What lies in it is drawn by [`item`] after all of them.
 pub fn slot(r: &mut Renderer, x: f32, y: f32, on: bool) {
     if on {
@@ -49,29 +246,50 @@ pub fn slot(r: &mut Renderer, x: f32, y: f32, on: bool) {
     r.rect(x + 2.0, y + 2.0, SLOT - 4.0, SLOT - 4.0, if on { [74, 80, 100, 255] } else { [12, 14, 20, 150] });
 }
 /// Pictures and numbers are held back: the renderer has to `settle` after a row of these.
-pub fn item(r: &mut Renderer, x: f32, y: f32, size: f32, s: Stack, blocks: &Blocks, models: &Models) {
+pub fn item(r: &mut Renderer, x: f32, y: f32, size: f32, s: Stack, sim: &Sim, blocks: &Blocks, models: &Models) {
     if s.empty() {
         return;
     }
-    let flat = match Thing::of(s.item) {
-        Some(t) => Some(art::icon(t)),
-        None => art::flat(&blocks.get(s.item).block),
-    };
-    match flat {
-        Some(p) => r.picture_late(x, y, size, size, p),
-        None => block(r, x, y, size, blocks.shown(s.item), &blocks.get(s.item).block, models),
+    let name = blocks.get(if Thing::of(s.item).is_some() { 0 } else { s.item }).block;
+    let layers = art::layers(&s, name, State { dial: sim.dial(&s, None), ..Default::default() });
+    if layers.first().is_none() {
+        block(r, x, y, size, blocks.shown(s.item), name, models);
+        if name.ends_with("_banner") {
+            cloth(r, [x, y, size], name, &s.more.get().layers);
+        }
+    }
+    for (p, c) in layers.iter() {
+        r.tinted_late(x, y, size, size, p, [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]);
+    }
+    if layers.foil {
+        // The game lays a moving picture over it; here the thing itself gleams, brighter and darker in turn.
+        let t = (sim.ticks as f32 * 0.09 + x * 0.02).sin();
+        for (p, _) in layers.iter() {
+            r.tinted_late(x, y, size, size, p, [150, 70, 255, (70.0 + 38.0 * t) as u8]);
+        }
     }
     let worn = Thing::of(s.item).filter(|t| s.worn > 0 && t.item().lasts > 0);
-    if worn.is_none() && s.count < 2 {
+    let load = if s.name().ends_with("bundle") { special::load(&s) } else { 0 };
+    let waits = sim.cooling(s.item);
+    if worn.is_none() && s.count < 2 && load == 0 && waits <= 0.0 {
         return;
     }
     r.over(|r| {
-        // How much is left of a tool, as a bar under it.
+        // How much is left of a tool, or in a bundle, as a bar under it.
+        let k = size / 16.0;
+        let mut bar = |left: f32, color: [u8; 4]| {
+            r.rect(x + 2.0 * k, y + 13.0 * k, 13.0 * k, 2.0 * k, [0, 0, 0, 255]);
+            r.rect(x + 2.0 * k, y + 13.0 * k, (13.0 * left).round() * k, k, color);
+        };
         if let Some(t) = worn {
             let left = 1.0 - s.worn as f32 / t.item().lasts as f32;
-            let k = size / 16.0;
-            r.rect(x + 2.0 * k, y + 13.0 * k, 13.0 * k, 2.0 * k, [0, 0, 0, 255]);
-            r.rect(x + 2.0 * k, y + 13.0 * k, (13.0 * left).round() * k, k, [(255.0 * (2.0 - 2.0 * left).min(1.0)) as u8, (255.0 * (2.0 * left).min(1.0)) as u8, 0, 255]);
+            bar(left, [(255.0 * (2.0 - 2.0 * left).min(1.0)) as u8, (255.0 * (2.0 * left).min(1.0)) as u8, 0, 255]);
+        }
+        if load > 0 {
+            bar((load as f32 / 64.0).min(1.0), if load >= 64 { [255, 85, 85, 255] } else { [112, 117, 255, 255] });
+        }
+        if waits > 0.0 {
+            r.rect(x, y + size * (1.0 - waits), size, size * waits, [255, 255, 255, 127]);
         }
         if s.count > 1 {
             let n = s.count.to_string();
@@ -82,6 +300,21 @@ pub fn item(r: &mut Renderer, x: f32, y: f32, size: f32, s: Stack, blocks: &Bloc
             r.text(x, y, k, &n, WHITE);
         }
     });
+}
+/// The patterns of a banner on its picture, where its cloth is.
+fn cloth(r: &mut Renderer, [x, y, size]: [f32; 3], name: &str, layers: &[(u8, u8)]) {
+    let m = View::of(name, Where::Screen, true).all();
+    let at = |a: f32, b: f32| {
+        let p = [a / 24.0, (44.0 - b) / 24.0 - 0.5, 2.0 / 24.0];
+        let q: [f32; 2] = std::array::from_fn(|i| m[12 + i] + (0..3).map(|k| m[k * 4 + i] * p[k]).sum::<f32>());
+        [x + size * (0.5 + q[0]), y + size * (0.5 - q[1])]
+    };
+    let corners = [at(-10.0, 0.0), at(-10.0, 40.0), at(10.0, 40.0), at(10.0, 0.0)];
+    for (pattern, color) in layers {
+        let Some(p) = horizon_vita_core::wares::lists().patterns.get(*pattern as usize).and_then(|n| art::named(&format!("entity/banner/{n}"))) else { continue };
+        let c = horizon_vita_core::looks::dye(*color).map(|v| (v * 255.0) as u8);
+        r.bent_late(corners, art::Patch(p.0 + 1, p.1 + 1, 20, 40), [c[0], c[1], c[2], 255]);
+    }
 }
 /// A block as the game shows it in a slot: its shape turned, seen from the front, lit from the upper left.
 fn block(r: &mut Renderer, x: f32, y: f32, size: f32, id: u16, name: &str, models: &Models) {
@@ -110,7 +343,7 @@ fn block(r: &mut Renderer, x: f32, y: f32, size: f32, id: u16, name: &str, model
         let (a, b) = (e(p[0], p[1]), e(p[1], p[2]));
         let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
         let l = n.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-9);
-        (n[2] > 1e-6).then(|| (p, q, p.iter().map(|p| p[2]).sum::<f32>(), if n[1] / l > 0.7 { 1.0 } else if n[0] < 0.0 { 0.78 } else { 0.58 }))
+        (n[2] > 1e-6 && q.hue() != 3).then(|| (p, q, p.iter().map(|p| p[2]).sum::<f32>(), if n[1] / l > 0.7 { 1.0 } else if n[0] < 0.0 { 0.78 } else { 0.58 }))
     }).collect();
     seen.sort_by(|a, b| a.2.total_cmp(&b.2));
     for (p, q, _, shade) in seen {
@@ -186,6 +419,7 @@ pub fn draw(app: &mut App, s: &Stats) {
         r.overlay();
         return;
     }
+    veils(r, sim);
     let (cx, cy) = (WIDTH as f32 / 2.0, HEIGHT as f32 / 2.0);
     // How far the next full blow is, for those that need long.
     let ready = sim.ready();
@@ -208,20 +442,37 @@ pub fn draw(app: &mut App, s: &Stats) {
                 slot(r, left + i as f32 * SLOT, top, i == sim.inventory.held);
             }
             for (i, s) in sim.inventory.slots[..BAR].iter().enumerate() {
-                item(r, left + i as f32 * SLOT + 8.0, top + 8.0, SLOT - 16.0, *s, blocks, models);
+                item(r, left + i as f32 * SLOT + 8.0, top + 8.0, SLOT - 16.0, *s, sim, blocks, models);
             }
         } else {
             r.picture(left - PIXEL, top - PIXEL, 182.0 * PIXEL, 22.0 * PIXEL, art::picture(Picture::Bar));
             r.picture(left - 2.0 * PIXEL + sim.inventory.held as f32 * wide, top - 2.0 * PIXEL, 24.0 * PIXEL, 23.0 * PIXEL, art::picture(Picture::Chosen));
             for (i, s) in sim.inventory.slots[..BAR].iter().enumerate() {
-                item(r, left + i as f32 * wide + 2.0 * PIXEL, top + 2.0 * PIXEL, 16.0 * PIXEL, *s, blocks, models);
+                item(r, left + i as f32 * wide + 2.0 * PIXEL, top + 2.0 * PIXEL, 16.0 * PIXEL, *s, sim, blocks, models);
             }
         }
+        // What the other hand holds, left of the bar.
+        if !sim.inventory.off.empty() {
+            let x = left - if own { 56.0 } else { 29.0 * PIXEL };
+            match art::named("gui/sprites/hud/hotbar_offhand_left") {
+                Some(p) => r.picture(x - PIXEL, top - 2.0 * PIXEL, 29.0 * PIXEL, 24.0 * PIXEL, p),
+                None => slot(r, x, top, false),
+            }
+            item(r, x + 2.0 * PIXEL, top + 2.0 * PIXEL, 16.0 * PIXEL, sim.inventory.off, sim, blocks, models);
+        }
         r.settle();
+        effects(r, sim);
         let (size, step) = if own { (20.0, 19.0) } else { (9.0 * PIXEL, 8.0 * PIXEL) };
         // The game has the bar of experience between the hearts and the things in hand.
         let row = if own { top - size - 5.0 } else { top - 18.0 * PIXEL };
-        if sim.survival && !own {
+        let leap = sim.leap_ready();
+        if let (Some(leap), Some(back), Some(full)) = (leap, art::named("gui/sprites/hud/jump_bar_background"), art::named("gui/sprites/hud/jump_bar_progress")) {
+            // On a horse the bar tells how far it will leap.
+            let (y, part) = (top - 8.0 * PIXEL, (leap.clamp(0.0, 1.0) * 183.0).floor().min(182.0));
+            r.picture(left - PIXEL, y, 182.0 * PIXEL, 5.0 * PIXEL, back);
+            r.part(left - PIXEL, y, part * PIXEL, 5.0 * PIXEL, full, [0.0, 0.0, part / 182.0, 1.0]);
+        }
+        if sim.survival && !own && leap.is_none() {
             let (y, part) = (top - 8.0 * PIXEL, (sim.levels.part * 183.0).floor().min(182.0));
             r.picture(left - PIXEL, y, 182.0 * PIXEL, 5.0 * PIXEL, art::picture(Picture::Bar0));
             r.part(left - PIXEL, y, part * PIXEL, 5.0 * PIXEL, art::picture(Picture::Bar1), [0.0, 0.0, part / 182.0, 1.0]);
@@ -235,30 +486,61 @@ pub fn draw(app: &mut App, s: &Stats) {
             }
         }
         if sim.survival {
-            for i in 0..10 {
-                let have = sim.health.ceil() - i as f32 * 2.0;
-                let x = left + i as f32 * step;
-                r.picture(x, row, size, size, art::picture(Picture::NoHeart));
+            // `Gui.renderHearts`: poisoned, withered and frozen ones look so, and what absorbs blows comes after.
+            let kind = if sim.ills.has(fx::POISON) { "poisoned" } else if sim.ills.has(fx::WITHER) { "withered" } else if sim.frozen >= 140 { "frozen" } else { "" };
+            let heart = |kind: &str, half: bool| art::named(&format!("gui/sprites/hud/heart/{kind}_{}", if half { "half" } else { "full" }));
+            let most = ((20.0 + 4.0 * sim.ills.level(fx::HEALTH_BOOST) as f32) / 2.0).ceil() as i32;
+            let all = most + (sim.spare / 2.0).ceil() as i32;
+            for i in 0..all {
+                let (x, y) = (left + (i % 10) as f32 * step, row - (i / 10) as f32 * (size + 1.0));
+                r.picture(x, y, size, size, art::picture(Picture::NoHeart));
+                let spare = i >= most;
+                let have = if spare { sim.spare.ceil() - (i - most) as f32 * 2.0 } else { sim.health.ceil() - i as f32 * 2.0 };
                 if have >= 1.0 {
-                    r.picture(x, row, size, size, art::picture(if have >= 2.0 { Picture::Heart } else { Picture::HalfHeart }));
+                    let half = have < 2.0;
+                    let special = if spare { heart("absorbing", half) } else if kind.is_empty() { None } else { heart(kind, half) };
+                    r.picture(x, y, size, size, special.unwrap_or(art::picture(if half { Picture::HalfHeart } else { Picture::Heart })));
                 }
             }
+            let hearts = (all - 1) / 10;
             let right = left + wide * BAR as f32 - size;
             let of = |have: i32, i: i32, all: [Picture; 3]| all[if have >= i * 2 + 2 { 0 } else if have == i * 2 + 1 { 1 } else { 2 }];
             if own {
                 r.rect(right + size - 190.0, row + 6.0, 190.0, 8.0, [40, 30, 20, 200]);
                 r.rect(right + size - sim.needs.food as f32 * 9.5, row + 6.0, sim.needs.food as f32 * 9.5, 8.0, [200, 130, 60, 255]);
+            } else if let Some((health, most)) = sim.steed() {
+                // `renderVehicleHealth`: its hearts take the food's place.
+                let n = ((most + 0.5) as i32 / 2).min(30);
+                for i in 0..n {
+                    let (x, y) = (right - (i % 10) as f32 * step, row - (i / 10) as f32 * (size + 1.0));
+                    let have = health.ceil() - i as f32 * 2.0;
+                    let picture = |n: &str| art::named(&format!("gui/sprites/hud/heart/vehicle_{n}"));
+                    for p in [picture("container"), if have >= 2.0 { picture("full") } else if have >= 1.0 { picture("half") } else { None }].into_iter().flatten() {
+                        r.picture(x, y, size, size, p);
+                    }
+                }
             } else {
+                let ill = sim.ills.has(fx::HUNGER);
                 for i in 0..10 {
                     let (x, p) = (right - i as f32 * step, of(sim.needs.food, i, [Picture::Food, Picture::HalfFood, Picture::NoFood]));
+                    if let (true, Some(empty)) = (ill, art::named("gui/sprites/hud/food_empty_hunger")) {
+                        r.picture(x, row, size, size, empty);
+                        let name = match p { Picture::Food => "gui/sprites/hud/food_full_hunger", Picture::HalfFood => "gui/sprites/hud/food_half_hunger", _ => "" };
+                        if let Some(p) = art::named(name) {
+                            r.picture(x, row, size, size, p);
+                        }
+                        continue;
+                    }
                     r.picture(x, row, size, size, art::picture(Picture::NoFood));
                     if p != Picture::NoFood {
                         r.picture(x, row, size, size, art::picture(p));
                     }
                 }
+            }
+            if !own {
                 let guard = sim.inventory.guard().0 as i32;
                 for i in 0..if guard > 0 { 10 } else { 0 } {
-                    r.picture(left + i as f32 * step, row - size - 3.0, size, size, art::picture(of(guard, i, [Picture::Armor, Picture::HalfArmor, Picture::NoArmor])));
+                    r.picture(left + i as f32 * step, row - (size + 1.0) * (hearts + 1) as f32 - 2.0, size, size, art::picture(of(guard, i, [Picture::Armor, Picture::HalfArmor, Picture::NoArmor])));
                 }
             }
             if sim.air < AIR {
@@ -274,11 +556,13 @@ pub fn draw(app: &mut App, s: &Stats) {
                 }
             }
         }
-        if let Some((text, left)) = app.notice.filter(|_| app.screen == Screen::Play) {
+        if let Some((text, left)) = app.notice.as_ref().filter(|_| app.screen == Screen::Play) {
             middle(r, row - 62.0, 2.0, text, [255, 255, 255, (left * 255.0).min(255.0) as u8]);
         } else if app.named > 0.0 && app.screen == Screen::Play && !sim.inventory.hand().empty() {
             let a = (app.named * 255.0).min(255.0) as u8;
-            middle(r, row - 58.0, 2.0, &title(blocks, sim.inventory.hand().item), [255, 255, 255, a]);
+            let s = sim.inventory.hand();
+            let c = rarity(&s);
+            middle(r, row - 58.0, 2.0, &called(blocks, &s), [c[0], c[1], c[2], a]);
         }
     }
     match &app.screen {
@@ -294,8 +578,9 @@ pub fn draw(app: &mut App, s: &Stats) {
                 middle(r, 40.0, 2.0, &format!("Not saved for {minutes} minutes: START, then Save game"), YELLOW);
             }
         }
-        Screen::Catalog(c) => c.draw(r, blocks, models),
+        Screen::Catalog(c) => c.draw(r, sim, blocks, models),
         Screen::Window(_) => {}
+        Screen::Book(page) => book(r, sim, *page),
         Screen::Menu(at) | Screen::Graphics(at) => {
             let first = matches!(app.screen, Screen::Menu(_));
             r.rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, [0, 0, 0, 110]);
@@ -347,7 +632,7 @@ pub fn draw(app: &mut App, s: &Stats) {
             }
         }
         Screen::Help => {
-            const LINES: [(&str, &str); 14] = [
+            const LINES: [(&str, &str); 16] = [
                 ("Left stick", "Walk, twice forward to run"),
                 ("Right stick", "Look"),
                 ("R", "Break, hit"),
@@ -357,16 +642,18 @@ pub fn draw(app: &mut App, s: &Stats) {
                 ("Triangle", "Inventory and crafting, or all items (creative)"),
                 ("Square", "Take the block looked at (creative)"),
                 ("Left / right", "Choose from the bar, or touch it"),
-                ("Down", "Inventory and crafting in creative too"),
+                ("Down", "Throw away, held for all (survival); bag (creative)"),
+                ("Square", "Swap the two hands (survival)"),
                 ("Up", "Run on or off"),
                 ("Start", "Menu"),
                 ("Select", "FPS and other numbers"),
                 ("In a window", "X take or put, Square half or one, Triangle send"),
+                ("On a mount", "Hold X to leap, Circle to get off, L with Circle: its bag"),
             ];
             r.rect(110.0, 60.0, 740.0, 424.0, PANEL);
             r.text(140.0, 78.0, 3.0, "Controls", YELLOW);
             for (i, (a, b)) in LINES.iter().enumerate() {
-                let y = 122.0 + i as f32 * 24.0;
+                let y = 116.0 + i as f32 * 21.5;
                 r.text(140.0, y, 2.0, a, YELLOW);
                 r.text(320.0, y + 1.0, 1.75, b, WHITE);
             }

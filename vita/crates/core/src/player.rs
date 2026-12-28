@@ -109,6 +109,30 @@ impl FluidMembership for Tags {
     }
 }
 
+/// What potions, enchantments and armour change about how one moves (`Attributes`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Traits {
+    /// The factor to one's speed, and to that of sneaking.
+    pub speed: f32,
+    pub sneak: f32,
+    /// How much the stronger one jumps: 0 without `jump_boost`.
+    pub jump: u8,
+    pub slow_fall: bool,
+    /// How strongly one is lifted: 0 not at all.
+    pub lift: u8,
+    /// How little water slows one down, 0 to 1.
+    pub wade: f32,
+    /// Leather boots carry one over powder snow.
+    pub snow: bool,
+    /// Wings on the back that are not worn out, and a rocket that pushes.
+    pub wings: bool,
+    pub rocket: bool,
+}
+impl Default for Traits {
+    fn default() -> Self {
+        Self { speed: 1.0, sneak: 0.3, jump: 0, slow_fall: false, lift: 0, wade: 0.0, snow: false, wings: false, rocket: false }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Player {
     /// The middle of the feet.
@@ -134,6 +158,12 @@ pub struct Player {
     pub swimming: bool,
     /// Swims as fast as a dolphin, `DolphinsGrace`.
     pub grace: bool,
+    pub traits: Traits,
+    /// Sails through the air on wings, and how hard the last wall was run into.
+    pub gliding: bool,
+    pub crash: f32,
+    /// The jump button was down a tick ago.
+    held_jump: bool,
     pub pose: Pose,
     /// The height of the eyes, which follows the pose, now and a tick before.
     looks: [f32; 2],
@@ -166,6 +196,10 @@ impl Player {
             sprinting: false,
             swimming: false,
             grace: false,
+            traits: Traits::default(),
+            gliding: false,
+            crash: 0.0,
+            held_jump: false,
             pose: Pose::Standing,
             looks: [Pose::Standing.eye(); 2],
             crouching: false,
@@ -196,6 +230,32 @@ impl Player {
         let Ok(()) = b.tick(input);
         let velocity = b.velocity;
         self.velocity = [velocity.x as f32, velocity.y as f32, velocity.z as f32];
+        self.held_jump = input.jump;
+    }
+    /// Carried by something else: only the eyes follow.
+    pub fn sit(&mut self, at: [f64; 3]) {
+        (self.last, self.pos) = (self.pos, at);
+        (self.landed, self.jumped, self.fall) = (None, false, 0.0);
+        (self.sprinting, self.swimming, self.gliding, self.climbing, self.on_ground) = (false, false, false, false, true);
+        (self.velocity, self.pose, self.crouching) = ([0.0; 3], Pose::Standing, false);
+        self.looks = [self.looks[0] + (self.pose.eye() - self.looks[0]) * 0.5, self.looks[0]];
+    }
+}
+
+/// The ground as those feel it who wear leather boots: powder snow carries them (`PowderSnowBlock.getCollisionShape`).
+struct Trodden<'a, G> {
+    g: &'a G,
+    feet: f64,
+    boots: bool,
+}
+/// What powder snow does to who is in it.
+pub const POWDER: Vec3 = [0.9, 1.5, 0.9];
+impl<G: Ground> Ground for Trodden<'_, G> {
+    fn boxes(&self, x: i32, y: i32, z: i32, each: &mut dyn FnMut([f32; 6])) {
+        self.g.boxes(x, y, z, each);
+        if self.boots && self.feet >= (y + 1) as f64 - 1e-4 && self.g.feel(x, y, z).hold == POWDER {
+            each([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        }
     }
 }
 
@@ -225,6 +285,7 @@ impl<G: Ground> Body<'_, G> {
         let fits = |p: Pose| self.fits(p);
         self.p.crouching = !self.p.flying && !self.p.swimming && fits(Pose::Crouching) && (input.sneak || !fits(Pose::Standing));
         self.run(input);
+        self.glide(input.jump);
         // `LocalPlayer.modifyInput`.
         let [right, ahead] = input.walk;
         let mut push = [-right, ahead];
@@ -233,7 +294,7 @@ impl<G: Ground> Body<'_, G> {
             push = push.map(|v| v / length);
         }
         let crawling = self.p.pose == Pose::Swimming && !self.water();
-        let slow = if self.p.crouching || crawling { 0.3 } else { 1.0 };
+        let slow = if self.p.crouching || crawling { self.p.traits.sneak } else { 1.0 };
         self.input = V::new((push[0] * 0.98 * slow) as f64, 0.0, (push[1] * 0.98 * slow) as f64);
         if input.sneak && !self.p.flying && self.water() {
             self.velocity.y -= f64::from(0.04f32);
@@ -330,6 +391,9 @@ impl<G: Ground> Body<'_, G> {
                 self.velocity.y += (look - self.velocity.y) * if look < -0.2 { 0.085 } else { 0.06 };
             }
         }
+        if self.p.gliding && !self.water() {
+            return self.sail();
+        }
         let flying = self.p.flying.then_some(self.velocity.y);
         let mut gate = MoveGate::new();
         let input = self.input;
@@ -340,6 +404,50 @@ impl<G: Ground> Body<'_, G> {
         }
         if let Some(y) = flying {
             self.velocity.y = y * 0.6;
+        }
+        Ok(())
+    }
+
+    /// `Player.tryToStartFallFlying` and `LivingEntity.updateFallFlying`: a second jump in the air opens the wings.
+    fn glide(&mut self, jump: bool) {
+        let p = &mut *self.p;
+        let may = p.traits.wings && !p.on_ground && !p.flying && !p.climbing && p.traits.lift == 0;
+        p.gliding = may && (p.gliding || jump && !p.held_jump && !p.wet);
+        p.crash = 0.0;
+    }
+    /// `LivingEntity.travelFallFlying`, with `FireworkRocketEntity.tick` for whoever has one.
+    fn sail(&mut self) -> Never<()> {
+        let (sin, cos) = (self.p.pitch.sin() as f64, self.p.pitch.cos() as f64);
+        let (x, z) = (-self.p.yaw.sin() as f64, self.p.yaw.cos() as f64);
+        let look = V::new(x * cos, -sin, z * cos);
+        let mut v = self.velocity;
+        if self.p.traits.rocket {
+            let on = |l: f64, v: f64| v + l * 0.1 + (l * 1.5 - v) * 0.5;
+            v = V::new(on(look.x, v.x), on(look.y, v.y), on(look.z, v.z));
+        }
+        let was = v.x.hypot(v.z);
+        let gravity = if v.y <= 0.0 && self.p.traits.slow_fall { 0.01 } else { 0.08 };
+        let lift = cos * cos;
+        v.y += gravity * (-1.0 + lift * 0.75);
+        if v.y < 0.0 && cos > 1e-6 {
+            let k = v.y * -0.1 * lift;
+            v = V::new(v.x + x * k, v.y + k, v.z + z * k);
+        }
+        if sin < 0.0 && cos > 1e-6 {
+            let k = was * -sin * 0.04;
+            v = V::new(v.x - x * k, v.y + k * 3.2, v.z - z * k);
+        }
+        if cos > 1e-6 {
+            v = V::new(v.x + (x * was - v.x) * 0.1, v.y, v.z + (z * was - v.z) * 0.1);
+        }
+        self.velocity = V::new(v.x * f64::from(0.99f32), v.y * f64::from(0.98f32), v.z * f64::from(0.99f32));
+        let was = self.velocity.x.hypot(self.velocity.z);
+        if v.y > -0.5 {
+            self.p.fall = self.p.fall.min(1.0);
+        }
+        self.go(self.velocity)?;
+        if self.bumped {
+            self.p.crash = ((was - self.velocity.x.hypot(self.velocity.z)) * 10.0 - 3.0).max(0.0) as f32;
         }
         Ok(())
     }
@@ -355,16 +463,17 @@ impl<G: Ground> Body<'_, G> {
         by = back_off_from_edge(self, edge).unwrap_or(by);
         let want = [by.x as f32, by.y as f32, by.z as f32];
         let me = [WIDTH, self.p.height()];
-        let got = sweep(self.p.pos, want, me, self.g);
+        let g = &Trodden { g: self.g, feet: self.p.pos[1], boots: self.p.traits.snow && !self.p.crouching };
+        let got = sweep(self.p.pos, want, me, g);
         let blocked = |g: &Vec3| g[0] != want[0] || g[2] != want[2];
         let mut best = got;
         // Steps up ledges as the game does, by trying the same move from higher up.
         if blocked(&got) && (self.p.on_ground || want[1] < 0.0 && got[1] != want[1]) {
-            let up = sweep(self.p.pos, [0.0, STEP, 0.0], me, self.g)[1];
+            let up = sweep(self.p.pos, [0.0, STEP, 0.0], me, g)[1];
             let lifted = [self.p.pos[0], self.p.pos[1] + up as f64, self.p.pos[2]];
-            let across = sweep(lifted, [want[0], 0.0, want[2]], me, self.g);
+            let across = sweep(lifted, [want[0], 0.0, want[2]], me, g);
             let there = [lifted[0] + across[0] as f64, lifted[1], lifted[2] + across[2] as f64];
-            let down = sweep(there, [0.0, -up, 0.0], me, self.g)[1];
+            let down = sweep(there, [0.0, -up, 0.0], me, g)[1];
             if across[0].powi(2) + across[2].powi(2) > got[0].powi(2) + got[2].powi(2) + 1e-7 {
                 best = [across[0], up + down, across[2]];
             }
@@ -426,7 +535,7 @@ impl<G: Ground> Body<'_, G> {
 
     /// Takes the pose the player is in now: `Player.updatePlayerPose`. And what the blocks around do.
     fn settle(&mut self) {
-        let wanted = if self.p.swimming { Pose::Swimming } else if self.p.crouching { Pose::Crouching } else { Pose::Standing };
+        let wanted = if self.p.swimming || self.p.gliding { Pose::Swimming } else if self.p.crouching { Pose::Crouching } else { Pose::Standing };
         if self.fits(Pose::Swimming) {
             self.p.pose = if self.fits(wanted) { wanted } else if self.fits(Pose::Crouching) { Pose::Crouching } else { Pose::Swimming };
         }
@@ -539,7 +648,7 @@ impl<G: Ground> LivingAirWorld for Body<'_, G> {
         Ok(1.0)
     }
     fn speed(&mut self) -> Never<f32> {
-        Ok(if self.p.sprinting { 0.1 * 1.3 } else { 0.1 })
+        Ok(if self.p.sprinting { 0.1 * 1.3 } else { 0.1 } * self.p.traits.speed)
     }
     /// `Player.getFlyingSpeed`: in the air, flying or not.
     fn flying_speed(&mut self) -> Never<f32> {
@@ -588,10 +697,10 @@ impl<G: Ground> LivingAirWorld for Body<'_, G> {
         false
     }
     fn can_walk_powder_snow(&mut self) -> Never<bool> {
-        Ok(false)
+        Ok(self.p.traits.snow)
     }
     fn levitation_amplifier(&mut self) -> Never<Option<i32>> {
-        Ok(None)
+        Ok((self.p.traits.lift as i32).checked_sub(1).filter(|&a| a >= 0))
     }
     fn is_client_side(&mut self) -> Never<bool> {
         Ok(false)
@@ -600,7 +709,7 @@ impl<G: Ground> LivingAirWorld for Body<'_, G> {
         Ok(true)
     }
     fn effective_gravity(&mut self) -> Never<f64> {
-        Ok(0.08)
+        Ok(if self.velocity.y <= 0.0 && self.p.traits.slow_fall { 0.01 } else { 0.08 })
     }
     fn y(&self) -> f64 {
         self.p.pos[1]
@@ -629,7 +738,7 @@ impl<G: Ground> LivingFluidWorld for Body<'_, G> {
         Ok(0.8)
     }
     fn water_movement_efficiency(&mut self) -> Never<f64> {
-        Ok(0.0)
+        Ok(self.p.traits.wade as f64)
     }
     fn dolphins_grace(&mut self) -> Never<bool> {
         Ok(self.p.grace)
@@ -673,10 +782,10 @@ impl<G: Ground> LivingMotionWorld for Body<'_, G> {
         Ok(self.factor(|f| f.jump))
     }
     fn has_jump_boost(&mut self) -> Never<bool> {
-        Ok(false)
+        Ok(self.p.traits.jump > 0)
     }
     fn jump_boost_amplifier(&mut self) -> Never<i32> {
-        Ok(0)
+        Ok(self.p.traits.jump as i32 - 1)
     }
     fn sprinting(&mut self) -> Never<bool> {
         Ok(self.p.sprinting)
@@ -692,7 +801,7 @@ impl<G: Ground> LivingMotionWorld for Body<'_, G> {
         Ok(0.08)
     }
     fn has_slow_falling(&mut self) -> Never<bool> {
-        Ok(false)
+        Ok(self.p.traits.slow_fall)
     }
     fn controlling_passenger_is_player(&mut self) -> Never<bool> {
         Ok(false)

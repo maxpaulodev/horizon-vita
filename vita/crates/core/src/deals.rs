@@ -1,7 +1,9 @@
 //! Trades with villagers and the wandering trader: what each may offer, from the game's tables, and what one of them
 //! has come to offer (`VillagerTrade`, `MerchantOffer`, `Villager`).
 use crate::blocks::Blocks;
+use crate::extra::{self, More};
 use crate::items::{Stack, by_name, most, name};
+use crate::loot;
 use crate::random::Random;
 
 /// Who the wandering trader is among the trades, `looks::TRADES`.
@@ -17,6 +19,8 @@ pub struct Deal {
     /// Which regions' villagers have it, a bit each; none: all.
     pub homes: u8,
     pub offer: Offer,
+    /// Its place among the pack's bargains, for what is done to the thing before he offers it.
+    pub how: usize,
 }
 /// What one asks and gives.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -40,6 +44,26 @@ impl Offer {
         let less = (trust as f32 * self.discount).floor() as i32;
         (base + dearer - less).clamp(1, most(self.wants.item) as i32) as u8
     }
+    /// `VillagerTrade.getOffer`: what he gives is enchanted or filled, and costs more for it.
+    fn made(mut self, how: usize, r: &mut Random) -> Option<Self> {
+        let Some(b) = crate::pack::pack().and_then(|p| p.bargains.get(how)).filter(|b| !b.changes.is_empty()) else { return Some(self) };
+        let f = loot::made(&b.gives.0, b.gives.1, &b.changes, &loot::Case::default(), r);
+        let mut cost = f.dear;
+        if f.name == "enchanted_book" && let Some(&(e, level)) = f.extra.enchants.first() {
+            let level = level as i32;
+            cost = 2 + r.int(5 + level * 10) + 3 * level;
+            if crate::wares::enchants()[e as usize].is('p') {
+                cost *= 2;
+            }
+        }
+        // Gear that came out without an enchantment is not offered.
+        if b.changes.iter().any(|c| matches!(c.1, loot::Change::Enchant(_) | loot::Change::Levels(..))) && f.extra.enchants.is_empty() {
+            return None;
+        }
+        self.wants.count = (b.wants.1 as i32 + cost).clamp(0, most(self.wants.item) as i32) as u8;
+        self.gives = Stack { count: f.count, more: More::of(f.extra), ..self.gives };
+        (self.wants.count > 0).then_some(self)
+    }
     pub fn out(&self) -> bool {
         self.used >= self.most
     }
@@ -59,14 +83,18 @@ pub struct Market {
 impl Market {
     pub fn new(blocks: &Blocks) -> Self {
         let Some(p) = crate::pack::pack() else { return Self::default() };
-        let stack = |s: &(String, u8)| by_name(blocks, &s.0).map(|i| Stack::new(i, s.1));
-        let deals = p.bargains.iter().filter_map(|b| {
+        let stack = |s: &(String, u8)| {
+            let plain = Stack::new(by_name(blocks, &s.0)?, s.1);
+            // What is asked for in a bottle is water.
+            Some(if s.0 == "potion" { plain.with(|e| e.potion = crate::wares::potion("water")) } else { plain })
+        };
+        let deals = p.bargains.iter().enumerate().filter_map(|(how, b)| {
             let also = match &b.also {
                 Some(a) => stack(a)?,
                 None => Stack::default(),
             };
             let offer = Offer { wants: stack(&b.wants)?, also, gives: stack(&b.gives)?, used: 0, most: b.uses, worth: b.worth, discount: b.discount, demand: 0 };
-            Some(Deal { who: b.who, level: b.level, homes: b.homes, offer })
+            Some(Deal { who: b.who, level: b.level, homes: b.homes, offer, how })
         });
         Self { deals: deals.collect(), counts: p.counts.clone() }
     }
@@ -101,11 +129,13 @@ impl Deals {
     fn fill(&mut self, market: &Market, who: u8, home: u8, r: &mut Random) {
         let count = market.counts.iter().find(|c| (c.0, c.1) == (who, self.level)).map_or(0, |c| c.2);
         let mut all: Vec<&Deal> = market.deals.iter().filter(|d| (d.who, d.level) == (who, self.level) && (d.homes == 0 || d.homes >> home & 1 != 0)).collect();
-        for _ in 0..count {
-            if all.is_empty() {
-                break;
+        let mut left = count;
+        while left > 0 && !all.is_empty() {
+            let d = all.swap_remove(r.int(all.len() as i32) as usize);
+            if let Some(o) = d.offer.made(d.how, r) {
+                self.offers.push(o);
+                left -= 1;
             }
-            self.offers.push(all.swap_remove(r.int(all.len() as i32) as usize).offer);
         }
     }
     pub fn rises(&self) -> bool {
@@ -145,7 +175,7 @@ impl Deals {
 
     /// A word of the saved game.
     pub fn write(&self, blocks: &Blocks) -> String {
-        let thing = |s: &Stack| if s.empty() { "-,0".into() } else { format!("{},{}", name(blocks, s.item), s.count) };
+        let thing = |s: &Stack| if s.empty() { "-,0".into() } else { format!("{},{}{}{}", name(blocks, s.item), s.count, if s.more == More::default() { "" } else { "~" }, extra::hide(&extra::text(blocks, s.more))) };
         let offers: Vec<String> = self.offers.iter().map(|o| format!("{},{},{},{},{},{},{},{}", thing(&o.wants), thing(&o.also), thing(&o.gives), o.used, o.most, o.worth, o.discount, o.demand)).collect();
         format!("{};{};{};{}", self.level, self.worth, self.trust, offers.join(";"))
     }
@@ -158,7 +188,10 @@ impl Deals {
             let w: Vec<&str> = p.split(',').collect();
             let stack = |i: usize| match *w.get(i)? {
                 "-" => Some(Stack::default()),
-                n => by_name(blocks, n).zip(w.get(i + 1)?.parse().ok()).map(|(i, c)| Stack::new(i, c)),
+                n => {
+                    let (count, more) = w.get(i + 1)?.split_once('~').unwrap_or((w[i + 1], ""));
+                    by_name(blocks, n).zip(count.parse().ok()).map(|(i, c)| Stack { more: extra::parse(blocks, &extra::show(more)), ..Stack::new(i, c) })
+                }
             };
             let small = |i: usize| w.get(i)?.parse::<u8>().ok();
             Some(Offer { wants: stack(0)?, also: stack(2)?, gives: stack(4)?, used: small(6)?, most: small(7)?, worth: small(8)?, discount: w.get(9)?.parse().ok()?, demand: w.get(10)?.parse().ok()? })
@@ -174,7 +207,7 @@ mod tests {
 
     fn market(b: &Blocks) -> Market {
         let s = |n: &str, c| Stack::new(b.item(n).unwrap(), c);
-        let deal = |level, homes, gives: &str| Deal { who: 5, level, homes, offer: Offer { wants: s("cobblestone", 20), gives: s(gives, 1), most: 4, worth: 5, discount: 0.05, ..Default::default() } };
+        let deal = |level, homes, gives: &str| Deal { how: usize::MAX, who: 5, level, homes, offer: Offer { wants: s("cobblestone", 20), gives: s(gives, 1), most: 4, worth: 5, discount: 0.05, ..Default::default() } };
         Market { deals: vec![deal(1, 0, "stone"), deal(1, 0, "oak_planks"), deal(1, 0b10, "dirt"), deal(2, 0, "oak_log")], counts: vec![(5, 1, 2), (5, 2, 2)] }
     }
     #[test]

@@ -83,18 +83,14 @@ impl Sim {
         let w = land.world();
         let eye = self.eye();
         let [x, y, z] = eye.map(|v| v.floor() as i32);
+        // Every column has it once in 100 000 ticks: somewhere over the land that is there.
         if self.weather.thunder > 0.9 && self.random.int(500) == 0 {
-            // Somewhere over the land that is there.
-            let mut off = || self.random.int(129) as f64 - 64.0;
-            let at = [eye[0] + off(), eye[1] + 20.0, eye[2] + off()];
-            if falls(w.grass(at[0] as i32, at[2] as i32)) != Falls::Nothing {
-                self.weather.flash = 3;
-                let pitch = 0.8 + self.random.float() * 0.2;
-                // Heard all over.
-                let near: [f64; 3] = std::array::from_fn(|i| eye[i] + (at[i] - eye[i]) * 0.1);
-                self.say("entity.lightning_bolt.thunder", near, 1.0, pitch);
+            let (px, pz) = (x + self.random.int(129) - 64, z + self.random.int(129) - 64);
+            if falls(w.grass(px, pz)) == Falls::Rain {
+                self.thunder(land, px, pz);
             }
         }
+        let w = land.world();
         if self.weather.rain <= 0.0 {
             return;
         }

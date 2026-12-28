@@ -16,8 +16,34 @@ const ROWS: [&str; 64] = [
 pub fn side() -> usize {
     if crate::pack::pack().is_some() { 128 } else { 64 }
 }
+/// The letter that stands for one with an accent, which the sheet does not have.
+fn bare(c: char) -> char {
+    match c {
+        'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'ç' => 'c',
+        'ñ' => 'n',
+        'Á' | 'À' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'A',
+        'É' | 'È' | 'Ê' | 'Ë' => 'E',
+        'Í' | 'Ì' | 'Î' | 'Ï' => 'I',
+        'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' => 'O',
+        'Ú' | 'Ù' | 'Û' | 'Ü' => 'U',
+        'Ç' => 'C',
+        'Ñ' => 'N',
+        'ª' => 'a',
+        'º' | '°' => 'o',
+        '“' | '”' => '"',
+        '‘' | '’' => '\'',
+        '–' | '—' => '-',
+        c => c,
+    }
+}
 /// Where a character is on the sheet, in pixels, and how far it moves the pen.
 pub fn letter(c: char) -> ([f32; 2], f32) {
+    let c = bare(c);
     let cell = |i: usize, row: usize| [(i % row * 8) as f32, (i / row * 8) as f32];
     match crate::pack::pack() {
         Some(p) => {

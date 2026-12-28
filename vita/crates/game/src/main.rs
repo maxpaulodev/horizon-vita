@@ -10,6 +10,7 @@ mod platform;
 mod render;
 mod store;
 mod stream;
+mod things;
 mod windows;
 
 fn main() {

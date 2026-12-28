@@ -1,111 +1,13 @@
-//! What the game's own rules make of this client's world. They need the files made from the player's own game, which
-//! are no part of this project: `HORIZON_VITA_GAME` is the folder with `world.hvw`, `game.hvp` and `land`.
-use horizon_vita_core::blocks::{Blocks, Land, World};
+//! What the game's own rules make of this client's world.
+#[macro_use]
+mod scene;
+use horizon_vita_core::blocks::{Land, World};
 use horizon_vita_core::items::{Stack, Thing, by_name};
 use horizon_vita_core::mobs::Species;
-use horizon_vita_core::window::Store;
 use horizon_vita_core::player::Input;
-use horizon_vita_core::rules::Rules;
-use horizon_vita_core::sim::{Act, Sim};
-use horizon_vita_core::{format, pack};
+use horizon_vita_core::sim::Act;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
-
-struct Game {
-    blocks: Arc<Blocks>,
-    rules: Arc<Rules>,
-}
-fn game() -> Option<&'static Game> {
-    static GAME: OnceLock<Option<Game>> = OnceLock::new();
-    GAME.get_or_init(|| {
-        let folder = std::path::PathBuf::from(std::env::var("HORIZON_VITA_GAME").ok()?);
-        pack::use_pack(pack::Pack::decode(&std::fs::read(folder.join("game.hvp")).unwrap()).unwrap());
-        let h = format::read_header(&mut std::io::BufReader::new(std::fs::File::open(folder.join("world.hvw")).unwrap())).unwrap();
-        Some(Game { blocks: Arc::new(Blocks::new(&h.states)), rules: Arc::new(Rules::read(&folder.join("land")).unwrap()) })
-    })
-    .as_ref()
-}
-
-/// Stone up to y 63 and nothing above, but for what is put there.
-struct Field {
-    game: &'static Game,
-    set: HashMap<[i32; 3], u16>,
-}
-impl World for Field {
-    fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
-        (x.abs() < 100 && z.abs() < 100).then(|| self.set.get(&[x, y, z]).copied().unwrap_or(if y < 64 { self.game.blocks.item("stone").unwrap() } else { 0 }))
-    }
-    fn light(&self, _: i32, y: i32, _: i32) -> (u8, u8) {
-        (if y < 64 { 0 } else { 15 }, 0)
-    }
-    fn blocks(&self) -> &Blocks {
-        &self.game.blocks
-    }
-    fn heights(&self) -> (i32, i32) {
-        (0, 128)
-    }
-}
-impl Land for Field {
-    fn set(&mut self, x: i32, y: i32, z: i32, id: u16) -> bool {
-        self.block(x, y, z) != Some(id) && {
-            self.set.insert([x, y, z], id);
-            true
-        }
-    }
-    fn world(&self) -> &dyn World {
-        self
-    }
-}
-/// A player with a pick in the hand, on the stone at the origin, facing +z.
-struct Scene {
-    sim: Sim,
-    land: Field,
-}
-impl Scene {
-    fn new() -> Option<Self> {
-        let game = game()?;
-        let mut sim = Sim::new([0.5, 64.0, 0.5], 0.0);
-        (sim.survival, sim.wild, sim.rules) = (true, false, Some(game.rules.clone()));
-        let mut s = Self { sim, land: Field { game, set: HashMap::new() } };
-        s.wait(6);
-        Some(s)
-    }
-    fn wait(&mut self, ticks: usize) {
-        (0..ticks).for_each(|_| self.sim.tick(&mut self.land, &Input::default(), &Act::default()));
-    }
-    fn put(&mut self, p: [i32; 3], name: &str) {
-        let id = self.land.blocks().exactly(name).unwrap_or_else(|| panic!("{name}"));
-        self.sim.change(&mut self.land, p, id);
-    }
-    fn at(&self, p: [i32; 3]) -> String {
-        self.land.name(self.land.block(p[0], p[1], p[2]).unwrap())
-    }
-    /// Uses `item` on a face of a block, looking there from two blocks away.
-    fn use_on(&mut self, item: &str, p: [i32; 3], look: [f64; 3]) {
-        self.sim.inventory.slots[0] = if item.is_empty() { Stack::default() } else { Stack::new(by_name(self.land.blocks(), item).unwrap_or_else(|| panic!("{item}")), 1) };
-        self.sim.inventory.held = 0;
-        // Water may have carried the player off.
-        (self.sim.player.pos, self.sim.player.velocity) = ([0.5, 64.0, 0.5], [0.0; 3]);
-        self.aim(std::array::from_fn(|i| p[i] as f64 + look[i]));
-        self.wait(1);
-        self.sim.tick(&mut self.land, &Input::default(), &Act { use_: true, use_now: true, ..Default::default() });
-        self.wait(1);
-    }
-    fn aim(&mut self, to: [f64; 3]) {
-        let eye = self.sim.eye();
-        let d: [f64; 3] = std::array::from_fn(|i| to[i] - eye[i]);
-        self.sim.player.yaw = (-d[0]).atan2(d[2]) as f32;
-        self.sim.player.pitch = (-d[1]).atan2((d[0] * d[0] + d[2] * d[2]).sqrt()) as f32;
-    }
-}
-macro_rules! scene {
-    () => {
-        match Scene::new() {
-            Some(s) => s,
-            None => return,
-        }
-    };
-}
+use scene::*;
 
 #[test]
 fn water_fills_a_stair_and_stays_when_it_goes() {
@@ -186,21 +88,6 @@ fn a_plate_feels_who_stands_on_it_and_lets_go() {
     assert_eq!(s.at([0, 64, 0]), "stone_pressure_plate[powered=false]");
 }
 
-impl Scene {
-    fn thing(&self, name: &str, count: u8) -> Stack {
-        Stack::new(by_name(self.land.blocks(), name).unwrap(), count)
-    }
-    fn hold(&mut self, p: [i32; 3], places: usize, what: &[(&str, u8)]) {
-        let mut store = Store::new(false, places);
-        for (i, w) in what.iter().enumerate() {
-            store.items[i] = self.thing(w.0, w.1);
-        }
-        self.sim.stores.insert(p, store);
-    }
-    fn count(&self, p: [i32; 3]) -> i32 {
-        self.sim.stores.get(&p).map_or(0, |s| s.items.iter().map(|i| i.count as i32).sum())
-    }
-}
 #[test]
 fn a_dispenser_empties_a_bucket_and_shoots_arrows() {
     let mut s = scene!();
@@ -220,6 +107,7 @@ fn a_dispenser_empties_a_bucket_and_shoots_arrows() {
     s.wait(150);
     assert_eq!((s.at([0, 64, 4]).as_str(), s.sim.stores[&[0, 64, 5]].items[0].name()), ("air", "water_bucket"));
     s.hold([0, 64, 5], 9, &[("arrow", 5)]);
+    s.sim.player.pos = [4.5, 64.0, 0.5];
     press(&mut s);
     assert_eq!((s.sim.arrows.len(), s.count([0, 64, 5])), (1, 4));
 }
@@ -306,4 +194,122 @@ fn a_new_life_leaves_the_land_going() {
     s.sim.drop(more, [0.5, 66.0, 4.5]);
     s.wait(60);
     assert_eq!([s.count([0, 65, 4]), s.count([0, 64, 4])], [0, 3]);
+}
+/// Digs out a block with a tool in a survival world and tells what was left of it: things with their number, and
+/// experience.
+fn dig(s: &mut Scene, id: u16, tool: &str) -> (Vec<(String, i32)>, i32) {
+    let at = [0, 64, 2];
+    s.sim.drops.clear();
+    s.sim.orbs.clear();
+    s.sim.inventory = Default::default();
+    s.land.set.clear();
+    s.land.set(at[0], at[1], at[2], id);
+    if !tool.is_empty() {
+        s.sim.inventory.slots[0] = Stack::new(by_name(s.land.blocks(), tool).unwrap(), 1);
+    }
+    (s.sim.player.pos, s.sim.player.velocity) = ([0.5, 64.0, -0.4], [0.0; 3]);
+    let i = s.land.blocks().get(id);
+    let to = i.boxes.first().or(i.reach.first()).map_or([0.5; 3], |b| std::array::from_fn(|k| (b[k] + b[k + 3]) as f64 / 2.0));
+    s.aim(std::array::from_fn(|i| at[i] as f64 + to[i]));
+    let mut seen: HashMap<String, i32> = HashMap::new();
+    for n in 0..1200 {
+        // Redstone ore lights up at the first touch, so its name tells.
+        if s.land.block(at[0], at[1], at[2]).is_none_or(|b| s.land.blocks().get(b).block != s.land.blocks().get(id).block) {
+            break;
+        }
+        s.sim.tick(&mut s.land, &Input::default(), &Act { attack: true, attack_now: n == 0, ..Default::default() });
+    }
+    for d in &s.sim.drops {
+        *seen.entry(horizon_vita_core::items::name(s.land.blocks(), d.stack.item)).or_default() += d.stack.count as i32;
+    }
+    let mut all: Vec<_> = seen.into_iter().collect();
+    all.sort();
+    (all, s.sim.orbs.iter().map(|o| o.worth).sum())
+}
+#[test]
+fn every_ore_leaves_what_it_should_for_the_right_tool_only() {
+    let mut s = scene!();
+    // The ore, what comes of it, how many, the experience, and the least pickaxe that gets it.
+    let ores = [
+        ("coal_ore", "coal", 1..=1, 0..=2, 0),
+        ("iron_ore", "raw_iron", 1..=1, 0..=0, 1),
+        ("copper_ore", "raw_copper", 2..=5, 0..=0, 1),
+        ("gold_ore", "raw_gold", 1..=1, 0..=0, 2),
+        ("redstone_ore", "redstone", 4..=5, 1..=5, 2),
+        ("lapis_ore", "lapis_lazuli", 4..=9, 2..=5, 1),
+        ("diamond_ore", "diamond", 1..=1, 3..=7, 2),
+        ("emerald_ore", "emerald", 1..=1, 3..=7, 2),
+        ("nether_quartz_ore", "quartz", 1..=1, 2..=5, 0),
+        ("nether_gold_ore", "gold_nugget", 2..=6, 0..=1, 0),
+        ("ancient_debris", "ancient_debris", 1..=1, 0..=0, 3),
+    ];
+    let picks = ["wooden_pickaxe", "stone_pickaxe", "iron_pickaxe", "diamond_pickaxe"];
+    for (ore, thing, many, worth, least) in ores {
+        for ore in [ore.to_string(), format!("deepslate_{ore}")] {
+            let Some(id) = s.land.blocks().item(&ore) else { continue };
+            for _ in 0..6 {
+                let (left, points) = dig(&mut s, id, picks[least]);
+                assert!(left.len() == 1 && left[0].0 == thing && many.contains(&left[0].1), "{ore}: {left:?}");
+                assert!(worth.contains(&points), "{ore}: {points} points");
+            }
+            if least > 0 {
+                assert_eq!(dig(&mut s, id, picks[least - 1]), (vec![], 0), "{ore} with too soft a pickaxe");
+            }
+        }
+    }
+}
+#[test]
+fn whatever_can_be_dug_leaves_something_but_what_the_game_leaves_empty() {
+    let mut s = scene!();
+    let names: Vec<(u16, String)> = s.land.blocks().items.iter().map(|&i| (i, s.land.blocks().get(i).block.to_string())).collect();
+    let mut none = Vec::new();
+    for (id, name) in names {
+        let i = s.land.blocks().get(id);
+        if i.hardness < 0.0 || i.fluid && !i.wet {
+            continue;
+        }
+        let tool = ["", "diamond_pickaxe", "diamond_axe", "diamond_shovel", "diamond_hoe", "diamond_sword", "shears"].into_iter().find(|t| {
+            let t = by_name(s.land.blocks(), t).and_then(Thing::of);
+            t.is_some_and(|t| t.item().tool == i.tool)
+        });
+        // What takes its chance has a few.
+        if (0..4).all(|_| dig(&mut s, id, tool.unwrap_or("")).0.is_empty()) {
+            none.push(name);
+        }
+    }
+    // What only shears or silk touch take whole, what breaks for good, and what comes with luck.
+    let empty = ["leaves", "glass", "glass_pane", "ice", "coral", "coral_fan", "_bed", "grass", "fern", "bush", "sprouts", "vine", "amethyst_bud", "budding_amethyst", "sculk_sensor", "spawner", "mushroom_block", "mushroom_stem"];
+    let others = ["cobweb", "cake", "dragon_egg", "light", "sculk", "sculk_vein", "sculk_catalyst", "sculk_shrieker", "reinforced_deepslate", "suspicious_sand", "suspicious_gravel", "chiseled_bookshelf", "glow_lichen", "structure_void", "turtle_egg", "bee_nest", "small_dripleaf", "hanging_roots", "frogspawn", "vault", "pale_hanging_moss"];
+    // These hang by themselves, or have no side they cling to.
+    let loose = ["mangrove_propagule", "resin_clump"];
+    let barred = |n: &str| empty.iter().any(|e| n.ends_with(e)) || n.starts_with("infested_") || others.contains(&n) || loose.contains(&n);
+    none.retain(|n| !barred(n));
+    assert_eq!(none, Vec::<String>::new());
+}
+#[test]
+fn a_whole_bed_leaves_one_bed_from_either_half() {
+    let mut s = scene!();
+    for (z, look) in [(2, "foot"), (3, "head")] {
+        s.land.set.clear();
+        s.put([0, 64, 2], "red_bed[facing=south,occupied=false,part=foot]");
+        s.put([0, 64, 3], "red_bed[facing=south,occupied=false,part=head]");
+        s.sim.drops.clear();
+        s.sim.inventory = Default::default();
+        s.sim.player.pos = [0.5, 64.0, 0.5];
+        s.aim([0.5, 64.4, z as f64 + 0.5]);
+        for n in 0..60 {
+            s.sim.tick(&mut s.land, &Input::default(), &Act { attack: n < 40, attack_now: n == 0, ..Default::default() });
+        }
+        let left: Vec<_> = s.sim.drops.iter().map(|d| (horizon_vita_core::items::name(s.land.blocks(), d.stack.item), d.stack.count)).collect();
+        assert_eq!(left, [("red_bed".to_string(), 1)], "from the {look}");
+        assert_eq!((s.at([0, 64, 2]).as_str(), s.at([0, 64, 3]).as_str()), ("air", "air"));
+    }
+}
+#[test]
+fn blocks_are_as_hard_as_the_game_has_them() {
+    let s = scene!();
+    let b = s.land.blocks();
+    let hard = |n: &str| b.get(b.item(n).unwrap()).hardness;
+    let known = [("decorated_pot", 0.0), ("red_shulker_box", 2.0), ("white_banner", 1.0), ("waxed_copper_block", 3.0), ("candle", 0.1), ("piston", 1.5), ("cauldron", 2.0), ("skeleton_skull", 1.0), ("ender_chest", 22.5), ("obsidian", 50.0), ("oak_sign", 1.0), ("heavy_core", 10.0), ("conduit", 3.0)];
+    known.iter().for_each(|(n, h)| assert_eq!(hard(n), *h, "{n}"));
 }

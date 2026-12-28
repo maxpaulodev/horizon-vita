@@ -25,6 +25,8 @@ pub enum Sound {
     Mob(Cry, Species),
     /// By the name the game has for it.
     Named(&'static str),
+    /// The music that plays there stops.
+    Hush,
 }
 
 /// One that is heard: where, how loud and how high.
@@ -40,7 +42,7 @@ impl Sound {
     /// The game's name for it. Blocks have theirs in [`crate::recordings::Book`].
     pub fn event(self) -> Option<&'static str> {
         Some(match self {
-            Sound::Block(..) => return None,
+            Sound::Block(..) | Sound::Hush => return None,
             Sound::Named(n) => n,
             Sound::Mob(cry, s) => {
                 let k = s.kind();
@@ -68,6 +70,7 @@ impl Sound {
     /// What stands in for it without the game's own sounds.
     pub fn made(self, material: impl Fn(u16) -> Material) -> Option<Made> {
         Some(match self {
+            Sound::Hush => return None,
             Sound::Block(d, id) => {
                 let m = material(id);
                 match d {
@@ -258,8 +261,21 @@ pub fn synthesize(s: Made) -> Vec<i16> {
     wave.iter().map(|v| (v / top * volume * 26000.0) as i16).collect()
 }
 
+/// What goes on sounding, as wings in the wind do: called by a number of its own.
+#[derive(Clone, Copy, Debug)]
+pub struct Hum {
+    pub key: u32,
+    pub name: &'static str,
+    pub at: [f64; 3],
+    pub volume: f32,
+    pub pitch: f32,
+}
+
 struct Voice {
+    /// The number of a hum, which begins anew at its end; nothing for all else.
+    hum: Option<u32>,
     data: Arc<Vec<i16>>,
+    rate: f32,
     at: f32,
     step: f32,
     left: f32,
@@ -280,6 +296,18 @@ pub struct Mixer {
     pub music: Music,
 }
 const VOICES: usize = 24;
+impl Voice {
+    fn new(hum: Option<u32>, data: Arc<Vec<i16>>, rate: f32, volume: f32, pan: f32, pitch: f32) -> Self {
+        let mut v = Self { hum, data, rate, at: 0.0, step: 0.0, left: 0.0, right: 0.0 };
+        v.set(volume, pan, pitch);
+        v
+    }
+    fn set(&mut self, volume: f32, pan: f32, pitch: f32) {
+        let pan = pan.clamp(-0.8, 0.8);
+        (self.left, self.right) = (volume * (1.0 - pan).min(1.0), volume * (1.0 + pan).min(1.0));
+        self.step = pitch * self.rate / OUT as f32;
+    }
+}
 impl Mixer {
     /// Plays samples of `rate` a second. `pan` is -1 left to 1 right.
     pub fn play(&mut self, data: Arc<Vec<i16>>, rate: f32, volume: f32, pan: f32, pitch: f32) {
@@ -287,10 +315,25 @@ impl Mixer {
             return;
         }
         if self.voices.len() >= VOICES {
-            self.voices.remove(0);
+            let i = self.voices.iter().position(|v| v.hum.is_none()).unwrap_or(0);
+            self.voices.remove(i);
         }
-        let pan = pan.clamp(-0.8, 0.8);
-        self.voices.push(Voice { data, at: 0.0, step: pitch * rate / OUT as f32, left: volume * (1.0 - pan).min(1.0), right: volume * (1.0 + pan).min(1.0) });
+        self.voices.push(Voice::new(None, data, rate, volume, pan, pitch));
+    }
+    /// Begins a hum, unless there is one of that number.
+    pub fn hum(&mut self, key: u32, data: Arc<Vec<i16>>, rate: f32) {
+        if !data.is_empty() && self.voices.iter().all(|v| v.hum != Some(key)) {
+            self.voices.push(Voice::new(Some(key), data, rate, 0.0, 0.0, 1.0));
+        }
+    }
+    /// How the hums sound now; those that are not among them end.
+    pub fn hums(&mut self, all: &[(u32, f32, f32, f32)]) {
+        self.voices.retain_mut(|v| {
+            let Some(key) = v.hum else { return true };
+            let Some(h) = all.iter().find(|h| h.0 == key) else { return false };
+            v.set(h.1, h.2, h.3);
+            true
+        });
     }
     /// Fills interleaved left and right samples.
     pub fn mix(&mut self, out: &mut [i16]) {
@@ -305,6 +348,9 @@ impl Mixer {
                 let s = a as f32 + (b as f32 - a as f32) * (v.at - i as f32);
                 (l, r) = (l + s * v.left, r + s * v.right);
                 v.at += v.step;
+                if v.hum.is_some() && v.at >= v.data.len() as f32 {
+                    v.at -= v.data.len() as f32;
+                }
             }
             if m.samples.len() > 1 {
                 let (a, b) = (m.samples[0], m.samples[1]);
@@ -339,6 +385,18 @@ mod tests {
         m.mix(&mut out);
         let sum = |o: usize| out[o..].iter().step_by(2).map(|v| v.unsigned_abs() as u64).sum::<u64>();
         assert!(sum(1) > sum(0) * 2 && m.voices.is_empty());
+    }
+    #[test]
+    fn a_hum_goes_on_until_it_is_gone() {
+        let mut m = Mixer::default();
+        m.hum(7, Arc::new(vec![1000; 100]), OUT as f32);
+        m.hums(&[(7, 1.0, 0.0, 1.0)]);
+        let mut out = vec![0i16; 1200];
+        m.mix(&mut out);
+        assert!(out.iter().all(|v| *v > 900));
+        m.hums(&[]);
+        m.mix(&mut out);
+        assert!(out.iter().all(|v| *v == 0));
     }
     #[test]
     fn music_plays_at_its_own_speed() {

@@ -213,7 +213,7 @@ impl Frame {
         Frame(std::array::from_fn(|i| self.0[i].map(|v| v * by[i])), self.1)
     }
 
-    fn apply(&self, p: Vec3) -> Vec3 {
+    pub fn apply(&self, p: Vec3) -> Vec3 {
         std::array::from_fn(|i| self.1[i] + self.0[0][i] * p[0] + self.0[1][i] * p[1] + self.0[2][i] * p[2])
     }
     /// This frame with a part's pivot, its turns about x, then y, then z, and a size.
@@ -248,6 +248,9 @@ fn lit(n: Vec3) -> f32 {
     let n = one(n);
     let lamp = |v: Vec3| crate::math::dot(one(v), n).max(0.0);
     ((lamp([0.2, 1.0, -0.7]) + lamp([-0.2, 1.0, 0.7])) * 0.6 + 0.4).min(1.0)
+}
+pub fn mixed(light: Vec3, rgb: u32) -> Vec3 {
+    std::array::from_fn(|i| light[i] * (rgb >> (16 - i * 8) & 255) as f32 / 255.0)
 }
 pub fn tinted(c: Vec3, k: f32, alpha: u8) -> [u8; 4] {
     let v = c.map(|c| (c * k * 255.0).clamp(0.0, 255.0) as u8);
@@ -395,6 +398,42 @@ pub fn thing(out: &mut Vec<Vertex>, model: &str, skin: &str, ground: &Frame, lig
 /// The space of the game's models where a thing is, sixteenths of a block with y down.
 pub fn space(at: Vec3, yaw: f32) -> Frame {
     Frame([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], at).turned(1, -yaw).sized([-1.0 / 16.0, -1.0 / 16.0, 1.0 / 16.0])
+}
+/// The same for what lives: turned about, and with the feet at the model's 24th sixteenth.
+pub fn stood(at: Vec3, yaw: f32) -> Frame {
+    Frame(Frame::EYE.0, at).turned(1, 180.0 - yaw).sized([-1.0, -1.0, 1.0]).shift([0.0, -1.501, 0.0]).sized([1.0 / 16.0; 3])
+}
+/// `ArmorStand.DEFAULT_*_POSE`; its arms are not seen.
+pub fn stand(p: &mut Poses) {
+    for (part, turn) in [("left_arm", [-10.0, 0.0, -10.0f32]), ("right_arm", [-15.0, 0.0, 10.0]), ("left_leg", [-1.0, 0.0, -1.0]), ("right_leg", [1.0, 0.0, 1.0])] {
+        let a = p.get(part);
+        (0..3).for_each(|i| a[3 + i] = turn[i].to_radians());
+    }
+}
+/// `AbstractBoatModel.animatePaddle`: how far each oar has gone.
+pub fn oars(p: &mut Poses, rowed: [f32; 2]) {
+    use std::f32::consts::PI;
+    for (i, (part, t)) in ["left_paddle", "right_paddle"].into_iter().zip(rowed).enumerate() {
+        let a = p.get(part);
+        let up = ((-t).sin() + 1.0) / 2.0;
+        a[3] = -PI / 3.0 + (PI / 3.0 - PI / 12.0) * up;
+        let around = -PI / 4.0 + PI / 2.0 * (((-t + 1.0).sin() + 1.0) / 2.0);
+        a[4] = if i == 1 { PI - around } else { around };
+    }
+}
+/// `BookModel.setupAnim`: open so far, with two leaves on their way.
+pub fn book(p: &mut Poses, open: f32, leaves: [f32; 2]) {
+    let mut turn = |part: &str, a: f32, x: f32| {
+        let q = p.get(part);
+        q[4] = a;
+        q[0] += x;
+    };
+    turn("left_lid", std::f32::consts::PI + open, 0.0);
+    turn("right_lid", -open, 0.0);
+    turn("left_pages", open, open.sin());
+    turn("right_pages", -open, open.sin());
+    turn("flip_page1", open - open * 2.0 * leaves[0], open.sin());
+    turn("flip_page2", open - open * 2.0 * leaves[1], open.sin());
 }
 /// `EvokerFangsModel`: they rise and snap, `t` from 0 to 1.
 pub fn fangs(p: &mut Poses, t: f32) {
@@ -596,9 +635,30 @@ pub fn far_first(out: &mut [Vertex]) {
     quads.sort_by(|a, b| far(b).total_cmp(&far(a)));
 }
 
+/// `EndCrystalModel.setupAnim` without the slab below it: three cubes, each turned about a slanted axis in the last.
+pub fn crystal(p: &mut Poses, time: f32) {
+    use std::f32::consts::{FRAC_1_SQRT_2, PI};
+    let high = (time * 0.2).sin() / 2.0 + 0.5;
+    p.get("outer_glass")[1] += ((high * high + high) * 0.4 - 1.4) * 8.0;
+    p.get("base")[6..9].fill(0.0);
+    // Sixty degrees about the axis halfway between x and z, by Rodrigues.
+    let (sin, cos) = (PI / 3.0).sin_cos();
+    let (u, k) = (FRAC_1_SQRT_2, 1.0 - cos);
+    let slant = [[cos + u * u * k, -u * sin, u * u * k], [u * sin, cos, -u * sin], [u * u * k, u * sin, cos + u * u * k]];
+    let (s, c) = (time * 3.0).to_radians().sin_cos();
+    let spin = [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]];
+    type Turn = [[f32; 3]; 3];
+    let times = |a: Turn, b: Turn| -> Turn { std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum())) };
+    for (part, r) in [("outer_glass", times(spin, slant)), ("inner_glass", times(slant, spin)), ("cube", times(slant, spin))] {
+        let to = p.get(part);
+        (to[3], to[4], to[5]) = (r[2][1].atan2(r[2][2]), (-r[2][0]).clamp(-1.0, 1.0).asin(), r[1][0].atan2(r[0][0]));
+    }
+}
+
 /// A block's quads as a small thing around the origin of a frame.
 pub fn block(out: &mut Vec<Vertex>, quads: &[crate::format::Laid], uv: impl Fn(u16, [u8; 2]) -> [f32; 2], tint: [Vec3; 4], f: &Frame, light: Vec3) {
-    for q in quads {
+    // Whatever moves or is held has no water around it.
+    for q in quads.iter().filter(|q| q.hue() != 3) {
         let bright = if q.dir < 6 && q.shade != 0 {
             let axis = [1, 1, 2, 2, 0, 0][q.dir as usize];
             shade(f.0[axis].map(|v| if q.dir & 1 == 0 { -v } else { v }))
@@ -621,7 +681,8 @@ fn rim(p: Patch) -> Rim {
     }
     let on = |x: i32, y: i32| art::solid(p, x, y);
     let beside = |x, y| [on(x, y + 1), on(x, y - 1), true, true, on(x - 1, y), on(x + 1, y)];
-    let r: Rim = (0..256).map(|i| (i % 16, i / 16)).filter(|p| on(p.0, p.1)).flat_map(|(x, y)| (0..6).filter(move |&d| !beside(x, y)[d]).map(move |d| ([x as u8, y as u8], d as u8))).collect();
+    let (w, h) = (p.2 as i32, p.3 as i32);
+    let r: Rim = (0..w * h).map(|i| (i % w, i / w)).filter(|p| on(p.0, p.1)).flat_map(|(x, y)| (0..6).filter(move |&d| !beside(x, y)[d]).map(move |d| ([x as u8, y as u8], d as u8))).collect();
     known.push((p, r.clone()));
     r
 }
@@ -641,6 +702,7 @@ pub fn extruded(out: &mut Vec<Vertex>, patch: Patch, f: &Frame, view: &crate::ma
         tinted(light, if d == 2 || d == 3 { 0.4 } else { 0.05 } + 0.6 * shade(f.0[axis].map(|v| if d & 1 == 0 { -v } else { v })), 255)
     };
     const HALF: f32 = 1.0 / 32.0;
+    let n = patch.2.max(1) as f32;
     let corner = |lo: Vec3, hi: Vec3, i: usize| f.apply([if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }]);
     // The rim lies a little under the two pictures and its sides over each other's ends: where edges only meet, the
     // GPU's rounding leaves gaps that one sees through.
@@ -649,11 +711,11 @@ pub fn extruded(out: &mut Vec<Vertex>, patch: Patch, f: &Frame, view: &crate::ma
         .iter()
         .map(|&([x, y], d)| {
             let (x, y, d) = (x as f32, y as f32, d as usize);
-            let (mut lo, mut hi) = ([x / 16.0 - 0.5, 0.5 - (y + 1.0) / 16.0, -HALF], [(x + 1.0) / 16.0 - 0.5, 0.5 - y / 16.0, HALF]);
+            let (mut lo, mut hi) = ([x / n - 0.5, 0.5 - (y + 1.0) / n, -HALF], [(x + 1.0) / n - 0.5, 0.5 - y / n, HALF]);
             let across = if d > 3 { 1 } else { 0 };
             (lo[1 - across], hi[1 - across]) = (lo[1 - across] + LIP, hi[1 - across] - LIP);
             (lo[across], hi[across]) = (lo[across] - LIP, hi[across] + LIP);
-            let uv = patch.uv((x + 0.5) / 16.0, (y + 0.5) / 16.0);
+            let uv = patch.uv((x + 0.5) / n, (y + 0.5) / n);
             let q = FACES[d].map(|i| Vertex { pos: corner(lo, hi, i), uv, color: bright(d) });
             let mid: Vec3 = std::array::from_fn(|i| q[0].pos[i] + q[2].pos[i]);
             (crate::math::dot(mid, mid), q)

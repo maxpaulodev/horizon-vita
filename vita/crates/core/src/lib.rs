@@ -6,6 +6,9 @@ pub mod clock;
 pub mod deals;
 pub mod cull;
 pub mod edit;
+pub mod effects;
+pub mod enchant;
+pub mod extra;
 pub mod finish;
 pub mod font;
 pub mod format;
@@ -26,7 +29,10 @@ pub mod recordings;
 pub mod rules;
 pub mod sim;
 pub mod sound;
+pub mod spear;
+pub mod special;
 pub mod specks;
+pub mod wares;
 pub mod window;
 
 /// Faces in this order everywhere: down, up, north (-z), south (+z), west (-x), east (+x).

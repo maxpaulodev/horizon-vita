@@ -3,6 +3,40 @@
 use crate::math::{Mat4, chain, moved, sized, turned};
 use std::f32::consts::{PI, TAU};
 
+/// A swing of the arm (`LivingEntity.SwingState`).
+#[derive(Clone, Copy, Default)]
+pub struct Swing {
+    ticks: i32,
+    whole: i32,
+    was: f32,
+    now: f32,
+    pub jab: bool,
+}
+impl Swing {
+    /// Begins one of `whole` ticks, but for within the first half of the last.
+    pub fn begin(&mut self, jab: bool, whole: i32) {
+        if self.whole > 0 && self.ticks > 0 && self.ticks <= self.whole / 2 {
+            return;
+        }
+        if (self.jab, self.whole) != (jab, whole) {
+            (self.was, self.now) = (0.0, 0.0);
+        }
+        (self.jab, self.whole, self.ticks) = (jab, whole.max(1), 0);
+    }
+    pub fn tick(&mut self) {
+        self.was = self.now;
+        self.now = if self.whole > 0 { (self.ticks as f32 / self.whole as f32).min(1.0) } else { 0.0 };
+        self.ticks += 1;
+        if self.whole > 0 && self.ticks > self.whole + 1 {
+            (self.whole, self.now) = (0, 0.0);
+        }
+    }
+    /// How far it is.
+    pub fn at(&self, part: f32) -> f32 {
+        let to = if self.now >= self.was { self.now } else { self.now + 1.0 };
+        self.was + (to - self.was) * part
+    }
+}
 /// Where an item sits in the hand. `lowered` is how far it is still down after a change, 0..=1; `swing` how far a
 /// blow is, 0..=1; `eaten` the share of a meal that is left, with the ticks it still takes.
 pub fn item(swing: f32, lowered: f32, eaten: Option<(f32, f32)>) -> Mat4 {
@@ -38,6 +72,87 @@ pub fn drawn(lowered: f32, ticks: f32) -> Mat4 {
         sized([1.0, 1.0, 1.0 + power * 0.2]),
         turned(1, -45.0),
     ])
+}
+/// The same for the left hand.
+pub fn mirrored(m: &Mat4) -> Mat4 {
+    let flip = sized([-1.0, 1.0, 1.0]);
+    chain(&[flip, *m, sized([-1.0, 1.0, 1.0])])
+}
+/// A crossbow while it is wound, `part` of the way.
+pub fn wound(lowered: f32, ticks: f32, part: f32) -> Mat4 {
+    let part = part.min(1.0);
+    let shake = if part > 0.1 { ((ticks - 0.1) * 1.3).sin() * (part - 0.1) * 0.004 } else { 0.0 };
+    chain(&[
+        moved([0.56, -0.52 - lowered * 0.6, -0.72]),
+        moved([-0.478_568_2, -0.094_387, 0.057_315_31]),
+        turned(0, -11.935),
+        turned(1, 65.3),
+        turned(2, -9.785),
+        moved([0.0, shake, part * 0.04]),
+        sized([1.0, 1.0, 1.0 + part * 0.2]),
+        turned(1, -45.0),
+    ])
+}
+/// One that is loaded points ahead.
+pub fn loaded(m: &Mat4) -> Mat4 {
+    chain(&[*m, moved([-0.641_864, 0.0, 0.0]), turned(1, 10.0)])
+}
+/// A trident held back to be thrown.
+pub fn raised(lowered: f32, ticks: f32) -> Mat4 {
+    let part = (ticks / 10.0).min(1.0);
+    let shake = if part > 0.1 { ((ticks - 0.1) * 1.3).sin() * (part - 0.1) * 0.004 } else { 0.0 };
+    chain(&[
+        moved([0.56, -0.52 - lowered * 0.6, -0.72]),
+        moved([-0.5, 0.7, 0.1]),
+        turned(0, -55.0),
+        turned(1, 35.3),
+        turned(2, -9.785),
+        moved([0.0, shake, part * 0.2]),
+        sized([1.0, 1.0, 1.0 + part * 0.2]),
+        turned(1, -45.0),
+    ])
+}
+/// A map held with both hands, or with one; its place is a square of 128 with y down (`renderTwoHandedMap`,
+/// `renderOneHandedMap`).
+pub fn chart(pitch: f32, lowered: f32, swing: f32, both: bool) -> Mat4 {
+    let root = swing.sqrt();
+    let small = [turned(1, 180.0), turned(2, 180.0), sized([0.38; 3]), moved([-0.5, -0.5, 0.0]), sized([1.0 / 128.0; 3])];
+    if both {
+        let (a, b) = (-0.2 * (swing * PI).sin(), -0.4 * (root * PI).sin());
+        let tilt = (1.0 - pitch / 45.0 + 0.1).clamp(0.0, 1.0);
+        let tilt = 0.5 - 0.5 * (tilt * PI).cos();
+        let mut all = vec![moved([0.0, -a / 2.0, b]), moved([0.0, 0.04 - lowered * 1.2 - tilt * 0.5, -0.72]), turned(0, tilt * -85.0), turned(0, (root * PI).sin() * 20.0), sized([2.0; 3])];
+        all.extend(small);
+        return chain(&all);
+    }
+    let s = (root * PI).sin();
+    let mut all = vec![moved([0.125, -0.125, 0.0]), moved([0.51, -0.08 - lowered * 1.2, -0.75]), moved([-0.5 * s, 0.4 * (root * TAU).sin() - 0.3 * s, -0.3 * (swing * PI).sin()]), turned(0, s * -45.0), turned(1, s * -30.0)];
+    all.extend(small);
+    chain(&all)
+}
+/// The arm under a map that is held with both hands: the right one; the left is its [`mirrored`].
+pub fn under_chart(pitch: f32, lowered: f32, swing: f32) -> Mat4 {
+    let (a, b) = (-0.2 * (swing * PI).sin(), -0.4 * (swing.sqrt() * PI).sin());
+    let tilt = (1.0 - pitch / 45.0 + 0.1).clamp(0.0, 1.0);
+    let tilt = 0.5 - 0.5 * (tilt * PI).cos();
+    chain(&[moved([0.0, -a / 2.0, b]), moved([0.0, 0.04 - lowered * 1.2 - tilt * 0.5, -0.72]), turned(0, tilt * -85.0), turned(1, 90.0), turned(1, 92.0), turned(0, 45.0), turned(2, -41.0), moved([0.3, -1.1, 0.45])])
+}
+/// Where a shield is held, from the hand's own place to the model's sixteenths (`models/item/shield*.json`).
+pub fn shield(left: bool, blocks: bool) -> Mat4 {
+    let (turn, at) = match (left, blocks) {
+        (false, false) => ([0.0, 180.0, 5.0], [-10.0, 1.75, -10.0]),
+        (true, false) => ([0.0, -180.0, -5.0], [-10.0, 0.0, -10.0]),
+        (false, true) => ([0.0, 180.0, -5.0], [-15.0, 3.25, -11.0]),
+        (true, true) => ([0.0, -180.0, 5.0], [-5.0, 5.0, -11.0]),
+    };
+    special(turn, at, 1.25)
+}
+/// The same for a trident (`models/item/trident_in_hand.json`).
+pub fn trident(left: bool) -> Mat4 {
+    if left { special([0.0, -90.0, 25.0], [-13.0, 17.0, 1.0], 1.0) } else { special([0.0, -90.0, 25.0], [-3.0, 17.0, 1.0], 1.0) }
+}
+fn special(turn: [f32; 3], at: [f32; 3], size: f32) -> Mat4 {
+    chain(&[moved(at.map(|v| v / 16.0)), turned(0, turn[0]), turned(1, turn[1]), turned(2, turn[2]), sized([size; 3]), moved([-0.5; 3]), sized([1.0 / 16.0, -1.0 / 16.0, -1.0 / 16.0])])
 }
 /// The bare right arm; its box is in blocks, y down, as the player's model has it.
 pub fn arm(swing: f32, lowered: f32) -> Mat4 {
@@ -139,6 +254,18 @@ mod tests {
         assert!(near(point(&item(1.0, 0.0, None), [0.0; 3]), [0.56, -0.52, -0.72]));
         let mid = point(&item(0.5, 0.0, None), [0.0; 3]);
         assert!(mid[0] < 0.3 && mid[2] < -0.9, "{mid:?}");
+    }
+    #[test]
+    fn digging_begins_the_swing_anew_once_half_of_it_is_done() {
+        let mut s = Swing::default();
+        let seen: Vec<i32> = (0..9)
+            .map(|_| {
+                s.begin(false, 6);
+                s.tick();
+                (s.at(1.0) * 6.0).round() as i32
+            })
+            .collect();
+        assert_eq!(seen, [0, 1, 2, 3, 6, 1, 2, 3, 6]);
     }
     #[test]
     fn a_new_item_comes_up_after_the_old_went_down() {

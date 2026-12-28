@@ -58,6 +58,8 @@ pub struct Level<'a> {
     /// Things lying about, for plates and wires.
     pub lying: &'a [crate::sim::Drop],
     pub arrows: &'a [crate::sim::Arrow],
+    pub fittings: &'a BTreeMap<[i32; 3], crate::sim::Fitting>,
+    pub carts: &'a [crate::sim::Craft],
     /// The column the player is in.
     pub middle: (i32, i32),
     pub time: i64,
@@ -80,7 +82,12 @@ impl Level<'_> {
         let mobs = self.mobs.iter().filter(move |m| living && m.alive() && m.kind().class != Class::Ambient).map(|m| m.bounds(0.0));
         let things = self.lying.iter().filter(move |_| which == EntityQuery::Everything).map(move |d| small(d.at, 0.125, 0.25));
         let arrows = self.arrows.iter().filter(move |_| matches!(which, EntityQuery::Everything | EntityQuery::Arrows)).map(move |a| small(a.at, 0.25, 0.5));
-        self.me.into_iter().filter(move |_| living).chain(mobs).chain(things).chain(arrows)
+        let carts = self.carts.iter().filter(move |c| match which {
+            EntityQuery::Everything => true,
+            EntityQuery::Minecart => c.make() == crate::sim::Make::Cart,
+            _ => false,
+        }).map(|c| c.bounds(0.0));
+        self.me.into_iter().filter(move |_| living).chain(mobs).chain(things).chain(arrows).chain(carts)
     }
 }
 fn meet(a: &[f64; 6], b: &[f64; 6]) -> bool {
@@ -164,7 +171,10 @@ impl LevelAccess for Level<'_> {
         self.bodies(which).filter(|m| meet(m, &area)).count()
     }
     /// `AbstractContainerMenu.getRedstoneSignalFromContainer`.
-    fn block_entity_analog_signal(&mut self, p: BlockPos, _: BlockStateId, _: Direction) -> i32 {
+    fn block_entity_analog_signal(&mut self, p: BlockPos, state: BlockStateId, _: Direction) -> i32 {
+        if let Some(n) = crate::sim::reading_of(self.fittings.get(&here(p)), self.land.blocks().get(state.0 as u16).block) {
+            return n;
+        }
         let Some(s) = self.stores.get(&here(p)) else { return 0 };
         let full: f32 = s.items.iter().filter(|i| !i.empty()).map(|i| i.count as f32 / items::most(i.item) as f32).sum();
         (full / s.items.len().max(1) as f32 * 14.0).floor() as i32 + (full > 0.0) as i32

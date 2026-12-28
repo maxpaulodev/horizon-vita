@@ -182,6 +182,64 @@ fn read_pad() -> Pad {
     }
 }
 
+/// The system's keyboard while it is open: what it writes into, which has to stay where it is.
+struct Writing {
+    title: Vec<u16>,
+    first: Vec<u16>,
+    text: Vec<u16>,
+}
+static WRITING: Mutex<Option<Box<Writing>>> = Mutex::new(None);
+/// Opens the keyboard. Whether that went well.
+pub fn ask(title: &str, first: &str, most: usize, lines: bool) -> bool {
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let mut w = Box::new(Writing { title: wide(title), first: wide(first), text: vec![0; most + 1] });
+    unsafe {
+        let mut p: SceImeDialogParam = std::mem::zeroed();
+        // What the header's inline sceImeDialogParamInit does.
+        let common = &raw mut p.commonParam;
+        p.sdkVersion = 0x0357_0011;
+        (*common).magic = (SCE_COMMON_DIALOG_MAGIC_NUMBER as u32).wrapping_add(common as u32);
+        // Every language the console has set up.
+        p.supportedLanguages = 0x0001_ffff;
+        p.languagesForced = 1;
+        p.type_ = SCE_IME_TYPE_DEFAULT as _;
+        p.option = if lines { SCE_IME_OPTION_MULTILINE as _ } else { 0 };
+        p.dialogMode = SCE_IME_DIALOG_DIALOG_MODE_WITH_CANCEL as _;
+        p.textBoxMode = SCE_IME_DIALOG_TEXTBOX_MODE_WITH_CLEAR as _;
+        p.title = w.title.as_ptr().cast();
+        p.maxTextLength = most as _;
+        p.initialText = w.first.as_mut_ptr().cast();
+        p.inputTextBuffer = w.text.as_mut_ptr().cast();
+        let e = sceImeDialogInit(&p);
+        if e < 0 {
+            log(&format!("no keyboard: {e:#x}"));
+            return false;
+        }
+    }
+    *WRITING.lock().unwrap() = Some(w);
+    true
+}
+/// Whether the keyboard is open, and once it is closed what was written; `Some(None)` if it was given up.
+pub fn asked() -> Option<Option<String>> {
+    let mut open = WRITING.lock().unwrap();
+    open.as_ref()?;
+    unsafe {
+        if sceImeDialogGetStatus() as i32 != SCE_COMMON_DIALOG_STATUS_FINISHED as i32 {
+            return None;
+        }
+        let mut r: SceImeDialogResult = std::mem::zeroed();
+        sceImeDialogGetResult(&mut r);
+        let done = r.button as i32 == SCE_IME_DIALOG_BUTTON_ENTER as i32;
+        sceImeDialogTerm();
+        let w = open.take()?;
+        let n = w.text.iter().position(|c| *c == 0).unwrap_or(w.text.len());
+        Some(done.then(|| String::from_utf16_lossy(&w.text[..n])))
+    }
+}
+pub fn asking() -> bool {
+    WRITING.lock().unwrap().is_some()
+}
+
 /// Shows a message in the system's own window, which needs no shaders, and waits for it to be closed.
 fn message(text: &str) {
     log(text);
@@ -251,10 +309,11 @@ pub fn run() {
         let start = now();
         let dt = (start - last) as f32 * 1e-6;
         last = start;
-        app.frame(&read_pad(), dt, cpu);
+        // The buttons belong to the keyboard while it is open.
+        app.frame(&if asking() { Pad::default() } else { read_pad() }, dt, cpu);
         cpu = (now() - start) as f32 * 1e-6;
         unsafe {
-            vglSwapBuffers(0);
+            vglSwapBuffers(asking() as u8);
             awake += 1;
             if awake == 1 {
                 log(&format!("start: first frame shown, {}", gpu()));

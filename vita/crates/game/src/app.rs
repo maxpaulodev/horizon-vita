@@ -7,6 +7,7 @@ use crate::platform::{self, Pad};
 use crate::render::{Renderer, Scene, Stats};
 use crate::store::Store;
 use crate::stream::Stream;
+use crate::things;
 use crate::windows::{Catalog, Hands};
 use horizon_vita_core::art::{self, Patch, Picture};
 use horizon_vita_core::blocks::{Blocks, World};
@@ -22,8 +23,9 @@ use horizon_vita_core::pack::{self, Pack, View, Where};
 use horizon_vita_core::player::{Input, TICK};
 use horizon_vita_core::recipes::Recipes;
 use horizon_vita_core::rules::Rules;
-use horizon_vita_core::sim::{Act, Sim, Speck, Falls, Weather, falls};
+use horizon_vita_core::sim::{Act, Ask, Sim, Speck, Falls, Weather, What, falls};
 use horizon_vita_core::sound::{Heard, Mixer, Sound};
+use horizon_vita_core::spear::{self, Spear};
 use horizon_vita_core::window::{self, Window};
 use std::sync::{Arc, Mutex};
 
@@ -53,6 +55,8 @@ pub enum Screen {
     Catalog(Catalog),
     /// The simulation's open window.
     Window(Hands),
+    /// A book that lies open, at such a page; two of them are not seen at once.
+    Book(usize),
     Help,
     /// What a benchmark found.
     Report,
@@ -120,13 +124,17 @@ pub struct App {
     /// Whether starting anew was asked for once already.
     pub sure: bool,
     /// What the game has to say, and how long that still shows.
-    pub notice: Option<(&'static str, f32)>,
+    pub notice: Option<(std::borrow::Cow<'static, str>, f32)>,
+    /// What the keyboard is open for.
+    asking: Option<Ask>,
     last: Pad,
     act: Act,
     since_jump: f32,
     since_ahead: f32,
     ahead: bool,
     sprint: bool,
+    /// How long the button that throws away has been held.
+    throwing: f32,
     /// How much wider than usual the view is.
     wide: f32,
     sway: Sway,
@@ -283,7 +291,7 @@ impl App {
                 }
                 Err(e) => {
                     platform::log(&format!("looks {path} not used: {e}"));
-                    notice = Some(("game.hvp is not of this version: copy the new one", 20.0));
+                    notice = Some(("game.hvp is not of this version: copy the new one".into(), 20.0));
                 }
             }
         }
@@ -311,7 +319,7 @@ impl App {
         };
         platform::log("start: rules");
         if header.seed.is_some() && rules.is_none() {
-            notice = Some(("world.hvw and the folder land are of an older version: copy the new ones", 30.0));
+            notice = Some(("world.hvw and the folder land are of an older version: copy the new ones".into(), 30.0));
         }
         let land = header.seed.filter(|_| horizon_vita_land::fits(&header) && horizon_vita_land::tables::there(&tables)).map(|seed| Recipe { tables, seed, blocks: blocks.clone(), optics, rules: rules.clone() });
         let stream = Stream::new(&path, header.clone(), models.clone(), blocks.clone(), store, land).map_err(|e| e.to_string())?;
@@ -346,12 +354,14 @@ impl App {
             named: 0.0,
             sure: false,
             notice,
+            asking: None,
             last: Pad::default(),
             act: Act::default(),
             since_jump: 9.0,
             since_ahead: 9.0,
             ahead: false,
             sprint: false,
+            throwing: 0.0,
             wide: 1.0,
             sway: Sway::default(),
             volume: 7,
@@ -488,7 +498,7 @@ impl App {
         let eye = self.sim.player.eye(part);
         // `AbstractClientPlayer.getFieldOfViewModifier`: running and flying widen the view.
         let p = &self.sim.player;
-        let wide = if self.bench.is_some() { 1.0 } else { (1.0 + p.flying as i32 as f32 * 0.1) * if p.sprinting { 1.15 } else { 1.0 } };
+        let wide = if self.bench.is_some() { 1.0 } else { (1.0 + p.flying as i32 as f32 * 0.1) * if p.sprinting { 1.15 } else { 1.0 } * (0.9 + 0.1 * p.traits.speed) * self.sim.zoom() };
         self.wide += (wide - self.wide) * (step * 14.0).min(1.0);
         let [x, y, z] = eye.map(|v| v.floor() as i32);
         let under_water = self.stream.info(x, y, z).is_some_and(|i| i.fluid && !i.lava);
@@ -498,9 +508,10 @@ impl App {
         let daylight = if weather.flash > 0 { 1.0 } else { (clock::daylight(time) - 0.2) / 0.8 * 0.87 * weather.light() + 0.13 };
         // What the deep does to the eyes.
         let seen = 1.0 - self.sim.blinded() * 0.85;
-        let daylight = daylight * seen;
+        let night = self.sim.sees_at_night(part);
+        let daylight = (daylight + (1.0 - daylight) * night * 0.9) * seen;
         let begin = std::time::Instant::now();
-        self.gather(eye, part, daylight);
+        self.gather(eye, part, daylight, (self.bright as f32 / 10.0).max(night));
         if weather.rain > 0.0 {
             self.shower(eye, part, daylight);
         }
@@ -508,7 +519,7 @@ impl App {
         let still = self.bench.is_some() || self.sim.player.flying || !self.bobbing;
         let sway = if still { math::moved([0.0; 3]) } else { self.sway.view(part) };
         let p = &self.sim.player;
-        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, bright: self.bright as f32 / 10.0 * seen, plants: crate::render::PLANTS[self.plants as usize], time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
+        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, bright: (self.bright as f32 / 10.0).max(night) * seen, plants: crate::render::PLANTS[self.plants as usize], time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
         let begin = std::time::Instant::now();
         let beat = self.beat;
         self.beat = self.sim.ticks as u32;
@@ -531,7 +542,7 @@ impl App {
         self.echoes.clear();
         self.hint = (self.hint - step).max(0.0);
         self.named = (self.named - step).max(0.0);
-        self.notice = self.notice.map(|n| (n.0, n.1 - step)).filter(|n| n.1 > 0.0);
+        self.notice = self.notice.take().map(|n| (n.0, n.1 - step)).filter(|n| n.1 > 0.0);
         hud::draw(self, &stats);
         stats
     }
@@ -574,7 +585,7 @@ impl App {
             self.numbers = !self.numbers;
         }
         match self.screen.clone() {
-            Screen::Play => self.play_buttons(pad, &was),
+            Screen::Play => self.play_buttons(pad, &was, dt),
             Screen::Menu(at) | Screen::Graphics(at) => {
                 let (page, all): (fn(usize) -> Screen, &[Entry]) = if matches!(self.screen, Screen::Menu(_)) { (Screen::Menu, &MENU) } else { (Screen::Graphics, &GRAPHICS) };
                 if hit(|p| p.start) {
@@ -602,6 +613,42 @@ impl App {
                 let open = hands.buttons(pad, &was, dt, &mut self.sim, &self.blocks);
                 self.screen = if open { Screen::Window(hands) } else { Screen::Play };
             }
+            Screen::Book(page) => {
+                let Some((book, stand)) = self.sim.reading else {
+                    self.screen = Screen::Play;
+                    return;
+                };
+                let writes = book.name() == "writable_book" && stand.is_none();
+                let count = book.more.get().pages.len();
+                // A leaf more to write on, up to a hundred.
+                let last = if writes { count.min(99) } else { count.max(1) - 1 };
+                let to = if hit(|p| p.right) || hit(|p| p.r) { (page + 1).min(last) } else if hit(|p| p.left) || hit(|p| p.l) { page.saturating_sub(1) } else { page };
+                if to != page {
+                    let at = self.sim.eye();
+                    self.sim.sounds.push(Heard { sound: Sound::Named("item.book.page_turn"), at, volume: 1.0, pitch: 1.0 });
+                    self.screen = Screen::Book(to);
+                    if let Some(p) = stand {
+                        self.sim.leaf(&mut self.stream, p, to);
+                    }
+                }
+                if writes && hit(|p| p.cross) {
+                    let text = book.more.get().pages.get(page).cloned().unwrap_or_default();
+                    self.sim.ask = Some((Ask::Page(page), text));
+                }
+                if writes && hit(|p| p.triangle) && count > 0 {
+                    self.sim.ask = Some((Ask::Title, String::new()));
+                }
+                if let (Some(p), true) = (stand, hit(|p| p.square)) {
+                    self.sim.take_book(&mut self.stream, p);
+                    self.sim.reading = None;
+                }
+                if hit(|p| p.circle) || hit(|p| p.start) {
+                    self.sim.reading = None;
+                }
+                if self.sim.reading.is_none() {
+                    self.screen = Screen::Play;
+                }
+            }
             Screen::Help | Screen::Report => {
                 if hit(|p| p.start) || hit(|p| p.circle) || hit(|p| p.cross) {
                     self.screen = Screen::Play;
@@ -613,7 +660,7 @@ impl App {
         }
     }
 
-    fn play_buttons(&mut self, pad: &Pad, was: &Pad) {
+    fn play_buttons(&mut self, pad: &Pad, was: &Pad, dt: f32) {
         let hit = |f: fn(&Pad) -> bool| f(pad) && !f(was);
         if self.sim.dead() {
             if hit(|p| p.cross) {
@@ -653,6 +700,22 @@ impl App {
         }
         if hit(|p| p.up) {
             self.sprint = !self.sprint;
+        }
+        if self.sim.survival {
+            // Down throws one away, and all of them once it is held for half a second.
+            if hit(|p| p.down) {
+                self.sim.throw_held(false);
+                self.throwing = 0.0;
+            } else if pad.down {
+                self.throwing += dt;
+                if self.throwing > 0.5 {
+                    self.sim.throw_held(true);
+                    self.throwing = f32::MIN;
+                }
+            }
+            if hit(|p| p.square) {
+                self.sim.swap_hands();
+            }
         }
         if hit(|p| p.square) && !self.sim.survival && let Some(h) = self.sim.hit {
             // Takes the block one looks at in hand.
@@ -751,7 +814,8 @@ impl App {
         let playing = self.screen == Screen::Play && !self.sim.dead();
         if playing {
             // Squared, for fine aim near the middle of the stick.
-            let turn = pad.look.map(|v| v * v.abs() * 3.6 * dt);
+            // Through a spyglass a finer touch is needed.
+            let turn = pad.look.map(|v| v * v.abs() * 3.6 * dt * if self.sim.zoom() < 0.5 { 0.2 } else { 1.0 });
             let p = &mut self.sim.player;
             p.yaw = (p.yaw + turn[0]).rem_euclid(std::f32::consts::TAU);
             p.pitch = (p.pitch + turn[1] * 0.75).clamp(-1.55, 1.55);
@@ -780,6 +844,21 @@ impl App {
         if let Some(n) = self.sim.notice.take() {
             self.notice = Some((n, 4.0));
         }
+        self.ask();
+        // Somebody wants to know where the nearest of some structure stands.
+        while let Some(q) = self.sim.quests.pop_front() {
+            if let Some(q) = self.stream.seek(q) {
+                self.sim.resolve(q, None);
+            }
+        }
+        for (q, a) in self.stream.found() {
+            self.sim.resolve(q, a);
+        }
+        if self.sim.reading.is_some() && self.screen == Screen::Play {
+            let page = self.sim.reading.and_then(|r| r.1).and_then(|p| self.sim.fittings.get(&p)).map_or(0, |f| f.page as usize);
+            self.screen = Screen::Book(page);
+            self.act = Act::default();
+        }
         // A block was used that has a window; or what was open is gone.
         match (&self.screen, self.sim.window.is_some()) {
             (Screen::Play, true) => {
@@ -791,6 +870,30 @@ impl App {
         }
     }
 
+    /// Has the player write what the game asks for, and hands it on.
+    fn ask(&mut self) {
+        if self.asking.is_some() {
+            if let Some(text) = platform::asked() {
+                let ask = self.asking.take();
+                if let (Some(ask), Some(text)) = (ask, text) {
+                    self.sim.written(&ask, &text);
+                }
+            }
+            return;
+        }
+        if let Some((ask, first)) = self.sim.ask.take() {
+            let (title, most, lines) = match ask {
+                Ask::Sign(..) => ("What the sign says, four lines", 96, true),
+                Ask::Page(_) => ("This page", 1023, true),
+                Ask::Title => ("The book's title; signed it cannot be changed", 15, false),
+                Ask::Name => ("The new name", 50, false),
+            };
+            if platform::ask(title, &first, most, lines) {
+                self.asking = Some(ask);
+            }
+        }
+    }
+
     /// A button of the menus.
     fn click(&mut self) {
         let at = self.sim.eye();
@@ -798,11 +901,13 @@ impl App {
     }
     fn play_sounds(&mut self, dt: f32) {
         let sounds = std::mem::take(&mut self.sim.sounds);
-        self.speaker.tick(dt, if self.bench.is_some() { 0.0 } else { self.music as f32 / 10.0 });
+        self.speaker.tick(dt, if self.bench.is_some() { 0.0 } else { self.music as f32 / 10.0 }, self.sim.eye(), self.volume as f32 / 10.0);
         if self.volume == 0 {
             return;
         }
         let (ear, yaw) = (self.sim.eye(), self.sim.player.yaw);
+        let hums = if self.bench.is_none() && !matches!(self.screen, Screen::Menu(_) | Screen::Graphics(_) | Screen::Help | Screen::Report) { self.sim.hums() } else { Vec::new() };
+        self.speaker.hum(&hums, ear, yaw, self.volume as f32 / 10.0);
         for h in sounds {
             let off = std::array::from_fn(|i| (h.at[i] - ear[i]) as f32);
             self.speaker.play(&h, &self.blocks, off, yaw, self.volume as f32 / 10.0);
@@ -864,9 +969,21 @@ impl App {
             }
         }
     }
+    /// Has the maps that are to be seen on the sheet: those in hand, and those in frames near by.
+    fn charts(&mut self, eye: [f64; 3]) -> Vec<(u32, Patch)> {
+        let sim = &self.sim;
+        let mut ids: Vec<u32> = [sim.inventory.hand(), sim.inventory.off].iter().filter_map(|s| sim.map_of(s)).collect();
+        for f in &sim.fixtures {
+            if let What::Frame(_, s, _) = &f.what && (0..3).all(|i| (f.at[i] - eye[i]).abs() < 48.0) {
+                ids.extend(sim.map_of(s));
+            }
+        }
+        ids.dedup();
+        ids.into_iter().filter_map(|id| Some((id, self.render.chart(id, sim.maps.get(&id)?)?))).collect()
+    }
     /// All that is not terrain, as triangles.
-    fn gather(&mut self, eye: [f64; 3], part: f32, daylight: f32) {
-        let bright = self.bright as f32 / 10.0;
+    fn gather(&mut self, eye: [f64; 3], part: f32, daylight: f32, bright: f32) {
+        let charts = self.charts(eye);
         let mv = &mut self.render.moving;
         let (w, sim, look) = (&self.stream, &self.sim, &self.models);
         let from_eye = |last: [f64; 3], at: [f64; 3]| -> Vec3 { std::array::from_fn(|i| (last[i] + (at[i] - last[i]) * part as f64 - eye[i]) as f32) };
@@ -925,10 +1042,9 @@ impl App {
             }
             let age = d.age as f32 + part;
             // `ItemEntityRenderer`: it bobs and turns, plants and tools at half their size, blocks at a quarter.
-            let flat = match Thing::of(d.stack.item) {
-                Some(t) => Some(art::icon(t)),
-                None => art::flat(&self.blocks.get(d.stack.item).block),
-            };
+            let block = self.blocks.get(if Thing::of(d.stack.item).is_some() { 0 } else { d.stack.item }).block;
+            let layers = art::layers(&d.stack, block, art::State { dial: sim.dial(&d.stack, Some((d.at, std::f32::consts::PI - d.age as f32 / 20.0))), ..Default::default() });
+            let flat = layers.first();
             let view = match Thing::of(d.stack.item) {
                 Some(t) => View::of(t.name(), Where::Ground, false),
                 None => View::of(&self.blocks.get(d.stack.item).block, Where::Ground, flat.is_none()),
@@ -938,12 +1054,15 @@ impl App {
             let f = |size| Frame::EYE.at(at, [0.0, -age / 20.0, 0.0], size);
             match flat {
                 // Near ones have depth; from afar a picture will do.
-                Some(p) if math::dot(at, at) < 144.0 => models::extruded(&mut mv.art, p, &f(0.5), &math::moved([0.0; 3]), l),
-                Some(p) => {
+                Some(_) if math::dot(at, at) < 144.0 => layers.iter().for_each(|(p, c)| models::extruded(&mut mv.art, p, &f(0.5), &math::moved([0.0; 3]), models::mixed(l, c))),
+                Some(_) => {
                     let c = models::facing(at, sim.player.yaw, 0.0, 0.5);
-                    models::card(&mut mv.art, c, p, models::tinted(l, 1.0, 255));
+                    layers.iter().for_each(|(p, t)| models::card(&mut mv.art, c, p, models::tinted(models::mixed(l, t), 1.0, 255)));
                 }
                 None => models::block(&mut mv.atlas, &look.states[self.blocks.shown(d.stack.item) as usize].quads, uv, tints(d.at), &f(view.size), l),
+            }
+            if block.ends_with("_banner") {
+                things::held_banner(&mut mv.art, &d.stack, &f(view.size), l);
             }
         }
         // What an enderman carries, a panda eats, an allay gathers, and the block in a cube of sulfur.
@@ -1032,15 +1151,20 @@ impl App {
                     models::thing(&mut mv.art, model, skin, &models::space(at, turn), light(a.at), |_| {});
                     continue;
                 }
-                Shot::Ice => Some("ice_ball"),
-                Shot::Potion(_) | Shot::Harm => Some("splash_potion"),
-                Shot::Trident => Some("trident"),
+                Shot::Trident => {
+                    things::thrown(&mut mv.art, at, if a.returns { v.map(|v| -v) } else { v }, light(a.at));
+                    continue;
+                }
                 Shot::Arrow | Shot::Slow | Shot::Poison | Shot::Weak => None,
+                Shot::Ice => Some("ice_ball"),
+                // The thing itself.
+                _ => Some(""),
             };
             if let Some(t) = icon {
-                if let Some(t) = Thing::named(t) {
-                    let c = models::facing(at, sim.player.yaw, sim.player.pitch, if a.shot == Shot::Trident { 0.9 } else { 0.5 });
-                    models::card(&mut mv.art, c, art::icon(t), models::tinted(light(a.at), 1.0, 255));
+                let s = if a.what.empty() { Thing::named(t).map_or_else(Default::default, |t| items::Stack::new(t.id(), 1)) } else { a.what };
+                let c = models::facing(at, sim.player.yaw, sim.player.pitch, 0.5);
+                for (p, t) in art::layers(&s, "", art::State::default()).iter() {
+                    models::card(&mut mv.art, c, p, models::tinted(models::mixed(light(a.at), t), 1.0, 255));
                 }
                 continue;
             }
@@ -1052,9 +1176,16 @@ impl App {
             let across = [-d[2] / flat * high, 0.0, d[0] / flat * high];
             for side in [across, [0.0, high, 0.0]] {
                 let c = [(-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (1.0, 1.0)].map(|(p, q): (f32, f32)| std::array::from_fn(|i| at[i] + d[i] * p + side[i] * q));
-                models::card(&mut mv.art, c, art::picture(Picture::Arrow), models::tinted(light(a.at), 1.0, 255));
+                let p = match a.what.name() {
+                    "spectral_arrow" => art::named("entity/projectiles/arrow_spectral"),
+                    "tipped_arrow" => art::named("entity/projectiles/arrow_tipped"),
+                    _ => None,
+                };
+                let p = p.map_or(art::picture(Picture::Arrow), |p| Patch(p.0, p.1, 16, 5));
+                models::card(&mut mv.art, c, p, models::tinted(light(a.at), 1.0, 255));
             }
         }
+        things::Stage { mv: &mut *mv, w, sim, blocks: &self.blocks, look, eye, part, far: (self.radius * 16) as f32, light: &light, tints: &tints, charts: &charts, faces: 0.0 }.all();
         for p in &sim.particles {
             let at = from_eye(p.last, p.at);
             if !shows(at, 0.5) {
@@ -1106,43 +1237,101 @@ impl App {
                 }
             }
         }
-        // The hand, and what it holds.
+        // The hands, and what they hold.
         let l = light(eye);
-        let swing = if sim.swing > 0 { 1.0 - (sim.swing as f32 - part) / 6.0 } else { 0.0 }.clamp(0.0, 1.0);
+        let swing = sim.swing.at(part).clamp(0.0, 1.0);
         let lowered = self.sway.lowered(part);
         let (pitch, yaw) = (sim.player.pitch.to_degrees(), sim.player.yaw.to_degrees());
         let view = if self.bobbing { self.sway.view(part) } else { math::moved([0.0; 3]) };
         let hand = math::mul(&view, &self.sway.hand(part, pitch, yaw));
-        let held = self.sway.item;
-        if held == 0 {
-            models::arm(&mut mv.hand_art, &math::mul(&hand, &hand::arm(swing, lowered)), l);
-            return;
-        }
-        let eaten = (sim.eating > 0).then(|| {
-            let ticks = hand::MEAL - sim.eating as f32 - part + 1.0;
-            (ticks / hand::MEAL, ticks)
-        });
-        let hold = math::mul(&hand, &if sim.drawing > 0 { hand::drawn(lowered, sim.drawing as f32 + part) } else { hand::item(swing, lowered, eaten) });
-        let name = items::name(&self.blocks, held);
-        let flat = match Thing::of(held) {
-            Some(t) => Some(art::icon(t)),
-            None => art::flat(&self.blocks.get(held).block),
+        let scoped = sim.zoom() < 0.5;
+        // What was in the hand goes down before the new thing comes up.
+        let now = sim.inventory.hand();
+        let main = match self.sway.item {
+            0 => items::Stack::default(),
+            i if i == now.item => now,
+            i => items::Stack::new(i, 1),
         };
-        // The string goes back in three pictures.
-        let flat = match sim.drawing {
-            1.. if pack::pack().is_some() => Some(art::picture(match sim.drawing {
-                ..13 => Picture::Drawn,
-                13..18 => Picture::Further,
-                _ => Picture::Furthest,
-            })),
-            _ => flat,
-        };
-        if let Some(p) = flat {
-            models::extruded(&mut mv.hand_art, p, &Frame::EYE.then(&math::mul(&hold, &View::of(&name, Where::Hand, false).all())), &math::view(sim.player.yaw, sim.player.pitch), l);
-        } else {
-            let f = Frame::EYE.then(&math::mul(&hold, &View::of(&name, Where::Hand, true).all()));
-            models::block(&mut mv.hand_atlas, &look.states[self.blocks.shown(held) as usize].quads, uv, tints(eye), &f, l);
-            models::far_first(&mut mv.hand_atlas);
+        let off = sim.inventory.off;
+        for left in [true, false] {
+            let s = if left { off } else { main };
+            if scoped || left && s.empty() {
+                continue;
+            }
+            let busy = sim.with_other == left;
+            let (swing, lowered) = if left { (0.0, 0.0) } else { (swing, lowered) };
+            let turned = |m: math::Mat4| math::mul(&hand, &if left { hand::mirrored(&m) } else { m });
+            if s.empty() {
+                // A map that is held with both hands has none of them free.
+                models::arm(&mut mv.hand_art, &math::mul(&hand, &hand::arm(swing, lowered)), l);
+                continue;
+            }
+            let name = items::name(&self.blocks, s.item);
+            if let Some(id) = sim.map_of(&s) {
+                let both = !left && off.empty();
+                if both {
+                    let m = hand::under_chart(pitch, lowered, swing);
+                    models::arm(&mut mv.hand_art, &math::mul(&hand, &m), l);
+                    let from = mv.hand_art.len();
+                    models::arm(&mut mv.hand_art, &math::mul(&hand, &math::mul(&math::sized([-1.0, 1.0, 1.0]), &m)), l);
+                    // Seen in a mirror its faces run the other way round.
+                    mv.hand_art[from..].as_chunks_mut::<4>().0.iter_mut().for_each(|q| q.reverse());
+                }
+                // Its words would be mirrored too: only its place is.
+                let m = hand::chart(pitch, lowered, swing, both);
+                let m = if left { math::mul(&math::moved([-1.27, 0.0, 0.0]), &m) } else { m };
+                let f = Frame::EYE.then(&math::mul(&hand, &m));
+                let place = charts.iter().find(|c| c.0 == id).map(|c| c.1);
+                things::chart(&mut mv.hand_art, &f, place, &sim.marks(id), l, true);
+                continue;
+            }
+            let eating = busy && sim.eating > 0;
+            let ticks = if busy && sim.drawing > 0 { sim.drawing as f32 + part } else { 0.0 };
+            let eaten = eating.then(|| {
+                let whole = s.info().map_or(hand::MEAL, |i| i.eats.max(1) as f32);
+                let left = whole - sim.eating as f32 - part + 1.0;
+                (left / whole, left)
+            });
+            let rest = hand::item(swing, lowered, eaten);
+            let hold = turned(match name.as_str() {
+                "bow" if ticks > 0.0 => hand::drawn(lowered, ticks),
+                "crossbow" if ticks > 0.0 => hand::wound(lowered, ticks, ticks / horizon_vita_core::sim::winding(&s)),
+                "crossbow" if !s.more.get().inside.is_empty() && !left => hand::loaded(&rest),
+                "trident" if ticks > 0.0 => hand::raised(lowered, ticks),
+                "brush" if ticks > 0.0 => spear::brushed(lowered, 10.0 - ticks % 10.0),
+                n => match Spear::of(n) {
+                    Some(s) if ticks > 0.0 => spear::raised(s, ticks, sim.ticks.wrapping_sub(sim.met) as f32 + part),
+                    Some(_) if sim.swing.jab => spear::jabbed(lowered, swing),
+                    _ => rest,
+                },
+            });
+            if pack::pack().is_some() && name == "shield" {
+                things::shield(&mut mv.hand_art, &math::mul(&hand, &math::mul(&hand_place(left, swing, lowered), &hand::shield(left, ticks > 0.0))), l);
+                continue;
+            }
+            if pack::pack().is_some() && name == "trident" {
+                things::trident(&mut mv.hand_art, &math::mul(&hold, &hand::trident(left)), l);
+                continue;
+            }
+            let block = self.blocks.get(if Thing::of(s.item).is_some() { 0 } else { s.item }).block;
+            let cast = sim.hook.is_some() && (!left || main.name() != "fishing_rod");
+            let layers = art::layers(&s, block, art::State { dial: sim.dial(&s, None), drawn: ticks as i32, cast });
+            let l = if layers.foil { let t = (sim.ticks as f32 * 0.09).sin() * 0.12; [l[0] * (1.05 + t), l[1] * 0.9, l[2] * (1.2 + t)] } else { l };
+            if layers.first().is_none() {
+                let f = Frame::EYE.then(&math::mul(&hold, &View::of(&name, Where::Hand, true).all()));
+                models::block(&mut mv.hand_atlas, &look.states[self.blocks.shown(s.item) as usize].quads, uv, tints(eye), &f, l);
+                models::far_first(&mut mv.hand_atlas);
+                things::held_banner(&mut mv.hand_art, &s, &f, l);
+                continue;
+            }
+            // A spear is longer in the hand than in the bag.
+            let long = if name.ends_with("_spear") { art::named(&format!("item/{name}_in_hand")) } else { None };
+            let f = Frame::EYE.then(&math::mul(&hold, &View::of(&name, Where::Hand, false).all()));
+            let lamp = math::view(sim.player.yaw, sim.player.pitch);
+            match long {
+                Some(p) => models::extruded(&mut mv.hand_art, p, &f, &lamp, l),
+                None => layers.iter().for_each(|(p, c)| models::extruded(&mut mv.hand_art, p, &f, &lamp, models::mixed(l, c))),
+            }
         }
     }
 
@@ -1550,3 +1739,9 @@ fn outline(out: &mut Vec<models::Vertex>, corner: Vec3, b: [f32; 6]) {
 
 /// The line that tells how to begin.
 pub const HINT: (&str, [u8; 4]) = ("Start menu   Triangle items   R break   L place", YELLOW);
+
+/// Where the hand is with a blow, for what has a place of its own in each hand.
+fn hand_place(left: bool, swing: f32, lowered: f32) -> math::Mat4 {
+    let m = hand::item(swing, lowered, None);
+    if left { hand::mirrored(&m) } else { m }
+}

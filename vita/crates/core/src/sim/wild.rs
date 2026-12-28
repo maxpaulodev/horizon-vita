@@ -154,8 +154,56 @@ impl Sim {
         let mut m = self.mobs.pop().expect("just born");
         let kin = first.and_then(|f| self.mobs.iter().find(|m| m.id == f));
         mobs::finish(&mut m, &place, kin);
+        self.arm(&mut m);
         self.mobs.push(m);
         id
+    }
+    /// `DifficultyInstance.getSpecialMultiplier` on normal difficulty: it grows with the age of the world, the moon
+    /// and the time somebody has spent about a place.
+    pub fn hardship(&self, at: [f64; 3]) -> f32 {
+        let ticks = self.days as f32 * clock::DAY as f32 + self.time as f32;
+        let world = ((ticks - 72_000.0) / 1_440_000.0).clamp(0.0, 1.0) * 0.25;
+        let lived = self.lived.get(&region(at)).copied().unwrap_or(0) as f32;
+        let place = (lived / 3_600_000.0).min(1.0) * 0.75 + (clock::moon(self.days) * 0.25).clamp(0.0, world);
+        ((2.0 * (0.75 + world + place) - 2.0) / 2.0).clamp(0.0, 1.0)
+    }
+    /// Counts the time spent about a place, a second at a time.
+    pub(super) fn dwell(&mut self) {
+        if self.ticks % 20 != 0 {
+            return;
+        }
+        let me = self.player.pos;
+        let all: BTreeSet<(i32, i32)> = (0..9).map(|i| region([me[0] + (i % 3 - 1) as f64 * 64.0, 0.0, me[2] + (i / 3 - 1) as f64 * 64.0])).collect();
+        for r in all {
+            *self.lived.entry(r).or_insert(0) += 20;
+        }
+    }
+    /// `Mob.populateDefaultEquipmentSlots` for those that may wear something.
+    fn arm(&mut self, m: &mut Mob) {
+        use Species as S;
+        if !matches!(m.species, S::Zombie | S::Husk | S::ZombieVillager | S::Skeleton | S::Stray | S::Bogged | S::Parched) {
+            return;
+        }
+        let hard = self.hardship(m.at);
+        let r = &mut self.random;
+        if r.float() >= 0.15 * hard {
+            return;
+        }
+        let made = r.int(3) + (0..3).filter(|_| r.float() < 0.1087).count() as i32;
+        let made = ["leather", "copper", "golden", "chainmail", "iron", "diamond"][made as usize];
+        for (i, piece) in ["helmet", "chestplate", "leggings", "boots"].into_iter().enumerate() {
+            if i > 0 && r.float() < 0.25 {
+                break;
+            }
+            let Some(t) = Thing::named(&format!("{made}_{piece}")) else { continue };
+            m.wears[i] = Stack::new(t.id(), 1);
+            // `VanillaEnchantmentProviders.MOB_SPAWN_EQUIPMENT`.
+            if r.float() < 0.5 * hard {
+                let cost = 5 + (hard * 12.0) as i32;
+                let found = enchant::choose(t.name(), cost, &enchant::tabled(), r);
+                m.wears[i] = m.wears[i].with(|e| found.iter().for_each(|f| e.enchant(f.0, f.1)));
+            }
+        }
     }
 
     /// Mobs' turns, and what comes of them.
@@ -219,6 +267,7 @@ impl Sim {
                 let mut new = Mob::new(m.id, s, m.at, m.yaw, self.random.int(i32::MAX) as u64);
                 (new.look, new.second, new.color, new.growth, new.held, new.home) = (m.look, m.second, m.color, m.growth, m.held, m.home);
                 new.flags = m.flags & (flag::KEEP | flag::TAME);
+                (new.name, new.tie) = (std::mem::take(&mut m.name), m.tie);
                 if s == Species::Frog {
                     let p = m.at.map(|v| v.floor() as i32);
                     mobs::finish(&mut new, &Place { biome: name_of(land.biome(p)) }, None);
@@ -231,14 +280,20 @@ impl Sim {
         // Riders sit where their mounts are, and the mounts go where the riders want to.
         for i in 0..mobs.len() {
             let Some(on) = mobs[i].mount else { continue };
+            // Boats and carts see to theirs themselves.
+            if self.crafts.iter().any(|c| c.id == on && c.riders.contains(&mobs[i].id)) {
+                continue;
+            }
             let Some(k) = mobs.iter().position(|m| m.id == on && m.alive()).filter(|_| mobs[i].alive()) else {
                 mobs[i].mount = None;
                 continue;
             };
             let (at, h, yaw, foe) = (mobs[k].at, mobs[k].height() as f64, mobs[k].body_yaw, mobs[i].foe);
             let seat = if mobs[k].species == Species::Chicken { h * 0.8 } else { h * 0.75 };
+            let sits = mobs[k].seat(mobs[i].foot());
             let r = &mut mobs[i];
-            r.at = [at[0], at[1] + seat - 0.4 * r.scale() as f64 * if r.baby() { 0.5 } else { 1.0 }, at[2]];
+            let _ = (at, seat);
+            r.at = sits;
             (r.velocity, r.body_yaw, r.on_ground) = ([0.0; 3], yaw, false);
             if foe.is_some() {
                 mobs[k].foe = foe;
@@ -270,6 +325,16 @@ impl Sim {
                 events.push(Event::Birth { species: m.species, at: to, size: m.size / 2, look: 0, baby: false, by: m.id });
             }
         }
+        if m.rider == Some(craft::PLAYER) {
+            self.step_down();
+        }
+        // What it carried falls in any game.
+        if let Some(s) = self.stores.remove(&Self::pack_of(m.id)) {
+            s.items.into_iter().skip(2).filter(|s| !s.empty()).for_each(|s| self.drop(s, at));
+        }
+        if matches!(m.tie, Some(Tie::Player | Tie::Post(_))) {
+            self.drop_lead(at);
+        }
         if !self.survival || m.baby() && !m.hostile() || m.swell >= mobs::FUSE {
             return;
         }
@@ -286,9 +351,28 @@ impl Sim {
             };
             self.reward(points, at);
         }
-        for (name, count) in self.remains(m) {
-            if let Some(item) = items::by_name(land.blocks(), &name) {
-                self.drop(Stack::new(item, count), at);
+        for f in self.remains(m) {
+            if let Some(s) = f.stack(land.blocks()) {
+                self.drop(s, at);
+            }
+        }
+        // Its saddle, its armour, its chest with all in it, and its lead.
+        for s in [m.saddle, m.gear].into_iter().filter(|s| !s.empty()) {
+            self.drop(s, at);
+        }
+        if m.is(flag::CHEST) {
+            let s = self.made(land.blocks(), "chest", 1, Default::default());
+            self.drop(s, at);
+        }
+        // `Mob.dropCustomDeathLoot`: what it wore and held, seldom, and worn out.
+        if m.by_player {
+            let held = m.held.filter(|_| m.hostile() && m.species != Species::Witch).map(|t| Stack::new(t.id(), 1));
+            for s in m.wears.into_iter().chain(held).filter(|s| !s.empty()) {
+                if self.random.float() < 0.085 + 0.01 * m.looting as f32 {
+                    let lasts = s.info().map_or(0, |i| i.lasts as i32);
+                    let worn = if lasts > 0 { let n = 1 + self.random.int((lasts - 3).max(1)); (lasts - self.random.int(n)) as u16 } else { 0 };
+                    self.drop(Stack { worn: worn.min(lasts.max(1) as u16 - 1), ..s }, at);
+                }
             }
         }
         // What an enderman carried, or a fox had in its mouth.
@@ -380,7 +464,7 @@ impl Sim {
                         }
                     }
                 }
-                Event::Shoot { shot, from, velocity, by, damage } => self.arrows.push(Arrow { at: from, last: from, velocity, age: 0, stuck: false, own: false, full: false, shot, by: Some(by), damage }),
+                Event::Shoot { shot, from, velocity, by, damage } => self.send_off(shot, from, velocity, by, damage),
                 Event::Explode { at, power } => self.explode(land, at, power),
                 Event::Baby { species, at, color, look, partner } => {
                     let id = self.birth(species, at, true);
@@ -587,7 +671,7 @@ impl Sim {
                 // `Axolotl.applySupportingEffects`: regeneration for five seconds, and no more tired arms.
                 Event::Thank => {
                     self.health = (self.health + 2.0).min(20.0);
-                    self.ills.retain(|i| !matches!(i, Ill::Fatigue(_)));
+                    self.ills.remove(crate::effects::FATIGUE);
                 }
                 Event::Take { by: _, at } => {
                     if let Some(i) = self.drops.iter().position(|d| distance2(d.at, at) < 0.6) {
@@ -636,57 +720,11 @@ impl Sim {
     // What ails the player.
 
     pub fn sicken(&mut self, ill: Ill) {
-        if !self.survival {
-            return;
+        match ill {
+            Ill::Fire(t) if self.survival => self.fire = self.fire.max(t),
+            Ill::Has(e) if self.survival => self.feel(e, 1.0),
+            _ => {}
         }
-        if let Ill::Fire(t) = ill {
-            self.fire = self.fire.max(t);
-            return;
-        }
-        self.ills.retain(|i| std::mem::discriminant(i) != std::mem::discriminant(&ill));
-        self.ills.push(ill);
-    }
-    pub(super) fn ail(&mut self) {
-        let (mut poison, mut hunger, mut freeze) = (false, false, false);
-        self.ills.retain_mut(|i| {
-            let left = match i {
-                Ill::Poison(t) => {
-                    poison = *t % 25 == 0;
-                    t
-                }
-                Ill::Hunger(t) => {
-                    hunger = true;
-                    t
-                }
-                Ill::Freeze(t) => {
-                    freeze = *t % 40 == 0;
-                    t
-                }
-                Ill::Slow(t) | Ill::Weak(t) | Ill::Fire(t) | Ill::Dark(t) | Ill::Fatigue(t) => t,
-            };
-            *left -= 1;
-            *left > 0
-        });
-        if hunger {
-            self.tire(0.005);
-        }
-        if poison && self.health > 1.0 || freeze {
-            self.harm(1.0, Cause::Own);
-        }
-    }
-    /// How fast the player still walks, strikes and digs: slowed, weak and tired.
-    pub fn slowed(&self) -> f32 {
-        if self.ills.iter().any(|i| matches!(i, Ill::Slow(_))) { 0.85 } else if self.ills.iter().any(|i| matches!(i, Ill::Freeze(_))) { 0.7 } else { 1.0 }
-    }
-    pub fn weakened(&self) -> f32 {
-        if self.ills.iter().any(|i| matches!(i, Ill::Weak(_))) { 4.0 } else { 0.0 }
-    }
-    pub fn tired_arms(&self) -> bool {
-        self.ills.iter().any(|i| matches!(i, Ill::Fatigue(_)))
-    }
-    /// How dark it is before the player's eyes, 0 to 1.
-    pub fn blinded(&self) -> f32 {
-        self.ills.iter().filter_map(|i| if let Ill::Dark(t) = i { Some((*t as f32 / 40.0).min(1.0)) } else { None }).fold(0.0, f32::max)
     }
 
     // Who appears.
@@ -982,7 +1020,7 @@ impl Sim {
         while i < self.mobs.len() {
             let m = &self.mobs[i];
             let at = [m.at[0], m.at[2]].map(|v| v.floor() as i32 >> 4);
-            if (at[0] - me[0]).abs().max((at[1] - me[1]).abs()) > NEAR && m.alive() && m.mount.is_none() && m.rider.is_none() {
+            if (at[0] - me[0]).abs().max((at[1] - me[1]).abs()) > NEAR && m.alive() && m.mount.is_none() && m.rider.is_none() && m.tie != Some(Tie::Player) {
                 let m = self.mobs.swap_remove(i);
                 self.asleep.entry((at[0], at[1])).or_default().push(mob_line(&m, w.blocks()));
             } else {
@@ -991,6 +1029,11 @@ impl Sim {
         }
     }
 
+    /// A spawn egg on a spawner changes who comes out of it.
+    pub(super) fn set_lair(&mut self, at: [i32; 3], who: Species) {
+        self.lairs.retain(|l| l.at != at);
+        self.lairs.push(Lair { at, what: Den::Spawner(who), wait: 20, left: -1, sent: Vec::new() });
+    }
     /// Spawners, trials, nests, hearts and shriekers near the player.
     fn dens(&mut self, land: &mut dyn Land) {
         let me = self.player.pos;
@@ -1150,7 +1193,7 @@ impl Sim {
                 l.wait = 200;
                 self.warned = (self.warned + 1).min(4);
                 self.say("block.sculk_shrieker.shriek", middle(l.at), 2.0, 1.0);
-                self.sicken(Ill::Dark(200));
+                self.sicken(Ill::new(crate::effects::DARKNESS, 200));
                 if self.warned >= 4 {
                     for _ in 0..20 {
                         let q = [x + self.random.int(11) - 5, y + self.random.int(7) - 3, z + self.random.int(11) - 5];
@@ -1368,7 +1411,16 @@ impl Sim {
         }
         m.held = words.get(18).filter(|w| **w != "-").and_then(|w| Thing::named(w));
         m.carries = words.get(19).filter(|w| **w != "-").and_then(|w| blocks.state(w)).unwrap_or(0);
-        m.deals = words.get(20).and_then(|w| crate::deals::Deals::read(w, blocks)).map(Box::new);
+        m.deals = words.get(20).filter(|w| !w.starts_with('+')).and_then(|w| crate::deals::Deals::read(w, blocks)).map(Box::new);
+        words.iter().filter_map(|w| w.strip_prefix('+')).for_each(|w| take_more(m, w, blocks));
+        let id = m.id;
+        self.next_id = self.next_id.max(id);
+        // An older game gave no numbers: then two may have got the same.
+        if self.mobs.iter().filter(|m| m.id == id).count() > 1 {
+            self.next_id += 1;
+            let new = self.next_id;
+            self.mobs.last_mut()?.id = new;
+        }
         Some(())
     }
 }
@@ -1377,11 +1429,69 @@ pub(super) fn mob_line(m: &Mob, blocks: &Blocks) -> String {
     let h = m.home.unwrap_or_default();
     let round = |v: f64| (v * 100.0).round() / 100.0;
     format!(
-        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}{}",
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}{}{}",
         m.species.name(), round(m.at[0]), (m.at[1] * 1000.0).round() / 1000.0, round(m.at[2]), m.yaw.round(), m.health, m.growth, m.color, m.flags & flag::KEPT, m.look, m.second, m.size, m.most, m.pace,
         m.home.is_some() as u8, h[0], h[1], h[2], m.held.map_or("-", Thing::name), if m.carries == 0 { "-" } else { &blocks.names[m.carries as usize] },
-        m.deals.as_ref().map_or(String::new(), |d| format!(" {}", d.write(blocks)))
+        m.deals.as_ref().map_or(String::new(), |d| format!(" {}", d.write(blocks))),
+        more_of(m, blocks)
     )
+}
+/// What few mobs have: a word each, that begins with a sign no other word has.
+fn more_of(m: &Mob, blocks: &Blocks) -> String {
+    let mut o = format!(" +id={}", m.id);
+    let mut word = |k: &str, v: String| {
+        if !v.is_empty() {
+            o += &format!(" +{k}={v}");
+        }
+    };
+    let name = Stack::default().with(|e| e.name = m.name.clone());
+    word("name", crate::extra::text(blocks, name.more));
+    for (k, s) in [("saddle", &m.saddle), ("gear", &m.gear)] {
+        if !s.empty() {
+            word(k, crate::extra::write(blocks, s));
+        }
+    }
+    if let Some(t) = m.tie {
+        word("tie", leads::word(Some(t)));
+    }
+    if riding::bears(m.species) {
+        word("ride", format!("{},{}", m.temper, m.spring));
+    }
+    word("ills", m.ills.text());
+    if let Some(id) = m.mount {
+        word("on", id.to_string());
+    }
+    if m.rider == Some(craft::PLAYER) {
+        word("me", "1".into());
+    }
+    for (i, w) in m.wears.iter().enumerate().filter(|w| !w.1.empty()) {
+        word(["head", "chest", "legs", "feet"][i], crate::extra::write(blocks, w));
+    }
+    o
+}
+/// Places are counted by four chunks to a side.
+fn region(at: [f64; 3]) -> (i32, i32) {
+    ((at[0] / 64.0).floor() as i32, (at[2] / 64.0).floor() as i32)
+}
+fn take_more(m: &mut Mob, word: &str, blocks: &Blocks) {
+    let Some((k, v)) = word.split_once('=') else { return };
+    match k {
+        "id" => m.id = v.parse().unwrap_or(m.id),
+        "name" => m.name = crate::extra::parse(blocks, v).get().name.clone(),
+        "saddle" => m.saddle = crate::extra::read(blocks, v).unwrap_or_default(),
+        "gear" => m.gear = crate::extra::read(blocks, v).unwrap_or_default(),
+        "tie" => m.tie = leads::tie_of(v),
+        "ride" => {
+            let mut p = v.split(',');
+            m.temper = p.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            m.spring = p.next().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+        }
+        "ills" => m.ills = crate::effects::Effects::read(v),
+        "on" => m.mount = v.parse().ok(),
+        "me" => m.rider = Some(craft::PLAYER),
+        "head" | "chest" | "legs" | "feet" => m.wears[["head", "chest", "legs", "feet"].iter().position(|p| *p == k).unwrap_or(0)] = crate::extra::read(blocks, v).unwrap_or_default(),
+        _ => {}
+    }
 }
 /// The highest block of a place that is not air.
 fn top(w: &dyn World, x: i32, z: i32, hi: i32) -> Option<i32> {
@@ -1459,7 +1569,7 @@ mod tests {
     fn poison_never_kills_and_wears_off() {
         let (mut s, mut w) = sim();
         (s.health, s.needs.food) = (4.0, 10);
-        s.sicken(Ill::Poison(300));
+        s.sicken(Ill::new(crate::effects::POISON, 300));
         run(&mut s, &mut w, 290);
         assert_eq!(s.health, 1.0);
         run(&mut s, &mut w, 20);

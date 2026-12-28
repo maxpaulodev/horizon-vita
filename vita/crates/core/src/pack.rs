@@ -6,9 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Mutex, OnceLock};
 
-pub const MAGIC: [u8; 4] = *b"HVG6";
-/// Without the pictures of particles, but otherwise the same.
-const BEFORE: [u8; 4] = *b"HVG5";
+pub const MAGIC: [u8; 4] = *b"HVG7";
 
 /// A rectangle on the sheet: left, top, width and height in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -74,6 +72,8 @@ pub struct Fact {
     pub name: String,
     /// Below zero: it cannot be broken.
     pub hardness: f32,
+    /// How well it stands an explosion.
+    pub resists: f32,
     pub needs_tool: bool,
     /// Which tool digs it, as `blocks::Tool`, and how good that must be.
     pub tool: u8,
@@ -92,6 +92,8 @@ pub struct Bargain {
     pub uses: u8,
     pub worth: u8,
     pub discount: f32,
+    /// What is done to what he gives.
+    pub changes: Vec<(crate::loot::When, crate::loot::Change)>,
 }
 /// A recipe as it is written: the cells are places in `Pack::sets`.
 #[derive(Clone, Debug, PartialEq)]
@@ -200,6 +202,8 @@ pub struct Pack {
     pub items: Vec<(String, Patch)>,
     /// Blocks that are held and shown as a flat picture, by name.
     pub flat: Vec<(String, Patch)>,
+    /// All that is asked for by the game's own name for its picture.
+    pub named: Vec<(String, Patch)>,
     /// What mobs are made of and wear, each in the order of its key.
     pub models: Vec<Model>,
     pub skins: Vec<(u32, Patch)>,
@@ -213,6 +217,9 @@ pub struct Pack {
     pub cooking: Vec<Cooking>,
     /// What each species leaves.
     pub spoils: Vec<Vec<Pool>>,
+    /// The game's own list of all there is, a tab at a time: what it is called, the item it shows, and its items, each
+    /// with what is written on it after a bar.
+    pub tabs: Vec<(String, String, Vec<String>)>,
     /// What lies in the chests of buildings, by the name of the table.
     pub chests: Vec<(String, Vec<Pool>)>,
     /// The pictures of each kind of particle, in the order of `Bit::ALL`.
@@ -220,6 +227,11 @@ pub struct Pack {
     pub bargains: Vec<Bargain>,
     /// How many of a level each has: who, level, number.
     pub counts: Vec<(u8, u8, u8)>,
+    /// What `wares` reads: a line for each item and each enchantment.
+    pub wares: String,
+    /// By the state's number the colour a map shows it in, and these colours; 0 is none.
+    pub tints: Vec<u8>,
+    pub colors: Vec<u32>,
     /// The font: 16×16 characters of 8×8 pixels, RGBA, and how far each moves the pen.
     pub font: Vec<u8>,
     pub widths: Vec<u8>,
@@ -312,7 +324,7 @@ impl Pack {
             o.u16(list.len() as u16);
             list.iter().for_each(|p| patch(&mut o, p));
         }
-        for list in [&self.items, &self.flat] {
+        for list in [&self.items, &self.flat, &self.named] {
             o.u16(list.len() as u16);
             for (name, p) in list {
                 o.text(name);
@@ -381,6 +393,7 @@ impl Pack {
         for f in &self.facts {
             o.text(&f.name);
             o.f32(f.hardness);
+            o.f32(f.resists);
             [f.needs_tool as u8, f.tool, f.tier].iter().for_each(|&v| o.u8(v));
             loot::write(&f.loot, &mut o);
         }
@@ -411,6 +424,13 @@ impl Pack {
             o.text(name);
             loot::write(pools, &mut o);
         }
+        o.u8(self.tabs.len() as u8);
+        for (name, icon, items) in &self.tabs {
+            o.text(name);
+            o.text(icon);
+            o.u16(items.len() as u16);
+            items.iter().for_each(|n| o.text(n));
+        }
         o.u8(self.bits.len() as u8);
         for all in &self.bits {
             o.u8(all.len() as u8);
@@ -423,9 +443,16 @@ impl Pack {
             o.text(&b.wants.0);
             o.text(&b.gives.0);
             o.text(b.also.as_ref().map_or("", |a| &a.0));
+            loot::write_changes(&b.changes, &mut o);
         }
         o.u8(self.counts.len() as u8);
         self.counts.iter().for_each(|c| [c.0, c.1, c.2].iter().for_each(|&v| o.u8(v)));
+        o.u32(self.wares.len() as u32);
+        o.0.extend(self.wares.as_bytes());
+        o.u32(self.tints.len() as u32);
+        o.0.extend(&self.tints);
+        o.u8(self.colors.len() as u8);
+        self.colors.iter().for_each(|&c| o.u32(c));
         o.0.extend(&self.widths);
         o.0.extend(&self.font);
         o.0.extend(&self.sheet);
@@ -434,8 +461,7 @@ impl Pack {
         out
     }
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
-        let old = bytes.starts_with(&BEFORE);
-        let body = bytes.strip_prefix(if old { &BEFORE } else { &MAGIC }).ok_or_else(|| bad("not a pack of this version"))?;
+        let body = bytes.strip_prefix(&MAGIC).ok_or_else(|| bad("not a pack of this version"))?;
         if body.len() < 4 || u32::from_le_bytes(body[..4].try_into().unwrap()) > 32 << 20 {
             return Err(bad("pack too large"));
         }
@@ -456,7 +482,7 @@ impl Pack {
         for _ in 0..i.u16()? {
             p.cracks.push(patch(&mut i)?);
         }
-        for list in [&mut p.items, &mut p.flat] {
+        for list in [&mut p.items, &mut p.flat, &mut p.named] {
             for _ in 0..i.u16()? {
                 list.push((i.text()?, patch(&mut i)?));
             }
@@ -530,7 +556,7 @@ impl Pack {
             p.views.push((name, v));
         }
         for _ in 0..i.u16()? {
-            p.facts.push(Fact { name: i.text()?, hardness: i.f32()?, needs_tool: i.u8()? != 0, tool: i.u8()?, tier: i.u8()?, loot: loot::read(&mut i)? });
+            p.facts.push(Fact { name: i.text()?, hardness: i.f32()?, resists: i.f32()?, needs_tool: i.u8()? != 0, tool: i.u8()?, tier: i.u8()?, loot: loot::read(&mut i)? });
         }
         for _ in 0..i.u16()? {
             p.sets.push((0..i.u16()?).map(|_| i.text()).collect::<io::Result<_>>()?);
@@ -553,23 +579,30 @@ impl Pack {
         for _ in 0..i.u16()? {
             p.chests.push((i.text()?, loot::read(&mut i)?));
         }
-        for _ in 0..if old { 0 } else { i.u8()? } {
+        for _ in 0..i.u8()? {
+            let (name, icon) = (i.text()?, i.text()?);
+            p.tabs.push((name, icon, (0..i.u16()?).map(|_| i.text()).collect::<io::Result<_>>()?));
+        }
+        for _ in 0..i.u8()? {
             let n = i.u8()?;
             p.bits.push((0..n).map(|_| patch(&mut i)).collect::<io::Result<_>>()?);
         }
-        if old {
-            // Pictures that came later are blank.
-            p.pictures.resize(PICTURES, p.pictures.get(Picture::White as usize).copied().unwrap_or(Patch(0, 0, 1, 1)));
-        } else {
-            for _ in 0..i.u16()? {
-                let n: [u8; 8] = i.take(8)?.try_into().unwrap();
-                let discount = i.f32()?.clamp(0.0, 1.0);
-                let (wants, gives, also) = (i.text()?, i.text()?, i.text()?);
-                p.bargains.push(Bargain { who: n[0], level: n[1], homes: n[2], uses: n[3], worth: n[4], wants: (wants, n[5]), gives: (gives, n[6]), also: (n[7] > 0).then_some((also, n[7])), discount });
-            }
-            for _ in 0..i.u8()? {
-                p.counts.push((i.u8()?, i.u8()?, i.u8()?));
-            }
+        for _ in 0..i.u16()? {
+            let n: [u8; 8] = i.take(8)?.try_into().unwrap();
+            let discount = i.f32()?.clamp(0.0, 1.0);
+            let (wants, gives, also) = (i.text()?, i.text()?, i.text()?);
+            let changes = loot::read_changes(&mut i)?;
+            p.bargains.push(Bargain { who: n[0], level: n[1], homes: n[2], uses: n[3], worth: n[4], wants: (wants, n[5]), gives: (gives, n[6]), also: (n[7] > 0).then_some((also, n[7])), discount, changes });
+        }
+        for _ in 0..i.u8()? {
+            p.counts.push((i.u8()?, i.u8()?, i.u8()?));
+        }
+        let n = i.u32()? as usize;
+        p.wares = String::from_utf8(i.take(n)?.to_vec()).map_err(|_| bad("damaged pack"))?;
+        let n = i.u32()? as usize;
+        p.tints = i.take(n)?.to_vec();
+        for _ in 0..i.u8()? {
+            p.colors.push(i.u32()?);
         }
         p.widths = i.take(256)?.to_vec();
         p.font = i.take(128 * 128 * 4)?.to_vec();
@@ -595,16 +628,21 @@ mod tests {
             cracks: vec![Patch(0, 0, 16, 16); 10],
             items: vec![("stick".into(), Patch(0, 0, 16, 16))],
             views: vec![("stick".into(), [View::usual(Where::Screen, true), View::default(), View::usual(Where::Ground, false)])],
-            facts: vec![Fact { name: "stone".into(), hardness: 1.5, needs_tool: true, tool: 1, tier: 0, loot: vec![] }],
+            facts: vec![Fact { name: "stone".into(), hardness: 1.5, resists: 6.0, needs_tool: true, tool: 1, tier: 0, loot: vec![] }],
             sets: vec![vec!["stick".into(), "bone".into()]],
             recipes: vec![Written { wide: 1, high: 2, cells: vec![0, 0xffff], makes: "stone".into(), count: 3 }],
             cooking: vec![Cooking { kind: Cook::Smoker, from: 0, makes: "stone".into(), count: 1, ticks: 100, worth: 0.5 }],
             spoils: vec![vec![]; crate::mobs::Species::ALL.len()],
             chests: vec![("chests/igloo".into(), vec![])],
+            tabs: vec![("Food".into(), "apple".into(), vec!["apple".into(), "potion|p=water".into()])],
             bits: vec![vec![Patch(0, 0, 8, 8), Patch(8, 0, 8, 8)], vec![]],
-            bargains: vec![Bargain { who: 5, level: 1, homes: 3, wants: ("wheat".into(), 20), also: Some(("stick".into(), 1)), gives: ("emerald".into(), 1), uses: 16, worth: 2, discount: 0.05 }],
+            bargains: vec![Bargain { who: 5, level: 1, homes: 3, wants: ("wheat".into(), 20), also: Some(("stick".into(), 1)), gives: ("emerald".into(), 1), uses: 16, worth: 2, discount: 0.05, changes: vec![(crate::loot::When::Always, crate::loot::Change::Potions(vec![1, 2]))] }],
             counts: vec![(5, 1, 2)],
+            wares: "i stick m=64\n".into(),
+            tints: vec![0, 1],
+            colors: vec![0, 0x707070],
             flat: vec![("torch".into(), Patch(16, 0, 16, 16))],
+            named: vec![("mob_effect/speed".into(), Patch(16, 0, 16, 16))],
             models: vec![model],
             skins: vec![(9, Patch(0, 0, 64, 32))],
             motions: vec![Motion { key: 3, length: 1.5, looping: true, channels: vec![Channel { part: 7, what: 2, frames: vec![still] }] }],

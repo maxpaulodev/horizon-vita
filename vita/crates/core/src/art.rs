@@ -76,10 +76,126 @@ pub fn flat(block: &str) -> Option<Patch> {
     static PLACES: std::sync::OnceLock<std::collections::HashMap<&str, Patch>> = std::sync::OnceLock::new();
     PLACES.get_or_init(|| pack().map_or_else(Default::default, |p| p.flat.iter().map(|f| (f.0.as_str(), f.1)).collect())).get(block).copied()
 }
-/// Whether there is anything at a pixel of a 16×16 picture of the sheet.
+/// A picture by the game's own name for it, as `mob_effect/speed`; there is none without the game's own pictures.
+pub fn named(name: &str) -> Option<Patch> {
+    static PLACES: std::sync::OnceLock<std::collections::HashMap<&str, Patch>> = std::sync::OnceLock::new();
+    PLACES.get_or_init(|| pack().map_or_else(Default::default, |p| p.named.iter().map(|f| (f.0.as_str(), f.1)).collect())).get(name).copied()
+}
+/// What a thing is drawn from, one picture on the other, each with a colour of its own.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Layers {
+    all: [(Patch, u32); 3],
+    count: u8,
+    /// It shimmers.
+    pub foil: bool,
+}
+impl Layers {
+    fn put(&mut self, p: Option<Patch>, color: u32) {
+        if let Some(p) = p.filter(|_| (self.count as usize) < self.all.len()) {
+            self.all[self.count as usize] = (p, color);
+            self.count += 1;
+        }
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (Patch, u32)> + '_ {
+        self.all[..self.count as usize].iter().copied()
+    }
+    pub fn first(&self) -> Option<Patch> {
+        self.iter().next().map(|l| l.0)
+    }
+}
+/// What tells how a thing looks besides itself: the hand of its dial, and how far a bow is drawn, in ticks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct State {
+    pub dial: Option<usize>,
+    pub drawn: i32,
+    pub cast: bool,
+}
+/// The pictures of a stack; nothing for what has a shape of its own (`assets/minecraft/items/*.json`).
+pub fn layers(s: &crate::items::Stack, block: &str, state: State) -> Layers {
+    let mut out = Layers { foil: crate::extra::shines(s), ..Default::default() };
+    let Some(t) = Thing::of(s.item) else {
+        out.put(flat(block), 0xffffff);
+        return out;
+    };
+    const PLAIN: u32 = 0xffffff;
+    let name = t.name();
+    if pack().is_none() || s.more.none() && state.dial.is_none() && state.drawn == 0 && !state.cast && !matches!(name, "potion" | "splash_potion" | "lingering_potion") {
+        out.put(Some(icon(t)), PLAIN);
+        return out;
+    }
+    let e = s.more.get();
+    let mut text = String::with_capacity(40);
+    let mut find = |parts: &[&str]| {
+        text.clear();
+        text.push_str("item/");
+        parts.iter().for_each(|p| text.push_str(p));
+        named(&text)
+    };
+    match name {
+        "potion" | "splash_potion" | "lingering_potion" => {
+            out.put(find(&["potion_overlay"]), crate::effects::potion_color(e.potion, &e.effects));
+            out.put(find(&[name]), PLAIN);
+        }
+        "tipped_arrow" => {
+            out.put(find(&["tipped_arrow_head"]), crate::effects::potion_color(e.potion, &e.effects));
+            out.put(find(&["tipped_arrow_base"]), PLAIN);
+        }
+        "firework_star" => {
+            out.put(find(&["firework_star"]), PLAIN);
+            let c = e.bursts.first().and_then(|b| b.colors.first()).copied().unwrap_or(0x8a8a8a);
+            out.put(find(&["firework_star_overlay"]), c);
+        }
+        "compass" | "recovery_compass" | "clock" => {
+            let n = state.dial.unwrap_or(0);
+            let digits = [(b'0' + n as u8 / 10) as char, (b'0' + n as u8 % 10) as char];
+            let mut b = [0; 2];
+            digits.iter().enumerate().for_each(|(i, c)| b[i] = *c as u8);
+            out.put(find(&[name, "_", std::str::from_utf8(&b).unwrap_or("00")]), PLAIN);
+        }
+        "bow" if state.drawn > 0 => out.put(find(&["bow_pulling_", if state.drawn < 13 { "0" } else if state.drawn < 18 { "1" } else { "2" }]), PLAIN),
+        "crossbow" if !e.inside.is_empty() => out.put(find(&[if e.inside[0].1.name() == "firework_rocket" { "crossbow_firework" } else { "crossbow_arrow" }]), PLAIN),
+        "crossbow" if state.drawn > 0 => {
+            let part = state.drawn as f32 / crate::sim::winding(s);
+            out.put(find(&["crossbow_pulling_", if part < 0.58 { "0" } else if part < 1.0 { "1" } else { "2" }]), PLAIN);
+        }
+        "fishing_rod" if state.cast => out.put(find(&["fishing_rod_cast"]), PLAIN),
+        n if n.starts_with("leather_") && e.color != 0 => {
+            out.put(find(&[n]), e.color);
+            out.put(find(&[n, "_overlay"]), PLAIN);
+        }
+        _ => {}
+    }
+    if out.count == 0 {
+        out.put(Some(icon(t)), PLAIN);
+    }
+    // `trims/items`: an edge in the colour of the metal.
+    if let (Some((metal, _)), Some((at, ..))) = (e.trim, t.item().armor) {
+        let metal = crate::wares::lists().materials.get(metal as usize).map_or("", String::as_str);
+        out.put(named(["trims/items/helmet_trim", "trims/items/chestplate_trim", "trims/items/leggings_trim", "trims/items/boots_trim"][at.min(3)]), metal_color(metal));
+    }
+    out
+}
+/// The middle of each material's palette (`trims/color_palettes`).
+pub fn metal_color(name: &str) -> u32 {
+    match name {
+        "amethyst" => 0x9a5cc6,
+        "copper" => 0xb4684d,
+        "diamond" => 0x6eecd2,
+        "emerald" => 0x11a036,
+        "gold" => 0xdeb12d,
+        "iron" => 0xececec,
+        "lapis" => 0x416e97,
+        "netherite" => 0x625859,
+        "quartz" => 0xe3d4c4,
+        "redstone" => 0x971607,
+        "resin" => 0xfc7812,
+        _ => 0xffffff,
+    }
+}
+/// Whether there is anything at a pixel of a picture of the sheet.
 pub fn solid(p: Patch, x: i32, y: i32) -> bool {
     static OWN: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    if !(0..16).contains(&x) || !(0..16).contains(&y) {
+    if !(0..p.2 as i32).contains(&x) || !(0..p.3 as i32).contains(&y) {
         return false;
     }
     let at = (p.1 as usize + y as usize) * size()[0] + p.0 as usize + x as usize;

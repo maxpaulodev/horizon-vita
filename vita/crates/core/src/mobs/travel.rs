@@ -77,7 +77,7 @@ impl Mob {
     }
     /// `MoveControl.tick`, each after its own fashion.
     pub(super) fn steer(&mut self, cx: &mut Cx) {
-        let own = self.pace * if self.slowed() { 0.4 } else { 1.0 } * if self.baby() && self.hostile() { 1.5 } else { 1.0 };
+        let own = self.pace * self.ills.pace() * if self.slowed() { 0.4 } else { 1.0 } * if self.baby() && self.hostile() { 1.5 } else { 1.0 };
         match self.kind().goes {
             Goes::Walk => self.walk(cx.w, own),
             Goes::Hop => {
@@ -405,7 +405,8 @@ impl Mob {
     /// `LivingEntity.jumpFromGround`.
     pub(super) fn leap(&mut self) {
         self.velocity[1] = match self.species {
-            Species::Horse | Species::SkeletonHorse => 0.7,
+            Species::Horse => self.spring,
+            Species::SkeletonHorse => 0.7,
             Species::Donkey | Species::Mule | Species::Llama | Species::TraderLlama => 0.5,
             Species::ZombieHorse => 0.6,
             _ => 0.42,
@@ -534,7 +535,7 @@ impl Mob {
                 _ => self.speed_now,
             }),
             Goes::Fly if self.species == Species::Allay => self.go(self.speed_now),
-            _ => self.go(if self.wet || !self.on_ground { 0.02 } else { self.speed_now * 0.216 / slip.powi(3) }),
+            _ => self.go(if self.wet { 0.02 } else if !self.on_ground { if self.rode { self.speed_now * 0.1 } else { 0.02 } } else { self.speed_now * 0.216 / slip.powi(3) }),
         }
         let size = [self.width(), self.height()];
         // `makeStuckInBlock`: webs, bushes and loose snow hold most of them back.

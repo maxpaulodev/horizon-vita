@@ -1,9 +1,8 @@
 //! What the game's data says of blocks and items: how hard they are, which tool digs them, what they leave, and what
 //! can be made of what. Hardness is read from the code that lists the blocks, the rest from its data files.
-use crate::classfile::{Step, steps};
 use horizon_assets::zip::Zip;
 use horizon_vita_core::blocks::Tool;
-use horizon_vita_core::loot::{Count, Entry, Pool, When};
+use horizon_vita_core::loot::{Change, Chart, Count, Entry, Pool, When};
 use horizon_vita_core::deals::TRADER;
 use horizon_vita_core::looks::{TRADES, TYPES};
 use horizon_vita_core::pack::{Bargain, Cook, Cooking, Fact, Written};
@@ -29,80 +28,15 @@ impl Data<'_> {
             }
         }
     }
-    fn tagged(&self, kind: &str, name: &str) -> HashSet<String> {
-        let mut out = Vec::new();
+    /// The same in the tag's own order, each once.
+    pub fn listed(&self, kind: &str, name: &str) -> Vec<String> {
+        let (mut out, mut seen) = (Vec::new(), HashSet::new());
         self.tag(kind, name, &mut out);
-        out.into_iter().collect()
+        out.retain(|n| seen.insert(n.clone()));
+        out
     }
-}
-
-/// Hardness, and whether the right tool is needed, of every block with a field of its own.
-fn hardness(jar: &Zip) -> Result<HashMap<String, (f32, bool)>, String> {
-    const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
-    let class = steps(jar, BLOCKS)?;
-    let mut out: HashMap<String, (f32, bool)> = HashMap::new();
-    /// What a run of code says, helpers of the class followed.
-    fn run(class: &HashMap<(String, String), Vec<Step>>, code: &[Step], out: &mut HashMap<String, (f32, bool)>, deep: u8) -> (f32, bool) {
-        let (mut now, mut floats, mut last) = ((0.0, false), Vec::new(), String::new());
-        for s in code {
-            match s {
-                Step::Float(v) => floats.push(*v),
-                Step::Get(class, field) if class.ends_with("/Blocks") => last = field.to_lowercase(),
-                Step::Get(..) => {}
-                Step::Call(owner, name, kind) => {
-                    let n = floats.len();
-                    match (name.as_str(), kind.as_str()) {
-                        ("strength", k) if k.starts_with("(FF)") && n > 1 => now.0 = floats[n - 2],
-                        ("strength" | "destroyTime", _) if n > 0 => now.0 = floats[n - 1],
-                        ("instabreak", _) => now.0 = 0.0,
-                        ("indestructible", _) => now.0 = -1.0,
-                        ("requiresCorrectToolForDrops", _) => now.1 = true,
-                        ("ofFullCopy" | "ofLegacyCopy", _) => now = out.get(&last).copied().unwrap_or(now),
-                        // Helpers that take a block to be like, and those that make properties of nothing.
-                        _ if owner.ends_with("/Blocks") && deep < 4 => {
-                            if kind.contains("Lnet/minecraft/world/level/block/Block;") && kind.starts_with("(") && !last.is_empty() && !name.starts_with("lambda") && kind.split(')').next().is_some_and(|a| a.contains("level/block/Block;")) {
-                                now = out.get(&last).copied().unwrap_or(now);
-                            } else if kind.ends_with("Properties;") && let Some(code) = class.get(&(name.clone(), kind.clone())) {
-                                now = run(class, code, out, deep + 1);
-                            }
-                        }
-                        _ => {}
-                    }
-                    floats.clear();
-                }
-                Step::Put(field) => {
-                    out.insert(field.to_lowercase(), now);
-                    (now, last) = ((0.0, false), String::new());
-                    floats.clear();
-                }
-            }
-        }
-        now
-    }
-    let code = class.get(&("<clinit>".to_string(), "()V".to_string())).ok_or("the list of blocks has no code")?;
-    run(&class, code, &mut out, 0);
-    if out.get("stone") != Some(&(1.5, true)) || out.get("dirt") != Some(&(0.5, false)) {
-        return Err("the list of blocks is not of the known shape".into());
-    }
-    Ok(out)
-}
-/// Blocks that are made sixteen or eight at a time have no field of their own.
-fn by_kind(name: &str) -> (f32, bool) {
-    let ends = |e: &str| name.ends_with(e);
-    match name {
-        _ if ends("_carpet") => (0.1, false),
-        _ if name.contains("_wool") => (0.8, false),
-        _ if ends("glazed_terracotta") => (1.4, true),
-        _ if name.contains("terracotta") => (1.25, true),
-        _ if ends("concrete_powder") => (0.5, false),
-        _ if name.contains("concrete") => (1.8, true),
-        _ if ends("glass") || ends("glass_pane") => (0.3, false),
-        _ if ends("_bed") => (0.2, false),
-        _ if ends("candle") => (0.1, false),
-        _ if ends("_lantern") => (3.5, true),
-        _ if ends("copper_bars") || ends("copper_chain") => (5.0, true),
-        _ if name.contains("copper") => (3.0, true),
-        _ => (1.0, false),
+    fn tagged(&self, kind: &str, name: &str) -> HashSet<String> {
+        self.listed(kind, name).into_iter().collect()
     }
 }
 
@@ -113,6 +47,7 @@ fn condition(v: &Value) -> When {
     if let Some(s) = v.as_str() {
         return match bare(s) {
             "tool/can_shear" => When::Shears,
+            "tool/can_silk_touch" => When::Silk,
             _ => When::Never,
         };
     }
@@ -120,8 +55,13 @@ fn condition(v: &Value) -> When {
         return When::All(l.iter().map(condition).collect());
     }
     let terms = || v["terms"].as_array().into_iter().flatten().map(condition).collect::<Vec<_>>();
-    let chance = |v: &Value| v.as_f64().map_or(When::Never, |c| When::Chance(c as f32));
-    let word = |v: &Value| v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string());
+    let float = |v: &Value| v.as_f64().unwrap_or(0.0) as f32;
+    let word = |v: &Value| match v {
+        Value::String(s) => bare(s).to_string(),
+        Value::Array(l) => l.iter().filter_map(Value::as_str).map(bare).collect::<Vec<_>>().join("|"),
+        v => v.to_string(),
+    };
+    let is = |k: &str, v: String| When::Is(vec![(k.into(), v)]);
     match bare(v["type"].as_str().unwrap_or("")) {
         "any_of" => match terms().into_iter().filter(|t| *t != When::Never).collect::<Vec<_>>() {
             l if l.is_empty() => When::Never,
@@ -140,28 +80,175 @@ fn condition(v: &Value) -> When {
             t => When::Not(Box::new(t)),
         },
         "match_block" => When::Is(v["state"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), word(v))).collect()),
-        "survives_explosion" | "location_check" => When::Always,
-        "table_bonus" => chance(&v["chances"][0]),
-        "random_chance" => chance(&v["chance"]),
-        "random_chance_with_enchanted_bonus" => chance(&v["unenchanted_chance"]),
-        "killed_by_player" => When::Is(vec![("player".into(), "true".into())]),
-        "match_tool" => if v.to_string().contains("minecraft:shears") { When::Shears } else { When::Never },
-        "entity_properties" => {
+        "survives_explosion" => When::Whole,
+        "location_check" if !v["predicate"]["biomes"].is_null() => is("biome", word(&v["predicate"]["biomes"])),
+        // The other half of a tall plant, which is there.
+        "location_check" => When::Always,
+        "table_bonus" => When::Fortune(v["chances"].as_array().into_iter().flatten().map(float).collect()),
+        "random_chance" => When::Chance(float(&v["chance"])),
+        "random_chance_with_enchanted_bonus" => {
+            let more = &v["enchanted_chance"];
+            When::Looting(float(&v["unenchanted_chance"]), if more.is_object() { float(&more["base"]) } else { float(more) }, float(&more["per_level_above_first"]))
+        }
+        "killed_by_player" => is("player", "true".into()),
+        // Of the tables only that of amethyst clusters asks for a tool by name.
+        "match_tool" => match v["predicate"]["items"].as_str() {
+            Some("minecraft:shears") => When::Shears,
+            Some(tag) if tag.starts_with('#') => When::Tool(TOOLS.with_borrow(|t| t.clone())),
+            _ => When::Never,
+        },
+        "damage_source_properties" => {
             let p = &v["predicate"];
-            let Some(p) = p.as_object().filter(|_| v["entity"] == "this") else { return When::Never };
-            let mut is = Vec::new();
+            let mut all = Vec::new();
+            if let Some(s) = p["source_entity"]["minecraft:entity_type"].as_str() {
+                all.push(("by".to_string(), bare(s).to_string()));
+                if let Some(look) = p["source_entity"]["minecraft:components"]["minecraft:frog/variant"].as_str() {
+                    all.push(("bylook".into(), bare(look).into()));
+                }
+            }
+            if p["direct_entity"].is_object() {
+                all.push(("fireball".into(), "true".into()));
+            } else if p.to_string().contains("is_lightning") {
+                all.push(("lightning".into(), "true".into()));
+            }
+            if all.is_empty() { When::Never } else { When::Is(all) }
+        }
+        "entity_properties" => {
+            let who = v["entity"].as_str().unwrap_or("");
+            let Some(p) = v["predicate"].as_object() else { return When::Never };
+            // Fire aspect on what killed it counts as fire.
+            if who == "direct_attacker" {
+                return is("burns", "true".into());
+            }
+            if who == "attacker" {
+                return is("by", word(&p["minecraft:entity_type"]));
+            }
+            let mut all = Vec::new();
             for (k, v) in p {
                 match bare(k) {
-                    "flags" if v["is_on_fire"].is_boolean() => is.push(("fire".to_string(), word(&v["is_on_fire"]))),
-                    "components" if v["minecraft:sheep/color"].is_string() => is.push(("color".into(), word(&v["minecraft:sheep/color"]))),
-                    "type_specific/sheep" => is.push(("sheared".into(), word(&v["sheared"]))),
+                    "flags" => {
+                        for (flag, key) in [("is_on_fire", "fire"), ("is_baby", "baby")] {
+                            if v[flag].is_boolean() {
+                                all.push((key.to_string(), word(&v[flag])));
+                            }
+                        }
+                    }
+                    "components" => {
+                        for (k, v) in v.as_object().into_iter().flatten() {
+                            all.push((if k.ends_with("sheep/color") { "color" } else { "look" }.into(), word(v)));
+                        }
+                    }
+                    "type_specific/sheep" => all.push(("sheared".into(), word(&v["sheared"]))),
+                    "type_specific/raider" => all.push(("captain".into(), word(&v["is_captain"]))),
+                    "type_specific/fishing_hook" => all.push(("open".into(), word(&v["in_open_water"]))),
+                    "type_specific/cube_mob" => all.push(("size".into(), if v["size"].is_object() { "more".into() } else { word(&v["size"]) })),
+                    "entity_type" => all.push(("kind".into(), word(v))),
+                    "vehicle" => all.push(("rides".into(), word(&v["minecraft:entity_type"]))),
                     _ => return When::Never,
                 }
             }
-            if is.is_empty() { When::Always } else { When::Is(is) }
+            if all.is_empty() { When::Always } else { When::Is(all) }
         }
         _ => When::Never,
     }
+}
+thread_local! {
+    /// `#cluster_max_harvestables`, for `match_tool`.
+    static TOOLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The enchantments' names in the order the pack has them.
+    static ENCHANTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// What the tables speak of by name must be known before they are read.
+pub fn prepare(data: &Data, enchants: Vec<String>) {
+    TOOLS.set(data.listed("item", "cluster_max_harvestables"));
+    ENCHANTS.set(enchants);
+}
+/// The enchantments an `options` names, or all.
+fn options(data: &Data, v: &Value) -> Vec<u8> {
+    ENCHANTS.with_borrow(|all| {
+        let names: Vec<String> = match v {
+            Value::String(s) if s.starts_with('#') => data.listed("enchantment", &s[1..]),
+            Value::String(s) => vec![bare(s).into()],
+            Value::Array(l) => l.iter().filter_map(Value::as_str).map(|s| bare(s).to_string()).collect(),
+            _ => all.clone(),
+        };
+        names.iter().filter_map(|n| all.iter().position(|e| e == n)).map(|i| i as u8).collect()
+    })
+}
+fn change(data: &Data, m: &Value) -> Option<Change> {
+    let float = |v: &Value, or: f64| v.as_f64().unwrap_or(or) as f32;
+    let place = |folder: &str, name: &Value| -> Option<u8> {
+        let at = format!("data/minecraft/{folder}/");
+        let mut l: Vec<&str> = data.0.names().filter_map(|n| n.strip_prefix(&at)?.strip_suffix(".json")).collect();
+        l.sort_unstable();
+        l.iter().position(|n| Some(*n) == name.as_str().map(bare)).map(|i| i as u8)
+    };
+    Some(match bare(m["type"].as_str().unwrap_or("")) {
+        "set_count" => Change::Count(m["add"] == true, count(&m["count"])),
+        "apply_bonus" => {
+            let p = &m["parameters"];
+            match bare(m["formula"].as_str().unwrap_or("")) {
+                "ore_drops" => Change::Ores,
+                "uniform_bonus_count" => Change::More(p["bonusMultiplier"].as_u64().or(p["bonus_multiplier"].as_u64()).unwrap_or(1) as u8),
+                "binomial_with_bonus_count" => Change::Crops(p["extra"].as_u64()? as u8, p["probability"].as_f64()? as f32),
+                f => {
+                    eprintln!("loot: unknown bonus {f}");
+                    return None;
+                }
+            }
+        }
+        "enchanted_count_increase" => Change::Looting(count(&m["count"]), m["limit"].as_u64().unwrap_or(0) as u8),
+        "limit_count" => Change::Limit(m["limit"]["min"].as_u64().unwrap_or(0) as u8, m["limit"]["max"].as_u64().unwrap_or(64) as u8),
+        "explosion_decay" => Change::Decay,
+        "furnace_smelt" => Change::Smelt,
+        "set_damage" => {
+            let d = &m["damage"];
+            if d.is_object() { Change::Left(float(&d["min"], 0.0), float(&d["max"], 1.0)) } else { Change::Left(float(d, 1.0), float(d, 1.0)) }
+        }
+        "enchant_randomly" => Change::Enchant(options(data, &m["options"])),
+        "enchant_with_levels" => Change::Levels(count(&m["levels"]), options(data, &m["options"])),
+        "set_enchantments" => Change::Set(m["enchantments"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((*options(data, &Value::String(k.clone())).first()?, v.as_f64().or(v["value"].as_f64()).unwrap_or(1.0) as u8))).collect()),
+        "set_potion" => Change::Potion(bare(m["id"].as_str()?).into()),
+        "set_stew_effect" => Change::Stew(m["effects"].as_array()?.iter().filter_map(|e| {
+            let d = &e["duration"];
+            let (a, b) = if d.is_object() { (float(&d["min"], 1.0), float(&d["max"], 1.0)) } else { (float(d, 1.0), float(d, 1.0)) };
+            Some((horizon_vita_core::wares::effect(bare(e["type"].as_str()?))?, a, b))
+        }).collect()),
+        "set_ominous_bottle_amplifier" => {
+            let d = &m["amplifier"];
+            if d.is_object() { Change::Ominous(float(&d["min"], 0.0), float(&d["max"], 0.0)) } else { Change::Ominous(float(d, 0.0), float(d, 0.0)) }
+        }
+        "set_instrument" => {
+            let all = data.listed("instrument", m["options"].as_str()?.trim_start_matches('#'));
+            Change::Horn(all.iter().filter_map(|n| place("instrument", &Value::String(n.clone()))).collect())
+        }
+        "exploration_map" => {
+            let to = m["destination"].as_str().unwrap_or("#on_treasure_maps");
+            let small = |k: &str, or: u64| m[k].as_u64().unwrap_or(or).min(255) as u8;
+            Change::Chart(Chart {
+                to: if let Some(tag) = to.strip_prefix('#') { data.listed("worldgen/structure", tag) } else { vec![bare(to).into()] },
+                kind: bare(m["decoration"].as_str().unwrap_or("mansion")).into(),
+                zoom: small("zoom", 2),
+                fresh: m["skip_existing_chunks"] != false,
+                radius: small("search_radius", 50),
+            })
+        }
+        "set_random_dyes" => Change::Dyes(count(&m["number_of_dyes"]["inputs"][1])),
+        "set_random_potion" => {
+            let all = data.listed("potion", m["options"].as_str()?.trim_start_matches('#'));
+            Change::Potions(all.iter().map(|n| horizon_vita_core::wares::potion(n)).filter(|p| *p > 0).collect())
+        }
+        "set_components" => {
+            let t = &m["components"]["minecraft:trim"];
+            Change::Trim(place("trim_material", &t["material"])?, place("trim_pattern", &t["pattern"])?)
+        }
+        // What a block keeps of itself is the simulation's: `Sim::spoils`. A map's name goes by its mark.
+        "copy_components" | "copy_state" | "filtered" | "set_name" => return None,
+        f => {
+            eprintln!("loot: unknown change {f}");
+            return None;
+        }
+    })
 }
 fn count(v: &Value) -> Count {
     // Some are below nothing at times, so that often nothing comes.
@@ -188,24 +275,14 @@ fn entry(data: &Data, v: &Value, after: &[Value]) -> Option<Entry> {
     }
     match bare(v["type"].as_str()?) {
         "item" => {
-            let (mut counts, mut smelts) = (Vec::new(), false);
             let list = listed(&v["modifier"]).into_iter().chain(after.iter().cloned());
-            for m in list {
-                let when = condition(&m["condition"]);
-                match bare(m["type"].as_str().unwrap_or("")) {
-                    "set_count" if when != When::Never => counts.push((when, m["add"] == true, count(&m["count"]))),
-                    "apply_bonus" if m["formula"].as_str().is_some_and(|f| f.ends_with("binomial_with_bonus_count")) => {
-                        let p = &m["parameters"];
-                        counts.push((when, true, Count::Tries(p["extra"].as_u64()? as u8, p["probability"].as_f64()? as f32)));
-                    }
-                    "furnace_smelt" => smelts = true,
-                    _ => {}
-                }
-            }
-            Some(Entry::Item { name: bare(v["name"].as_str()?).into(), when, counts, smelts })
+            let changes = list.filter_map(|m| Some((condition(&m["condition"]), change(data, &m)?))).filter(|c| c.0 != When::Never).collect();
+            Some(Entry::Item { name: bare(v["name"].as_str()?).into(), when, changes })
         }
         "empty" => Some(Entry::Nothing),
         "alternatives" => Some(Entry::First(when, v["children"].as_array()?.iter().filter_map(|c| entry(data, c, after)).collect())),
+        // What is in a box or a pot is the simulation's, too.
+        "dynamic" => None,
         "loot_table" => {
             let inner = match v["value"].as_str() {
                 Some(name) => data.json(&format!("data/minecraft/loot_table/{}.json", bare(name))),
@@ -220,39 +297,119 @@ fn pools(data: &Data, table: &Value) -> Vec<Pool> {
     let all = table["pools"].as_array().into_iter().flatten().map(|p| (p, listed(&p["modifier"]))).map(|(p, after)| Pool {
         when: condition(&p["condition"]),
         rolls: count(&p["rolls"]),
-        entries: p["entries"].as_array().into_iter().flatten().filter_map(|e| Some((e["weight"].as_u64().unwrap_or(1).min(9999) as u16, entry(data, e, &after)?))).collect(),
+        entries: p["entries"].as_array().into_iter().flatten().filter_map(|e| Some((e["weight"].as_u64().unwrap_or(1).min(9999) as u16, e["quality"].as_i64().unwrap_or(0) as i8, entry(data, e, &after)?))).collect(),
     });
     all.filter(|p| p.when != When::Never && !p.entries.is_empty()).collect()
 }
-/// What lies in the chests of the game's buildings, by the tables' names.
+/// All tables that belong to no block and no mob, by their names: chests, fishing, gifts, shearing and the rest.
 pub fn chests(data: &Data) -> Vec<(String, Vec<Pool>)> {
-    let names = data.0.names().filter_map(|n| n.strip_prefix("data/minecraft/loot_table/")?.strip_suffix(".json")).filter(|n| n.starts_with("chests/"));
+    let names = data.0.names().filter_map(|n| n.strip_prefix("data/minecraft/loot_table/")?.strip_suffix(".json")).filter(|n| !n.starts_with("blocks/") && (!n.starts_with("entities/") || n.matches('/').count() > 1));
     names.map(|n| (n.to_string(), pools(data, &data.json(&format!("data/minecraft/loot_table/{n}.json"))))).filter(|t| !t.1.is_empty()).collect()
 }
 pub fn spoils(data: &Data, mob: &str) -> Vec<Pool> {
     pools(data, &data.json(&format!("data/minecraft/loot_table/entities/{mob}.json")))
 }
 
-pub fn facts(data: &Data, blocks: &[String]) -> Result<Vec<Fact>, String> {
-    let known = hardness(data.0)?;
+/// `blocks`: all of them, each with its hardness, how well it stands a blast and whether it needs the right tool.
+pub fn facts(data: &Data, blocks: &[(String, [f32; 2], bool)]) -> Vec<Fact> {
     let tools: Vec<(Tool, HashSet<String>)> = [(Tool::Pickaxe, "pickaxe"), (Tool::Axe, "axe"), (Tool::Shovel, "shovel"), (Tool::Hoe, "hoe")].map(|(t, n)| (t, data.tagged("block", &format!("mineable/{n}")))).into();
     let tiers: Vec<HashSet<String>> = ["stone", "iron", "diamond"].map(|t| data.tagged("block", &format!("needs_{t}_tool"))).into();
-    Ok(blocks
+    blocks
         .iter()
-        .map(|name| {
-            let (hardness, needs_tool) = known.get(name).copied().filter(|k| k.0 != 0.0 || !name.contains("copper") || name.contains("torch")).unwrap_or_else(|| by_kind(name));
+        .map(|(name, hardness, needs_tool)| {
             // What hangs on a wall leaves what stands on the floor does.
-            let table = name.replace("wall_torch", "torch");
+            let own = |n: &str| format!("data/minecraft/loot_table/blocks/{n}.json");
+            let table = if data.0.names().any(|n| n == own(name)) { own(name) } else { own(&name.replace("wall_", "")) };
             Fact {
                 name: name.clone(),
-                hardness,
-                needs_tool,
+                hardness: hardness[0],
+                resists: hardness[1],
+                needs_tool: *needs_tool,
                 tool: tools.iter().find(|t| t.1.contains(name)).map_or(0, |t| t.0 as u8),
                 tier: tiers.iter().rposition(|t| t.contains(name)).map_or(0, |i| i as u8 + 1),
-                loot: pools(data, &data.json(&format!("data/minecraft/loot_table/blocks/{table}.json"))),
+                loot: pools(data, &data.json(&table)),
             }
         })
-        .collect())
+        .collect()
+}
+
+/// The game's written data ("stringified" NBT) as a value.
+fn snbt(s: &str) -> Option<Value> {
+    fn word<'a>(s: &mut &'a str) -> Option<&'a str> {
+        *s = s.trim_start();
+        let quote = s.chars().next()?;
+        if matches!(quote, '"' | '\'') {
+            let end = s[1..].find(quote)? + 1;
+            let w = &s[1..end];
+            *s = &s[end + 1..];
+            return Some(w);
+        }
+        let end = s.find(|c: char| matches!(c, ',' | ':' | '}' | ']')).unwrap_or(s.len());
+        let w = s[..end].trim();
+        *s = &s[end..];
+        Some(w)
+    }
+    fn next(s: &mut &str, c: char) -> bool {
+        *s = s.trim_start();
+        s.starts_with(c) && {
+            *s = &s[1..];
+            true
+        }
+    }
+    fn value(s: &mut &str) -> Option<Value> {
+        if next(s, '{') {
+            let mut map = serde_json::Map::new();
+            while !next(s, '}') {
+                let k = word(s)?.to_string();
+                next(s, ':').then_some(())?;
+                map.insert(k, value(s)?);
+                next(s, ',');
+            }
+            return Some(Value::Object(map));
+        }
+        if next(s, '[') {
+            let mut list = Vec::new();
+            while !next(s, ']') {
+                list.push(value(s)?);
+                next(s, ',');
+            }
+            return Some(Value::Array(list));
+        }
+        let text = s.trim_start().starts_with(['"', '\'']);
+        let w = word(s)?;
+        Some(match w.trim_end_matches(['b', 's', 'L', 'f', 'd']).parse::<f64>() {
+            Ok(n) if !text => n.into(),
+            _ => w.into(),
+        })
+    }
+    value(&mut &*s)
+}
+/// An item with what is written on it after a bar, as `extra::parse` reads it.
+fn worded(v: &Value) -> String {
+    let name = bare(v["id"].as_str().unwrap_or(""));
+    let c = |k: &str| &v["components"][format!("minecraft:{k}")];
+    let mut more = Vec::new();
+    let text = |v: &Value| v.as_str().map(|s| bare(s).to_string());
+    more.extend(text(&c("potion_contents")["potion"]).map(|p| format!("p={p}")));
+    more.extend(c("stored_enchantments").as_object().map(|o| format!("e={}", o.iter().map(|(k, l)| format!("{}:{}", bare(k), l.as_f64().unwrap_or(1.0))).collect::<Vec<_>>().join(","))));
+    more.extend(c("suspicious_stew_effects").as_array().map(|l| format!("f={}", l.iter().map(|e| format!("{}:{}:0", bare(e["id"].as_str().unwrap_or("")), e["duration"].as_f64().unwrap_or(160.0))).collect::<Vec<_>>().join(","))));
+    more.extend(text(c("painting/variant")).map(|p| format!("q={p}")));
+    more.extend(text(c("instrument")).map(|p| format!("h={p}")));
+    more.extend(c("ominous_bottle_amplifier").as_f64().map(|n| format!("k={}:0", n + 1.0)));
+    more.extend(c("fireworks")["flight_duration"].as_f64().map(|n| format!("l={n}")));
+    more.extend(c("banner_patterns").as_array().map(|l| {
+        let color = |v: &Value| horizon_vita_core::looks::COLORS.iter().position(|c| v == c).unwrap_or(0);
+        format!("n=Ominous%20Banner;y={}", l.iter().map(|p| format!("{}:{}", bare(p["pattern"].as_str().unwrap_or("")), color(&p["color"]))).collect::<Vec<_>>().join(","))
+    }));
+    if more.is_empty() { name.into() } else { format!("{name}|{}", more.join(";")) }
+}
+/// The tabs of the creative inventory with all that is in them, as `pack::Pack::tabs` has them. What only those who
+/// write commands use is left out.
+pub fn tabs(all: &Value) -> Vec<(String, String, Vec<String>)> {
+    let name = |v: &Value| bare(v["id"].as_str().unwrap_or("")).to_string();
+    let item = |s: &Value| Some(worded(&snbt(s.as_str()?)?));
+    let shown = all["tabs"].as_array().into_iter().flatten().filter(|t| matches!(t["type"].as_str(), Some("CATEGORY" | "SEARCH")) && t["id"] != "minecraft:op_blocks");
+    shown.map(|t| (t["title"].as_str().unwrap_or("").to_string(), t["icon"].as_str().and_then(snbt).map_or(String::new(), |v| name(&v)), t["items"].as_array().into_iter().flatten().filter_map(item).collect())).collect()
 }
 
 #[derive(Default)]
@@ -288,6 +445,8 @@ pub fn cookbook(data: &Data, known: &[String]) -> Cookbook {
         let result = &v["result"];
         let Some(makes) = result["id"].as_str().or_else(|| result.as_str()).map(|s| bare(s).to_string()).filter(|m| place.contains_key(m.as_str())) else { continue };
         let count = result["count"].as_u64().unwrap_or(1) as u8;
+        // A stew says what it does.
+        let makes = if result["components"].is_object() { worded(result) } else { makes };
         let cooks = |kind, ticks| (kind, v["cookingtime"].as_u64().unwrap_or(ticks) as u16);
         let kind = match bare(v["type"].as_str().unwrap_or("")) {
             "crafting_shaped" => {
@@ -317,16 +476,16 @@ pub fn cookbook(data: &Data, known: &[String]) -> Cookbook {
         }
     }
     // What one looks for is found where the creative list has it.
-    out.recipes.sort_by_key(|r| place[r.makes.as_str()]);
-    out.cooking.sort_by_key(|r| place[r.makes.as_str()]);
+    let at = |n: &str| place[n.split('|').next().unwrap_or(n)];
+    out.recipes.sort_by_key(|r| at(&r.makes));
+    out.cooking.sort_by_key(|r| at(&r.makes));
     let mut list: Vec<(Vec<String>, u16)> = sets.into_iter().collect();
     list.sort_by_key(|s| s.1);
     out.sets = list.into_iter().map(|s| s.0).collect();
     out
 }
 
-/// `trade_set`, `villager_trade`: what villagers and the wandering trader offer. Enchantments are not there yet: gear
-/// comes without, and what is nothing without one, or needs a map or a potion of its own, is left out.
+/// `trade_set`, `villager_trade`: what villagers and the wandering trader offer.
 pub fn bargains(data: &Data, jar: &Zip) -> (Vec<Bargain>, Vec<(u8, u8, u8)>) {
     let (mut all, mut counts) = (Vec::new(), Vec::new());
     let mut sets: Vec<&str> = jar.names().filter_map(|n| n.strip_prefix("data/minecraft/trade_set/")?.strip_suffix(".json")).collect();
@@ -348,20 +507,12 @@ pub fn bargains(data: &Data, jar: &Zip) -> (Vec<Bargain>, Vec<(u8, u8, u8)>) {
         for name in names {
             let t = data.json(&format!("data/minecraft/villager_trade/{name}.json"));
             let stack = |v: &Value| (bare(v["id"].as_str().unwrap_or("")).to_string(), v["count"].as_u64().unwrap_or(1).clamp(1, 64) as u8);
-            let (mut wants, mut gives) = (stack(&t["wants"]), stack(&t["gives"]));
-            if matches!(gives.0.as_str(), "enchanted_book" | "filled_map" | "tipped_arrow" | "potion") || gives.0.ends_with("_map") || t["given_item_modifier"]["type"] == "minecraft:set_potion" {
-                continue;
-            }
-            if wants.0 == "potion" {
-                wants.0 = "water_bottle".into();
-            }
-            if gives.0 == "suspicious_stew" {
-                gives.0 = "mushroom_stew".into();
-            }
+            let (wants, gives) = (stack(&t["wants"]), stack(&t["gives"]));
+            let changes: Vec<_> = listed(&t["given_item_modifier"]).iter().filter_map(|m| Some((condition(&m["condition"]), change(data, m)?))).collect();
             let homes = t["merchant_predicate"]["predicate"]["minecraft:predicates"]["minecraft:villager/variant"].as_array().map_or(0, |a| a.iter().filter_map(|v| TYPES.iter().position(|t| Some(*t) == v.as_str().map(bare))).fold(0, |b, i| b | 1 << i));
             let small = |k: &str, usual: u64| t[k].as_u64().unwrap_or(usual).min(255) as u8;
             let also = t["additional_wants"].is_object().then(|| stack(&t["additional_wants"]));
-            all.push(Bargain { who, level, homes, wants, also, gives, uses: small("max_uses", 4), worth: small("xp", 1), discount: t["reputation_discount"].as_f64().unwrap_or(0.0) as f32 });
+            all.push(Bargain { who, level, homes, wants, also, gives, uses: small("max_uses", 4), worth: small("xp", 1), discount: t["reputation_discount"].as_f64().unwrap_or(0.0) as f32, changes });
         }
     }
     (all, counts)

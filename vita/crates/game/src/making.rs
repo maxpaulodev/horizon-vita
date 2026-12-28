@@ -7,6 +7,7 @@ use horizon_vita_core::blocks::Blocks;
 use horizon_vita_core::finish::Finisher;
 use horizon_vita_core::format::Column;
 use horizon_vita_core::rules::Rules;
+use horizon_vita_core::sim::{Answer, Quest};
 use horizon_vita_land::{Ground, Land, Maker, Source, tables};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -32,6 +33,8 @@ enum Job {
     /// Blocks of a column that was finished before and let go since.
     Again(At, Box<Ground>),
     Light([Arc<Column>; 9]),
+    /// Where the nearest of some structure stands.
+    Seek(Quest),
 }
 enum Done {
     Open,
@@ -40,6 +43,7 @@ enum Done {
     Furnish(At, Nine, Vec<Column>),
     Again(At, Box<Ground>, Column),
     Light(Column),
+    Found(Quest, Answer),
 }
 #[derive(Default)]
 struct Queue {
@@ -82,6 +86,8 @@ pub struct Making {
     /// The same since the start, for the benchmark: grounds made, and the seconds for ground, furnishing and light.
     pub grounds_made: usize,
     pub seconds: [f32; 3],
+    /// Answers nobody has taken yet.
+    pub found: Vec<(Quest, Answer)>,
 }
 
 /// One on each core a game may use: the third fills what the game itself leaves of the first.
@@ -151,6 +157,7 @@ impl Making {
             spent: [0.0; 3],
             grounds_made: 0,
             seconds: [0.0; 3],
+            found: Vec::new(),
         })
     }
 
@@ -164,6 +171,15 @@ impl Making {
         let here: Vec<[usize; 6]> = self.grounds.values().filter_map(|g| if let Stage::Here(g) = g { Some(g.bytes()) } else { None }).collect();
         let sum: Vec<usize> = (0..6).map(|i| here.iter().map(|b| b[i]).sum::<usize>() / here.len().max(1)).collect();
         format!("{} grounds of {sum:?} bytes, {} finished, {} under way", self.grounds.len(), self.finished.len(), self.under_way)
+    }
+    /// Has one of the makers look for a structure; `false` while they are not ready.
+    pub fn seek(&mut self, q: Quest) -> Option<Quest> {
+        if !self.open {
+            return Some(q);
+        }
+        self.queue.jobs.lock().unwrap().push_front(Job::Seek(q));
+        self.queue.wake.notify_one();
+        None
     }
     /// Takes what is done and hands out more. `beyond` tells how far a place, seen from
     /// the center, lies outside what is ever wanted. `wanted` are the places to make, nearest first, asked for only when
@@ -187,6 +203,11 @@ impl Making {
                     continue;
                 }
                 Done::Failed(e) => return Err(e),
+                // It was not among the work that is counted.
+                Done::Found(q, a) => {
+                    self.found.push((q, a));
+                    continue;
+                }
                 Done::Ground(at, g) => {
                     self.grounds.insert(at, Stage::Here(g));
                     self.spent[0] += seconds;
@@ -352,6 +373,10 @@ fn work(queue: &Queue, send: &Sender<(Done, f32)>, mut maker: Maker, optics: &[(
             Job::Again(at, g) => {
                 let c = maker.column(&g);
                 Done::Again(at, g, c)
+            }
+            Job::Seek(q) => {
+                let a = maker.seek(&q.what, q.from, q.radius, &q.known, q.scale);
+                Done::Found(q, a)
             }
             Job::Light(nine) => Done::Light(finisher.finish(std::array::from_fn(|i| &*nine[i]), optics)),
         };

@@ -129,6 +129,8 @@ pub struct Info {
     /// The name without its properties.
     pub block: &'static str,
     pub hardness: f32,
+    /// How well it stands an explosion, where the game's own facts say so.
+    pub resists: Option<f32>,
     pub tool: Tool,
     /// Drops nothing, and mines slowly, without its tool.
     pub needs_tool: bool,
@@ -364,6 +366,7 @@ impl Blocks {
         let named = |n: &str| best.get(n).map_or(0, |b| b.1);
         let (dirt, grass) = (named("dirt"), named("grass_block"));
         let by_block = best.iter().map(|b| (*b.0, b.1.1)).collect();
+        crate::items::acquaint(&info);
         let mut all = Self { shows, lives, info, names: states.iter().map(|s| s.name.clone()).collect(), kin, by_block, items, water: [0; 9], lava: [0; 9], dirt, grass, whole };
         for lava in [false, true] {
             let name = if lava { "lava" } else { "water" };
@@ -415,14 +418,18 @@ impl Blocks {
         let kept = pairs(properties).filter(|p| changes.iter().all(|c| c.0 != p.0));
         self.find(block, &mut kept.chain(changes.iter().copied())).or_else(|| self.item(block))
     }
+    /// The state of another block that has all the same properties.
+    pub fn like(&self, id: u16, block: &str) -> Option<u16> {
+        self.find(block, &mut pairs(split(&self.names[id as usize]).1))
+    }
     /// The state a block is shown as in the hand, on the ground and on the screen.
     pub fn shown(&self, item: u16) -> u16 {
         self.shows.get(&item).copied().unwrap_or(item)
     }
     /// What breaking a state gives, by the game's own table; `None` where there is none.
-    pub fn loot(&self, id: u16, shears: bool, r: &mut crate::random::Random) -> Option<Vec<(String, u8)>> {
+    pub fn loot(&self, id: u16, tool: crate::items::Stack, blast: Option<f32>, r: &mut crate::random::Random) -> Option<Vec<crate::loot::Found>> {
         let fact = &crate::pack::pack()?.facts[self.get(id).fact? as usize];
-        Some(crate::loot::roll(&fact.loot, &crate::loot::Case { shears, is: &|k| self.property(id, k) }, r))
+        Some(crate::loot::roll(&fact.loot, &crate::loot::Case { tool, blast, is: &|k| self.property(id, k), ..Default::default() }, r))
     }
 }
 
@@ -463,6 +470,7 @@ impl Info {
         Self {
             block,
             hardness: hard,
+            resists: fact.map(|f| f.0.facts[f.1].resists),
             tool,
             needs_tool,
             tier,
@@ -555,6 +563,22 @@ pub trait World {
     fn top(&self, x: i32, z: i32) -> Option<i32> {
         self.block(x, self.heights().0, z).map(|_| self.heights().1)
     }
+    /// The highest block of a column that a map shows, and how deep the water is there. `none`: what it does not show.
+    fn skyline(&self, x: i32, z: i32, none: &dyn Fn(u16) -> bool) -> Option<(i32, u16, i32)> {
+        let floor = self.heights().0;
+        let mut y = self.top(x, z)? - 1;
+        while y > floor && self.block(x, y, z).is_none_or(|b| none(b)) {
+            y -= 1;
+        }
+        let id = self.block(x, y, z)?;
+        let mut deep = 0;
+        if self.blocks().get(id).fluid {
+            while y - deep > floor && self.info(x, y - deep, z).is_some_and(|i| i.fluid) {
+                deep += 1;
+            }
+        }
+        Some((y, id, deep))
+    }
     /// Which sections of a column have something that grows or withers by itself, the lowest first, a bit each.
     fn lively(&self, _x: i32, _z: i32) -> u64 {
         !0
@@ -578,6 +602,8 @@ pub const SEA: i32 = 63;
 pub trait Land: World {
     fn set(&mut self, x: i32, y: i32, z: i32, id: u16) -> bool;
     fn world(&self) -> &dyn World;
+    /// Mends the light of all that was set since the last time, once a tick.
+    fn lighten(&mut self) {}
     /// Tells whether what changes from here on does so by itself, as plants grow: nobody waits to see that far away.
     fn nature(&mut self, _on: bool) {}
     /// The table of a chest that nobody has opened, which it gives once.
@@ -601,7 +627,7 @@ fn feel(block: &str) -> Feel {
         "soul_sand" => Feel { speed: 0.4, ..f },
         "cobweb" => Feel { hold: [0.25, 0.05, 0.25], ..f },
         "sweet_berry_bush" => Feel { hold: [0.8, 0.75, 0.8], ..f },
-        "powder_snow" => Feel { hold: [0.9, 1.5, 0.9], ..f },
+        "powder_snow" => Feel { hold: crate::player::POWDER, ..f },
         _ if block.ends_with("_bed") => Feel { bounce: 0.66, ..f },
         _ => f,
     }
@@ -697,6 +723,25 @@ pub fn point(w: &dyn World, from: [f64; 3], dir: [f64; 3], reach: f64, wet: bool
     })
 }
 
+/// `ServerExplosion.getSeenPercent`: how much of a body standing at `feet` can be seen from there.
+pub fn exposure(w: &dyn World, from: [f64; 3], feet: [f64; 3], [wide, high]: [f32; 2]) -> f32 {
+    let size = [wide as f64, high as f64, wide as f64];
+    let step = size.map(|s| 1.0 / (s * 2.0 + 1.0));
+    let off = step.map(|s| (1.0 - (1.0 / s).floor() * s) / 2.0);
+    let along = |i: usize| (0..).map(move |n| n as f64 * step[i]).take_while(|&t| t <= 1.0);
+    let low = [feet[0] - size[0] / 2.0, feet[1], feet[2] - size[2] / 2.0];
+    let (mut seen, mut all) = (0, 0);
+    for x in along(0) {
+        for y in along(1) {
+            for z in along(2) {
+                let p = [low[0] + size[0] * x + off[0], low[1] + size[1] * y, low[2] + size[2] * z + off[2]];
+                seen += clear(w, p, from) as i32;
+                all += 1;
+            }
+        }
+    }
+    seen as f32 / all.max(1) as f32
+}
 /// Whether nothing solid stands between two points.
 pub fn clear(w: &dyn World, a: [f64; 3], b: [f64; 3]) -> bool {
     let d: [f64; 3] = std::array::from_fn(|i| b[i] - a[i]);
@@ -878,7 +923,7 @@ pub mod tests {
     #[test]
     fn what_mining_gives() {
         let b = Blocks::new(&states());
-        let of = |n: &str| b.info[b.get(b.state(n).unwrap()).loot as usize].block.clone();
+        let of = |n: &str| b.info[b.get(b.state(n).unwrap()).loot as usize].block;
         assert_eq!((of("stone"), of("grass_block"), of("sand")), ("cobblestone".into(), "dirt".into(), "sand".into()));
     }
 }

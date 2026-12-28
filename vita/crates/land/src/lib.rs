@@ -188,6 +188,19 @@ impl Maker {
         self.worker.generate_proto(ChunkPos::new(x, z)).map(Ground).map_err(|e| e.to_string())
     }
     /// Ores, trees, plants and buildings for the middle of nine chunks, z first; some reach into its neighbours.
+    /// The nearest of these structures (`ChunkGenerator.findNearestMapStructure`), but for those in the chunks `known`;
+    /// and for a map of such a scale which of its places are water (`MapItem.renderBiomePreviewMap`).
+    pub fn seek(&mut self, what: &[String], from: [i32; 3], radius: i32, known: &[[i32; 2]], scale: Option<u8>) -> horizon_vita_core::sim::Answer {
+        let names: Vec<String> = what.iter().map(|n| format!("minecraft:{n}")).collect();
+        let (_, at) = self.worker.locate_skipping(&names, from, radius, &|_, c| known.contains(&[c.x, c.z]))?;
+        let wet = scale.map_or_else(Vec::new, |s| {
+            let places: Vec<[i32; 3]> = horizon_vita_core::sim::chart_places(at, s).collect();
+            // `#water_on_map_outlines`.
+            let water = |n: &str| n.contains("ocean") || matches!(bare(n), "river" | "frozen_river" | "swamp" | "mangrove_swamp");
+            self.worker.noise_biomes(&places).into_iter().map(|b| b.is_some_and(|b| water(&b))).collect()
+        });
+        Some((at, wet))
+    }
     pub fn furnish(&mut self, nine: [Ground; 9]) -> [Ground; 9] {
         let mut nine = nine.map(|g| g.0);
         // What one chunk cannot have is no reason to go without the rest.

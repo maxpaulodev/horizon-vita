@@ -1,7 +1,9 @@
 //! Items: every block of the world file, and everything that is no block. Of the latter the player's own game gives the
 //! names and pictures; what they do is told by their names here.
 use crate::blocks::{Blocks, Info, Tool};
+use crate::extra::{Extra, More};
 use crate::mobs::Species;
+use crate::wares::{self, Ware};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -46,6 +48,45 @@ pub struct Item {
     pub food: Option<(u8, f32)>,
     /// Place, points and toughness.
     pub armor: Option<(usize, u8, f32)>,
+    /// The points of what animals wear.
+    pub guards: Option<f32>,
+    /// How much of a blow's push it takes away.
+    pub firm: f32,
+    /// What it sounds like when put on.
+    pub dress: String,
+    /// How well it takes enchantments, which it can have, and which a table gives it.
+    pub enchantable: u8,
+    pub takes: Vec<u8>,
+    pub usual: Vec<u8>,
+    /// Common, uncommon, rare, epic.
+    pub rarity: u8,
+    /// Can be eaten by those who are full.
+    pub always: bool,
+    /// Ticks it takes to eat or drink it; 0 for what is neither.
+    pub eats: i32,
+    pub drinks: bool,
+    /// What eating it brings: how often, and which effects, for so long and so strong.
+    pub brings: Vec<(f32, Vec<(u8, i32, u8)>)>,
+    /// The effect it ends, or `all`.
+    pub cures: String,
+    /// It throws whoever eats it about.
+    pub jumps: bool,
+    /// What is left of it once used.
+    pub leaves: String,
+    /// Ticks until the next can be used.
+    pub wait: i32,
+    pub fuel: i32,
+    /// What an anvil mends it with.
+    pub mends: Vec<String>,
+    /// The wear of a blow with it.
+    pub hits: u16,
+    /// The music on it, how many ticks that lasts, and what a comparator makes of it.
+    pub disc: Option<(String, i32, u8)>,
+    /// The trim it is a material for, 1 and its place.
+    pub trims: u8,
+    /// The patterns a loom gets by it.
+    pub layers: Vec<u8>,
+    pub fireproof: bool,
 }
 
 /// Hunger and the saturation that comes with it, as `Foods` has them.
@@ -84,6 +125,20 @@ const PLATES: [Plate; 8] = [
     ("netherite", [3, 8, 6, 3], 37, 3.0),
 ];
 
+/// Putting on armor (`ArmorMaterials`).
+fn dress(item: &str) -> &'static str {
+    match item.split('_').next().unwrap_or("") {
+        "leather" => "item.armor.equip_leather",
+        "chainmail" => "item.armor.equip_chain",
+        "iron" => "item.armor.equip_iron",
+        "golden" => "item.armor.equip_gold",
+        "diamond" => "item.armor.equip_diamond",
+        "netherite" => "item.armor.equip_netherite",
+        "turtle" => "item.armor.equip_turtle",
+        "copper" => "item.armor.equip_copper",
+        _ => "item.armor.equip_generic",
+    }
+}
 impl Item {
     fn new(name: &str) -> Self {
         let mut i = Item { name: name.into(), most: 64, speed: 1.0, damage: 1.0, pause: 5.0, ..Default::default() };
@@ -123,6 +178,50 @@ impl Item {
         if single.iter().any(|s| name.contains(s)) || matches!(name, "bundle" | "saddle" | "enchanted_book" | "writable_book" | "spyglass" | "shield" | "mace" | "brush" | "totem_of_undying") {
             i.most = 1;
         }
+        if i.food.is_some() {
+            i.eats = 32;
+        }
+        i.fuel = fuel_by_name(name);
+        i.dress = dress(name).into();
+        i.hits = matches!(i.tool, Tool::Pickaxe | Tool::Axe | Tool::Shovel | Tool::Hoe) as u16 * 2 + (i.tool == Tool::Sword) as u16;
+        i
+    }
+    /// The same by what the game itself says of it.
+    fn known(name: &str, w: &Ware) -> Self {
+        let mut i = Item::new(name);
+        i.most = w.number("m").unwrap_or(64);
+        i.lasts = w.number("d").unwrap_or(0);
+        i.rarity = w.number("r").unwrap_or(0);
+        let part = |k: &str, at: usize| w.get(k).and_then(|v| v.split(',').nth(at)).unwrap_or("");
+        let number = |k: &str, at: usize| part(k, at).parse::<f32>().unwrap_or(0.0);
+        i.food = w.get("f").map(|_| (number("f", 0) as u8, number("f", 1)));
+        i.always = number("f", 2) > 0.0;
+        (i.eats, i.drinks) = (number("c", 0) as i32, part("c", 1) == "drink");
+        i.brings = w.get("fx").into_iter().filter_map(|v| v.split_once('/')).map(|(chance, all)| {
+            let one = |e: &str| {
+                let mut p = e.split(':');
+                Some((wares::effect(p.next()?)?, p.next()?.parse().ok()?, p.next()?.parse().ok()?))
+            };
+            (chance.parse().unwrap_or(1.0), all.split(',').filter_map(one).collect())
+        }).collect();
+        i.cures = part("cure", 0).into();
+        i.jumps = w.get("jump").is_some();
+        i.leaves = part("b", 0).into();
+        i.wait = w.number("w").unwrap_or(0);
+        i.damage = w.number("a").unwrap_or(1.0);
+        i.pause = w.number("s").unwrap_or(5.0);
+        i.armor = ["head", "chest", "legs", "feet"].iter().position(|s| *s == part("q", 0)).map(|at| (at, number("q", 1) as u8, number("q", 2)));
+        i.guards = (part("q", 0) == "body").then(|| number("q", 1));
+        (i.firm, i.dress) = (number("q", 3), part("q", 4).into());
+        i.hits = w.number("h").unwrap_or(0);
+        i.enchantable = w.number("e").unwrap_or(0);
+        (i.takes, i.usual) = (w.places("n"), w.places("o"));
+        i.fuel = w.number("u").unwrap_or(0);
+        i.mends = w.list("x").iter().map(|n| n.to_string()).collect();
+        i.disc = w.get("j").map(|_| (part("j", 0).into(), number("j", 1) as i32, number("j", 2) as u8));
+        i.trims = w.get("t").and_then(|t| wares::lists().materials.iter().position(|m| m == t)).map_or(0, |i| i as u8 + 1);
+        i.layers = w.list("y").iter().filter_map(|n| wares::lists().patterns.iter().position(|p| p == n)).map(|i| i as u8).collect();
+        i.fireproof = w.get("z").is_some();
         i
     }
 }
@@ -130,6 +229,8 @@ impl Item {
 struct Table {
     list: Vec<Item>,
     names: HashMap<String, u16>,
+    /// Those that are blocks, where the game tells of them.
+    others: HashMap<String, Item>,
 }
 fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
@@ -138,8 +239,30 @@ fn table() -> &'static Table {
             Some(p) => p.items.iter().map(|i| i.0.clone()).collect(),
             None => OWN.iter().map(|n| n.to_string()).chain(Species::ALL.iter().filter(|s| s.own()).map(|s| format!("{}_spawn_egg", s.name()))).collect(),
         };
-        Table { list: names.iter().map(|n| Item::new(n)).collect(), names: names.into_iter().enumerate().map(|(i, n)| (n, i as u16)).collect() }
+        let known = &wares::book().items;
+        let list: Vec<Item> = names.iter().map(|n| known.get(n).map_or_else(|| Item::new(n), |w| Item::known(n, w))).collect();
+        let names: HashMap<String, u16> = names.into_iter().enumerate().map(|(i, n)| (n, i as u16)).collect();
+        let others = known.iter().filter(|k| !names.contains_key(k.0)).map(|(n, w)| (n.clone(), Item::known(n, w))).collect();
+        Table { list, names, others }
     })
+}
+/// By the state's number, which item a block is. It is asked for often, so it is laid out once.
+static BLOCKS: OnceLock<Vec<Option<&'static Item>>> = OnceLock::new();
+/// Has the items of these blocks looked up; without the game's own list there is nothing to know.
+pub(crate) fn acquaint(info: &[Info]) {
+    if !wares::book().items.is_empty() {
+        BLOCKS.get_or_init(|| info.iter().map(|i| table().others.get(&*i.block)).collect());
+    }
+}
+/// All that is known of an item.
+pub fn item(item: u16) -> Option<&'static Item> {
+    match Thing::of(item) {
+        Some(t) => Some(t.item()),
+        None => BLOCKS.get()?.get(item as usize).copied().flatten(),
+    }
+}
+pub fn named(name: &str) -> Option<&'static Item> {
+    Thing::named(name).map(Thing::item).or_else(|| table().others.get(name))
 }
 
 /// An item that is no block.
@@ -174,21 +297,33 @@ impl Thing {
     }
 }
 /// How many of an item go on one place.
-pub fn most(item: u16) -> u8 {
-    Thing::of(item).map_or(64, |t| t.item().most)
+pub fn most(id: u16) -> u8 {
+    item(id).map_or(64, |i| i.most)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub struct Stack {
     /// A block's state, or [`THINGS`] and up. A count of 0 is an empty slot.
     pub item: u16,
     pub count: u8,
     /// Uses it has had.
     pub worn: u16,
+    /// Whatever else it is.
+    pub more: More,
 }
 impl Stack {
     pub fn new(item: u16, count: u8) -> Self {
-        Self { item, count, worn: 0 }
+        Self { item, count, ..Default::default() }
+    }
+    /// The same with something about it changed.
+    pub fn with(mut self, change: impl FnOnce(&mut Extra)) -> Self {
+        let mut e = (*self.more.get()).clone();
+        change(&mut e);
+        self.more = More::of(e);
+        self
+    }
+    pub fn info(&self) -> Option<&'static Item> {
+        if self.empty() { None } else { item(self.item) }
     }
     pub fn empty(&self) -> bool {
         self.count == 0
@@ -201,7 +336,7 @@ impl Stack {
     }
     /// Whether both can lie on one place.
     pub fn like(&self, o: &Stack) -> bool {
-        !self.empty() && !o.empty() && self.item == o.item && self.worn == o.worn
+        !self.empty() && !o.empty() && self.item == o.item && self.worn == o.worn && self.more == o.more
     }
     /// Takes up to `n` off.
     pub fn take(&mut self, n: u8) -> Stack {
@@ -213,12 +348,23 @@ impl Stack {
         }
         out
     }
+    /// What it is called in the game's files, block or not.
+    pub fn name_of(&self, blocks: &Blocks) -> String {
+        if self.empty() { String::new() } else { name(blocks, self.item) }
+    }
     /// Puts as much of `o` here as fits.
     pub fn put(&mut self, o: &mut Stack) {
+        self.put_some(o, u8::MAX);
+    }
+    /// The same where no more than `room` may lie.
+    pub fn put_some(&mut self, o: &mut Stack, room: u8) {
         if o.empty() || !(self.empty() || self.like(o)) {
             return;
         }
-        let n = o.count.min(most(o.item).saturating_sub(self.count));
+        let n = o.count.min(most(o.item).min(room).saturating_sub(self.count));
+        if n == 0 {
+            return;
+        }
         *self = Stack { count: self.count + n, ..*o };
         o.take(n);
     }
@@ -246,6 +392,12 @@ pub fn by_name(blocks: &Blocks, name: &str) -> Option<u16> {
 
 /// Ticks a thing burns in a furnace.
 pub fn fuel(name: &str) -> i32 {
+    match wares::book().items.get(name) {
+        Some(w) => w.number("u").unwrap_or(0),
+        None => named(name).map_or_else(|| fuel_by_name(name), |i| i.fuel),
+    }
+}
+fn fuel_by_name(name: &str) -> i32 {
     let wood = ["oak", "spruce", "birch", "jungle", "acacia", "cherry", "mangrove", "bamboo", "poplar"].iter().any(|w| name.contains(w));
     match name {
         "lava_bucket" => 20000,
@@ -277,16 +429,24 @@ pub const SLOTS: usize = 36;
 pub struct Inventory {
     pub slots: [Stack; SLOTS],
     pub armor: [Stack; ARMOR],
+    /// What the other hand holds.
+    pub off: Stack,
     pub held: usize,
+    /// It is the other hand that acts now.
+    pub other: bool,
 }
 impl Default for Inventory {
     fn default() -> Self {
-        Self { slots: [Stack::default(); SLOTS], armor: [Stack::default(); ARMOR], held: 0 }
+        Self { slots: [Stack::default(); SLOTS], armor: [Stack::default(); ARMOR], off: Stack::default(), held: 0, other: false }
     }
 }
 impl Inventory {
+    /// What the acting hand holds.
     pub fn hand(&self) -> Stack {
-        self.slots[self.held]
+        if self.other { self.off } else { self.slots[self.held] }
+    }
+    pub fn hand_mut(&mut self) -> &mut Stack {
+        if self.other { &mut self.off } else { &mut self.slots[self.held] }
     }
     /// Puts a stack in, onto its like first; returns what did not fit.
     pub fn give(&mut self, mut s: Stack) -> Stack {
@@ -314,11 +474,11 @@ impl Inventory {
     }
     /// Uses up one of what is held.
     pub fn spend(&mut self) {
-        self.slots[self.held].take(1);
+        self.hand_mut().take(1);
     }
     /// Wears what is held; true when that broke it.
     pub fn wear(&mut self, by: u16) -> bool {
-        wear(&mut self.slots[self.held], by)
+        wear(self.hand_mut(), by)
     }
     /// Picks an item from the creative list: selects it on the bar if it is there, else replaces what is held.
     pub fn pick(&mut self, item: u16) {
@@ -333,7 +493,7 @@ impl Inventory {
     }
     /// Armour points and toughness.
     pub fn guard(&self) -> (f32, f32) {
-        self.armor.iter().filter_map(|s| s.thing()?.item().armor).fold((0.0, 0.0), |a, p| (a.0 + p.1 as f32, a.1 + p.2))
+        self.armor.iter().filter_map(|s| s.info()?.armor).fold((0.0, 0.0), |a, p| (a.0 + p.1 as f32, a.1 + p.2))
     }
 }
 pub fn wear(s: &mut Stack, by: u16) -> bool {
@@ -355,7 +515,8 @@ pub fn gets(block: &Info, held: Option<Thing>) -> bool {
 }
 /// The share of a block one tick of mining takes away; 1 or more breaks it at once. As Horizon's `mining.rs`:
 /// `Player.getDestroySpeed` and `BlockBehaviour.getDestroyProgress`.
-pub fn mining(block: &Info, held: Option<Thing>, on_ground: bool, under_water: bool) -> f32 {
+/// `keen` is what the enchantment adds to a tool's speed.
+pub fn mining(block: &Info, held: Option<Thing>, on_ground: bool, under_water: bool, keen: f32) -> f32 {
     if block.hardness < 0.0 {
         return 0.0;
     }
@@ -370,6 +531,9 @@ pub fn mining(block: &Info, held: Option<Thing>, on_ground: bool, under_water: b
             Tool::Shears if block.block.ends_with("_wool") => 5.0,
             _ => speed,
         };
+    }
+    if speed > 1.0 {
+        speed += keen;
     }
     if under_water {
         speed *= 0.2;
@@ -391,12 +555,12 @@ mod tests {
         let b = Blocks::new(&crate::blocks::tests::states());
         let of = |n: &str| b.get(b.item(n).unwrap());
         // Its published times: stone by hand 7.5 s, with iron 0.4 s; dirt by hand 0.75 s.
-        assert_eq!(ticks(mining(of("stone"), None, true, false)), 150);
-        assert_eq!(ticks(mining(of("stone"), Thing::named("iron_pickaxe"), true, false)), 8);
-        assert_eq!(ticks(mining(of("dirt"), None, true, false)), 15);
-        assert_eq!(ticks(mining(of("dirt"), None, false, false)), 75);
-        assert_eq!(mining(of("bedrock"), Thing::named("iron_pickaxe"), true, false), 0.0);
-        assert!(mining(of("torch"), None, false, false) >= 1.0);
+        assert_eq!(ticks(mining(of("stone"), None, true, false, 0.0)), 150);
+        assert_eq!(ticks(mining(of("stone"), Thing::named("iron_pickaxe"), true, false, 0.0)), 8);
+        assert_eq!(ticks(mining(of("dirt"), None, true, false, 0.0)), 15);
+        assert_eq!(ticks(mining(of("dirt"), None, false, false, 0.0)), 75);
+        assert_eq!(mining(of("bedrock"), Thing::named("iron_pickaxe"), true, false, 0.0), 0.0);
+        assert!(mining(of("torch"), None, false, false, 0.0) >= 1.0);
     }
     #[test]
     fn stacks_fill_before_new_ones_start() {

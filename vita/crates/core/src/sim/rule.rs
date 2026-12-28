@@ -25,10 +25,12 @@ pub(super) struct Course {
     asleep: HashMap<(i32, i32), (Option<ChunkTicks>, Option<ChunkTicks>)>,
     /// Ticks of a saved game, until their columns are there.
     saved: Vec<(bool, SavedTick)>,
+    /// How many springs of lava new land has had.
+    springs: i32,
 }
 impl Course {
     pub fn new(seed: i64) -> Self {
-        Self { ticks: Ticks::new(seed as i32), dice: LegacyRandom::new(seed), awake: HashMap::new(), asleep: HashMap::new(), saved: Vec::new() }
+        Self { ticks: Ticks::new(seed as i32), dice: LegacyRandom::new(seed), awake: HashMap::new(), asleep: HashMap::new(), saved: Vec::new(), springs: 0 }
     }
 }
 
@@ -66,6 +68,8 @@ impl Sim {
             lying: &self.drops,
             arrows: &self.arrows,
             middle: (p.pos[0].floor() as i32 >> 4, p.pos[2].floor() as i32 >> 4),
+            fittings: &self.fittings,
+            carts: &self.crafts,
             time: self.ticks as i64,
             dark: clock::darkness(time, self.weather.light()) as i32,
             sun: clock::angle(time),
@@ -78,8 +82,24 @@ impl Sim {
         };
         let out = f(&rules, &mut level, &mut self.course.ticks);
         let (events, changed, spilled) = (std::mem::take(&mut level.events), std::mem::take(&mut level.changed), std::mem::take(&mut level.spilled));
+        let mut boxes = Vec::new();
         for (p, old, new) in changed {
             self.sites.changed(land.blocks(), p, new);
+            let (was, is) = (land.blocks().get(old).block, land.blocks().get(new).block);
+            if was != is && !(was.ends_with("anvil") && is.ends_with("anvil")) {
+                if was.ends_with("shulker_box") {
+                    boxes.push(p);
+                }
+                if self.fittings.contains_key(&p) || was.ends_with("lightning_rod") {
+                    self.clear_out(p, was);
+                }
+                if matches!(was, "beehive" | "bee_nest") && let Some(h) = self.hives.get(&p) {
+                    self.unhived = Some((p, [h.bees, h.honey]));
+                }
+                if is.ends_with("lightning_rod") {
+                    self.rods.insert(p);
+                }
+            }
             if land.blocks().get(new).block == "hopper" {
                 self.hoppers.insert(p);
             }
@@ -92,6 +112,11 @@ impl Sim {
             }
         }
         for (p, s) in spilled {
+            // A shulker box keeps what is in it.
+            if boxes.contains(&p) {
+                self.boxed = Some((p, s.items.into_iter().enumerate().filter(|s| !s.1.empty()).map(|(i, s)| (i as u8, s)).collect()));
+                continue;
+            }
             s.items.into_iter().filter(|s| !s.empty()).for_each(|s| self.drop(s, middle(p)));
         }
         for e in events {
@@ -300,7 +325,12 @@ impl Sim {
         self.runs = rest.into();
         for p in near {
             let kind = land.block(p[0], p[1], p[2]).map_or(FluidKind::Empty, |id| rules.blocks.fluid(BlockStateId(id as u32)).kind());
-            if kind != FluidKind::Empty {
+            // Lava runs on every thirtieth tick, and with each step the light around it is another. Each spring gets
+            // a tick of its own among those, or all that a lake sends down a cave would move at once.
+            if matches!(kind, FluidKind::Lava | FluidKind::FlowingLava) {
+                c.ticks.schedule_fluid(now, at(p), kind, 1 + c.springs * 7 % 30);
+                c.springs = (c.springs + 1) % 30;
+            } else if kind != FluidKind::Empty {
                 c.ticks.schedule_fluid(now, at(p), kind, wait / 4);
                 wait += 1;
             }
@@ -340,16 +370,17 @@ impl Sim {
             LevelEvent::Sound { pos, sound, volume, pitch } => self.say(lasting(&sound), middle(here(pos)), volume, pitch),
             LevelEvent::LevelEvent { id, pos, data, .. } => self.signal(land, id, here(pos), data),
             LevelEvent::DropResources { pos, state } => {
-                self.spoils(land.blocks(), state.0 as u16, middle(here(pos)));
+                self.spoils(land.blocks(), state.0 as u16, here(pos), None);
             }
             LevelEvent::FallingBlock { pos, state, .. } => {
                 let at = [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5];
-                self.falling.push(Falling { id: state.0 as u16, at, last: at, speed: 0.0, fuse: None });
+                self.falling.push(Falling { id: state.0 as u16, at, last: at, velocity: [0.0; 3], fuse: None });
             }
             LevelEvent::PrimeTnt { pos, .. } => {
                 let at = [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5];
                 let id = land.blocks().item("tnt").unwrap_or(0);
-                self.falling.push(Falling { id, at, last: at, speed: 0.2, fuse: Some(80) });
+                let velocity = self.primed();
+                self.falling.push(Falling { id, at, last: at, velocity, fuse: Some(80) });
                 self.say("entity.tnt.primed", at, 1.0, 1.0);
             }
             LevelEvent::Player { pos, effect, state } => self.answer(land, here(pos), state.0 as u16, effect),
@@ -413,6 +444,12 @@ impl Sim {
                     self.sound(Sound::Block(Deed::Break, id), at);
                 }
             }
+            3003 => {
+                for _ in 0..12 {
+                    let q = p.map(|v| v as f64 + self.random.double());
+                    self.puff(Bit::WaxOn, q, [0.0; 3]);
+                }
+            }
             2009 => {
                 for _ in 0..8 {
                     let q = [p[0] as f64 + self.random.double(), p[1] as f64 + 1.2, p[2] as f64 + self.random.double()];
@@ -451,10 +488,10 @@ impl Sim {
     }
     /// `InteractLoot`: the tables of berries and honey, which are the game's data.
     fn gather(&mut self, land: &mut dyn Land, p: [i32; 3], id: u16, table: &str) {
-        let list = crate::pack::pack().and_then(|k| k.chests.iter().find(|c| c.0 == table.trim_start_matches("minecraft:"))).map(|c| crate::loot::roll(&c.1, &crate::loot::Case { shears: false, is: &|k| land.blocks().property(id, k) }, &mut self.random));
-        for (name, count) in list.unwrap_or_default() {
-            if let Some(i) = items::by_name(land.blocks(), &name) {
-                self.drop(Stack::new(i, count), middle(p));
+        let case = crate::loot::Case { is: &|k| land.blocks().property(id, k), tool: self.inventory.hand(), ..Default::default() };
+        for f in crate::loot::from(table, &case, &mut self.random) {
+            if let Some(s) = f.stack(land.blocks()) {
+                self.drop(s, middle(p));
             }
         }
     }

@@ -673,7 +673,7 @@ fn pose_time(m: &Mob) -> i32 {
     m.age - m.count[4]
 }
 /// `Camel.refuseToMove`.
-pub(super) fn refuses(m: &Mob) -> bool {
+pub(in crate::mobs) fn refuses(m: &Mob) -> bool {
     m.is(flag::SIT) || pose_time(m) < 52
 }
 fn sit_down(m: &mut Mob, cx: &mut Cx) {
@@ -684,7 +684,7 @@ fn sit_down(m: &mut Mob, cx: &mut Cx) {
     m.play(0, true);
     m.say("entity.camel.sit", cx.events);
 }
-pub(super) fn stand_up(m: &mut Mob, cx: &mut Cx) {
+pub(in crate::mobs) fn stand_up(m: &mut Mob, cx: &mut Cx) {
     m.set(flag::SIT, false);
     m.count[4] = m.age;
     m.play(0, false);

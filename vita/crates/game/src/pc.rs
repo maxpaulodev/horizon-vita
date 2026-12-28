@@ -83,6 +83,17 @@ fn behind(nice: i32) {
     }
 }
 /// A memory card's slowness, in milliseconds and by size, where `CARD` asks for it: guesses, not measurements.
+/// What the next question is answered with: the preview has no keyboard of its own.
+pub static ANSWER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn ask(title: &str, first: &str, most: usize, _: bool) -> bool {
+    println!("asks: {title} ({first}), {most} letters at most");
+    ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+pub fn asked() -> Option<Option<String>> {
+    ASKED.swap(false, std::sync::atomic::Ordering::Relaxed).then(|| ANSWER.lock().unwrap().clone())
+}
 pub fn card(ms: f32, bytes: usize) {
     static TIMES: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     if let Some(times) = TIMES.get_or_init(|| std::env::var("CARD").ok().and_then(|s| s.parse().ok())) {
@@ -316,6 +327,15 @@ pub fn run() {
                 }
             }
         }
+    }
+    if let Some(file) = text("--state") {
+        // A saved game, or some lines of one: whatever is to stand there.
+        let lines = std::fs::read_to_string(file).expect("a file with a saved game");
+        let blocks = app.blocks.clone();
+        app.sim.load(&blocks, &format!("horizon-vita 1\n{lines}\nend\n")).expect("a sound game");
+    }
+    if let Some(t) = text("--say") {
+        *ANSWER.lock().unwrap() = Some(t.replace("\\n", "\n"));
     }
     let step = 1.0 / 60.0;
     let (mut slowest, mut ticks) = (0.0f32, Vec::new());

@@ -1,9 +1,11 @@
 //! The world in memory: loads and meshes columns on two worker threads, nearest first, takes changes to blocks, and
 //! writes changed columns to the memory card. Where the world file ends, new land is made (`making`).
 use crate::making::{Making, Place, Recipe};
+use crate::app::MAX_RADIUS;
+use horizon_vita_core::sim::{Answer, Quest};
 use crate::store::{Kind, Store, Tables};
 use horizon_vita_core::blocks::{Blocks, Land, World};
-use horizon_vita_core::edit::Area;
+use horizon_vita_core::edit::{Area, Dim};
 use horizon_vita_core::format::{self, Column, Header, S, index};
 use horizon_vita_core::mesh::{Mesh, Mesher, Models, origin};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -177,6 +179,8 @@ pub struct Stream {
     coarse: Set,
     /// Sections to mesh again, and the columns that is under way for.
     stale: Map<u64>,
+    /// Where light has to be mended, and whether nobody waits to see it.
+    dim: Vec<(Dim, bool)>,
     /// Those that changed shape near the player.
     near: Map<u64>,
     patching: Set,
@@ -249,12 +253,26 @@ const SPARE: i32 = 2;
 
 /// How many columns a place lies outside the view of `r` columns, which is as round as the original's.
 pub fn outside(o: At, r: i32) -> i32 {
+    // Thousands of places are asked for whenever one steps over a border: the answers lie ready.
+    const SIDE: usize = 32;
+    static KNOWN: std::sync::OnceLock<Vec<[u8; SIDE * SIDE]>> = std::sync::OnceLock::new();
+    let (x, z) = (o.0.unsigned_abs() as usize, o.1.unsigned_abs() as usize);
+    if x < SIDE && z < SIDE && (0..=MAX_RADIUS).contains(&r) {
+        let all = KNOWN.get_or_init(|| (0..=MAX_RADIUS).map(|r| std::array::from_fn(|i| reckoned(((i % SIDE) as i32, (i / SIDE) as i32), r) as u8)).collect());
+        return all[r as usize][z * SIDE + x] as i32;
+    }
+    reckoned(o, r)
+}
+fn reckoned(o: At, r: i32) -> i32 {
+    // No view is as narrow as nothing.
+    let r = r.max(1);
     let (x, z) = (o.0.abs(), o.1.abs());
     let within = |k: i32| {
         let (a, b) = ((x - k - 1).max(0), (z - k - 1).max(0));
         a * a + b * b < r * r
     };
-    (0..).find(|&k| within(k)).unwrap_or(0)
+    // It takes at least so many to come within the view at all.
+    (((x.max(z) - r - 1).max(0))..).find(|&k| within(k)).unwrap_or(0)
 }
 
 impl Stream {
@@ -285,6 +303,7 @@ impl Stream {
             meshed: Map::default(),
             coarse: Set::default(),
             stale: Map::default(),
+            dim: Vec::new(),
             near: Map::default(),
             me: [0; 3],
             patching: Set::default(),
@@ -442,6 +461,8 @@ impl Stream {
     }
     /// Takes finished work and hands out more.
     pub fn update(&mut self, center: At, radius: i32) -> News {
+        // What was set outside of a tick.
+        self.lighten();
         let mut news = News::default();
         while let Ok(done) = self.done.try_recv() {
             if matches!(done, Done::Mesh(..) | Done::Patch(..) | Done::Regrade(..)) {
@@ -660,6 +681,16 @@ impl Stream {
         }
         Job::Patch(at, mask, around, !self.coarse.contains(&at), all)
     }
+    /// Has somebody look for a structure; gives the question back where nobody can.
+    pub fn seek(&mut self, q: Quest) -> Option<Quest> {
+        match &mut self.making {
+            Some(m) => m.seek(q),
+            None => Some(q),
+        }
+    }
+    pub fn found(&mut self) -> Vec<(Quest, Answer)> {
+        self.making.as_mut().map_or_else(Vec::new, |m| std::mem::take(&mut m.found))
+    }
     /// Has the missing columns in range made, and takes in those that are.
     fn make(&mut self, center: At, radius: i32) {
         let spare = self.spare();
@@ -767,10 +798,10 @@ impl World for Stream {
         (h.min_section * 16, (h.min_section + h.sections as i32) * 16)
     }
 }
-impl Land for Stream {
-    fn set(&mut self, x: i32, y: i32, z: i32, id: u16) -> bool {
-        let before = self.block(x, y, z);
-        let middle = (x >> 4, z >> 4);
+impl Stream {
+    /// Has something done to a column and its neighbours, and sees to what is to be meshed and written for it.
+    /// `quiet`: nobody waits to see it; `by_me`: it is within reach.
+    fn work<R>(&mut self, middle: (i32, i32), quiet: bool, by_me: bool, f: impl FnOnce(&Blocks, &mut Area) -> (R, bool)) -> R {
         let place = |i: usize| (middle.0 + i as i32 % 3 - 1, middle.1 + i as i32 / 3 - 1);
         // Taken out rather than copied: a column nobody else holds is then changed where it is.
         let mut old: [Option<Arc<Column>>; 9] = Default::default();
@@ -791,23 +822,17 @@ impl Land for Stream {
         });
         let (floor, top) = self.heights();
         let mut area = Area::new(columns, middle, floor, top - floor);
-        let done = area.set(&self.blocks, x, y, z, id);
-        // Much of what goes on in a block is not to be seen: how old a leaf is, or how far from its trunk.
-        let states = &self.shared.models.states;
-        let alike = before.is_some_and(|b| states[b as usize].looks_like(&states[id as usize]));
-        let by_me = [x, y, z].iter().zip(self.me).all(|(a, b)| (a - b).abs() <= HOT);
-        let fluid = |id: u16| self.blocks.get(id).fluid;
-        let nature = self.nature || fluid(id) || before.is_some_and(fluid);
+        let (done, seen) = f(&self.blocks, &mut area);
         for (i, c) in area.columns.into_iter().enumerate() {
             let Some(c) = c else { continue };
             self.columns.insert(place(i), Slot::Ready(c));
-            if area.stale[i] != 0 && !alike {
+            if area.stale[i] != 0 && seen {
                 *self.stale.entry(place(i)).or_insert(0) |= area.stale[i];
-                if area.shaped[i] != 0 && done && by_me {
+                if area.shaped[i] != 0 && by_me {
                     *self.near.entry(place(i)).or_insert(0) |= area.shaped[i];
                 }
                 self.since.entry(place(i)).or_insert_with(Instant::now);
-                if !nature {
+                if !quiet {
                     self.soon.insert(place(i));
                 }
             }
@@ -815,7 +840,7 @@ impl Land for Stream {
                 match &mut self.held {
                     Some(h) => _ = old[i].take().map(|c| h.insert(place(i), c)),
                     None => {
-                        let kind = if by_me || !nature { Kind::Mine } else { Kind::Grown };
+                        let kind = if by_me || !quiet { Kind::Mine } else { Kind::Grown };
                         let k = self.unsaved.entry(place(i)).or_insert(kind);
                         *k = kind.max(*k);
                     }
@@ -823,6 +848,35 @@ impl Land for Stream {
             }
         }
         done
+    }
+}
+impl Land for Stream {
+    fn set(&mut self, x: i32, y: i32, z: i32, id: u16) -> bool {
+        let before = self.block(x, y, z);
+        // Much of what goes on in a block is not to be seen: how old a leaf is, or how far from its trunk.
+        let states = &self.shared.models.states;
+        let alike = before.is_some_and(|b| states[b as usize].looks_like(&states[id as usize]));
+        let by_me = [x, y, z].iter().zip(self.me).all(|(a, b)| (a - b).abs() <= HOT);
+        let fluid = |id: u16| self.blocks.get(id).fluid;
+        let quiet = self.nature || fluid(id) || before.is_some_and(fluid);
+        let done = self.work((x >> 4, z >> 4), quiet, by_me, |blocks, area| (area.set(blocks, x, y, z, id), !alike));
+        self.dim.extend(done.flatten().map(|d| (d, quiet)));
+        done.is_some()
+    }
+    fn lighten(&mut self) {
+        let mut all = std::mem::take(&mut self.dim);
+        while let Some(&(d, _)) = all.first() {
+            let middle = (d.at[0] >> 4, d.at[2] >> 4);
+            let mut quiet = true;
+            let mine: Vec<Dim> = all
+                .extract_if(.., |d| (d.0.at[0] >> 4, d.0.at[2] >> 4) == middle)
+                .map(|d| {
+                    quiet &= d.1;
+                    d.0
+                })
+                .collect();
+            self.work(middle, quiet, false, |blocks, area| (area.relight(blocks, &mine), true));
+        }
     }
     fn world(&self) -> &dyn World {
         self

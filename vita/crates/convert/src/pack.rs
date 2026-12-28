@@ -5,7 +5,6 @@ use crate::java::{Order, building, picture};
 use horizon_assets::zip::Zip;
 use horizon_vita_core::blocks::{Kind, kind};
 use horizon_vita_core::anim::key;
-use horizon_vita_core::looks::WARDROBE;
 use horizon_vita_core::mobs::Species;
 use horizon_vita_core::specks::Bit;
 use horizon_vita_core::pack::{Biome, Channel, Cube, Face, Model, Motion, PICTURES, Pack, Part, Patch, Still, View, Where};
@@ -36,7 +35,9 @@ impl Image {
 }
 
 const WIDE: usize = 2048;
-const HIGH: usize = 1024;
+const HIGH: usize = 2048;
+/// The lowest rows are left free for the maps players draw.
+const USED: usize = HIGH - 128;
 /// All the pictures that go on the sheet. They are laid out together at the end, the highest first.
 #[derive(Default)]
 struct Sheet(Vec<Image>);
@@ -60,7 +61,7 @@ impl Sheet {
                 Some(k) => k,
                 None => {
                     let y = shelves.last().map_or(0, |s| s[1] + s[2]);
-                    if y + i.h > HIGH {
+                    if y + i.h > USED {
                         return Err("the pictures do not fit the sheet".into());
                     }
                     shelves.push([0, y, i.h]);
@@ -74,6 +75,7 @@ impl Sheet {
             shelves[k][0] += i.w;
             at[n] = [x as u16, y as u16];
         }
+        println!("pictures: {} of {USED} rows", shelves.last().map_or(0, |s| s[1] + s[2]));
         Ok((px, at))
     }
 }
@@ -201,12 +203,13 @@ pub fn build(jar: &Path, prepared: &Path) -> Result<Pack, String> {
             pack.items.push((name.into(), sheet.put(&picture)?));
         }
     }
-    for name in blocks.iter().chain(pack.items.iter().map(|i| &i.0)) {
+    let all: std::collections::BTreeSet<&str> = zip.names().filter_map(|n| n.strip_prefix("assets/minecraft/items/")?.strip_suffix(".json")).collect();
+    for name in all {
         let flat = look.flat(name).is_some();
         let usual = [Where::Screen, Where::Hand, Where::Ground].map(|p| View::usual(p, !flat));
         let seen = look.views(name, usual);
         if seen != usual {
-            pack.views.push((name.clone(), seen));
+            pack.views.push((name.into(), seen));
         }
     }
     // Several kinds share the same puffs.
@@ -227,8 +230,51 @@ pub fn build(jar: &Path, prepared: &Path) -> Result<Pack, String> {
         }
         pack.bits.push(all);
     }
-    pack.facts = facts(&data, &blocks)?;
-    let known: Vec<String> = blocks.iter().cloned().chain(pack.items.iter().map(|i| i.0.clone())).collect();
+    for name in named(&zip) {
+        let i = read(&name)?;
+        // The screens lie in the corner of larger pictures.
+        let i = match name.strip_prefix("gui/container/") {
+            Some("beacon") => i.cut(0, 0, 230, 219),
+            Some(_) => i.cut(0, 0, 176, 166),
+            None if name.starts_with("entity/banner/") => i.cut(0, 0, 42, 41),
+            None if name.starts_with("mob_effect/") || name.starts_with("item/") && i.h > i.w => i.cut(0, 0, i.w, i.w),
+            None => i,
+        };
+        pack.named.push((name, sheet.put(&i)?));
+    }
+    let wares: std::collections::BTreeMap<String, Value> = serde_json::from_value(table("items.json")?).map_err(|e| format!("items.json: {e}"))?;
+    let sherds: Vec<(String, String)> = wares.iter().filter_map(|(n, c)| Some((bare(n).to_string(), bare(c["minecraft:provides_pottery_pattern"].as_str()?).to_string()))).collect();
+    pack.wares = crate::wares::lines(&zip, &wares, &sherds);
+    crate::facts::prepare(&data, crate::wares::enchants(&zip));
+    // The colours of a map: none first, and the two that a map to a structure is drawn in.
+    pack.colors = vec![0, 0xd87f33, 0x664c33];
+    let bytes = std::fs::read(prepared.join("facts.json")).map_err(|e| format!("facts.json: {e}"))?;
+    let (registry, _) = horizon_world::registry::BlockRegistry::from_facts_json_bytes(&bytes).map_err(|e| format!("facts.json: {e}"))?;
+    let mut all: Vec<(String, [f32; 2], bool)> = Vec::new();
+    for (i, s) in table("gameplay-facts.json")?["states"].as_array().into_iter().flatten().enumerate() {
+        let state = registry.state(horizon_world::registry::BlockStateId(i as u32)).ok_or("the facts are not of these blocks")?;
+        let name = bare(&state.name);
+        if all.last().is_none_or(|b| b.0 != name) {
+            all.push((name.into(), ["hardness", "explosion_resistance"].map(|k| s[k].as_f64().unwrap_or(0.0) as f32), s["requires_tool"] == true));
+        }
+        let rgb = s["map_color"].as_u64().unwrap_or(0) as u32;
+        let at = pack.colors.iter().position(|c| *c == rgb).unwrap_or_else(|| {
+            pack.colors.push(rgb);
+            pack.colors.len() - 1
+        });
+        pack.tints.push(at as u8);
+    }
+    pack.facts = facts(&data, &all);
+    pack.tabs = crate::facts::tabs(&table("creative-inventory.json")?);
+    // Every item, in the game's own order as far as that goes.
+    let mut known: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let rest = zip.names().filter_map(|n| n.strip_prefix("assets/minecraft/items/")?.strip_suffix(".json")).map(String::from).collect::<std::collections::BTreeSet<_>>();
+    for n in pack.tabs.iter().flat_map(|t| &t.2).map(|n| n.split('|').next().unwrap_or(n).to_string()).chain(rest) {
+        if seen.insert(n.clone()) {
+            known.push(n);
+        }
+    }
     let book = cookbook(&data, &known);
     (pack.sets, pack.recipes, pack.cooking) = (book.sets, book.recipes, book.cooking);
     pack.chests = chests(&data);
@@ -249,13 +295,27 @@ pub fn build(jar: &Path, prepared: &Path) -> Result<Pack, String> {
     let at;
     (pack.sheet, at) = sheet.lay()?;
     let singles = pack.pictures.iter_mut().chain(&mut pack.cracks).chain(pack.bits.iter_mut().flatten());
-    let named = pack.items.iter_mut().chain(&mut pack.flat).map(|i| &mut i.1).chain(pack.skins.iter_mut().map(|s| &mut s.1));
+    let named = pack.items.iter_mut().chain(&mut pack.flat).chain(&mut pack.named).map(|i| &mut i.1).chain(pack.skins.iter_mut().map(|s| &mut s.1));
     for p in singles.chain(named) {
         [p.0, p.1] = at[p.0 as usize];
     }
     Ok(pack)
 }
 
+/// Pictures that are asked for by the game's own names for them.
+fn named(zip: &Zip) -> Vec<String> {
+    let folders = ["mob_effect/", "map/", "painting/", "trims/items/", "entity/banner/", "entity/decorated_pot/", "entity/fishing/", "gui/sprites/hud/heart/", "gui/sprites/container/slot/", "gui/sprites/container/anvil/", "gui/sprites/container/beacon/", "gui/sprites/container/brewing_stand/", "gui/sprites/container/bundle/", "gui/sprites/container/cartography_table/", "gui/sprites/container/enchanting_table/", "gui/sprites/container/grindstone/", "gui/sprites/container/smithing/", "gui/sprites/container/loom/", "gui/sprites/container/horse/", "gui/sprites/container/inventory/"];
+    let single = ["gui/container/anvil", "gui/container/beacon", "gui/container/brewing_stand", "gui/container/enchanting_table", "gui/container/grindstone", "gui/container/smithing", "gui/container/loom", "gui/container/cartography_table", "gui/container/horse", "gui/sprites/hud/jump_bar_background", "gui/sprites/container/slot", "gui/sprites/hud/jump_bar_progress", "gui/sprites/hud/jump_bar_cooldown", "gui/sprites/hud/food_full_hunger", "gui/sprites/hud/food_half_hunger", "gui/sprites/hud/food_empty_hunger", "gui/sprites/hud/effect_background", "gui/sprites/hud/hotbar_offhand_left", "gui/sprites/container/villager/discount_strikethrough", "gui/book", "misc/powder_snow_outline", "misc/spyglass_scope", "misc/pumpkinblur", "entity/beacon/beacon_beam", "entity/projectiles/arrow_spectral", "entity/projectiles/arrow_tipped", "font/ascii", "font/ascii_sga", "block/birch_planks", "block/item_frame", "block/glow_item_frame"];
+    // An item's picture is here only where the item has more than one.
+    let item = |n: &str| {
+        let layered = ["_overlay", "_markings", "_head", "_base", "_spear_in_hand"].iter().any(|e| n.ends_with(e)) || n.starts_with("leather_") || matches!(n, "potion" | "splash_potion" | "lingering_potion" | "filled_map" | "firework_star" | "wolf_armor" | "fishing_rod_cast");
+        layered || ["compass_", "clock_", "recovery_compass_", "bow_pulling_", "crossbow_", "elytra_"].iter().any(|s| n.starts_with(s))
+    };
+    let all = zip.names().filter_map(|n| n.strip_prefix("assets/minecraft/textures/")?.strip_suffix(".png"));
+    let mut out: Vec<String> = all.filter(|n| folders.iter().any(|f| n.starts_with(f)) || single.contains(n) || n.strip_prefix("item/").is_some_and(item)).map(str::to_string).collect();
+    out.sort_unstable();
+    out
+}
 type Read<'a> = &'a dyn Fn(&str) -> Result<Image, String>;
 struct Look<'a> {
     data: &'a Data<'a>,
@@ -265,6 +325,15 @@ struct Look<'a> {
 impl Look<'_> {
     /// An item's picture, where it is a flat one: its layers in their colours, one on the other.
     fn flat(&self, name: &str) -> Option<Image> {
+        if name == "shield" {
+            // It has a shape instead of a picture: its front, made small.
+            let front = (self.read)("entity/shield/shield_base_nopattern").ok()?.cut(1, 1, 12, 22);
+            let mut out = Image { w: 16, h: 16, px: vec![[0; 4]; 256] };
+            for (x, y) in (0..10).flat_map(|x| (0..16).map(move |y| (x, y))) {
+                out.px[y * 16 + x + 3] = front.px[y * 22 / 16 * 12 + x * 12 / 10];
+            }
+            return Some(out);
+        }
         let item = self.data.json(&format!("assets/minecraft/items/{name}.json"));
         let plain = plain_model(&item["model"])?;
         let first = self.data.json(&format!("assets/minecraft/models/{}.json", bare(plain["model"].as_str()?)));
@@ -342,35 +411,39 @@ fn plain_model(v: &serde_json::Value) -> Option<&serde_json::Value> {
     if v["model"].is_string() && v["type"].as_str().is_none_or(|t| bare(t) == "model") {
         return Some(v);
     }
+    // What looks otherwise in the hand than in the bag: the bag's picture.
+    if v["property"] == "minecraft:display_context" && let Some(c) = v["cases"].as_array().into_iter().flatten().find(|c| c["when"].as_array().is_some_and(|w| w.iter().any(|w| w == "gui"))) {
+        return plain_model(&c["model"]);
+    }
     ["fallback", "on_false"].iter().find_map(|k| plain_model(&v[*k])).or_else(|| plain_model(&v["entries"][0]["model"])).or_else(|| plain_model(&v["cases"][0]["model"])).or_else(|| plain_model(&v["models"][0]))
 }
 
 /// The models mobs are drawn with, and the skins on them: the largest first, so that they lie close together.
 fn dressed(models: &Value, read: Read, sheet: &mut Sheet, pack: &mut Pack) -> Result<(), String> {
     let mut skins: HashMap<&str, (Image, [usize; 2])> = HashMap::new();
-    for (name, worn) in WARDROBE {
+    let all = horizon_vita_core::looks::wardrobe();
+    for (name, worn) in &all {
         let root = &models[format!("minecraft:{name}")];
         if !root.is_object() {
             return Err(format!("no model {name}"));
         }
         let mut size = [0; 2];
-        for skin in *worn {
-            if !skins.contains_key(skin) {
-                let path = if skin.starts_with("projectiles/") || !skin.contains(':') { format!("entity/{skin}") } else { skin.to_string() };
-                skins.insert(skin, (read(&path)?, [0; 2]));
+        for skin in worn {
+            if !skins.contains_key(skin.as_str()) {
+                skins.insert(skin, (read(&format!("entity/{skin}"))?, [0; 2]));
             }
-            let i = &skins[skin].0;
+            let i = &skins[skin.as_str()].0;
             if size != [0; 2] && size != [i.w, i.h] {
                 return Err(format!("the skins of {name} are not of one size"));
             }
             size = [i.w, i.h];
         }
         let mut parts = Vec::new();
-        let seen = |lo: [usize; 2], hi: [usize; 2]| worn.iter().any(|s| (lo[1]..hi[1].min(size[1])).any(|y| (lo[0]..hi[0].min(size[0])).any(|x| skins[s].0.px[y * size[0] + x][3] > 25)));
+        let seen = |lo: [usize; 2], hi: [usize; 2]| worn.iter().any(|s| (lo[1]..hi[1].min(size[1])).any(|y| (lo[0]..hi[0].min(size[0])).any(|x| skins[s.as_str()].0.px[y * size[0] + x][3] > 25)));
         let mut used = [0; 2];
         grown(root, "root", None, size, &seen, &mut used, &mut parts)?;
-        for skin in *worn {
-            let u = &mut skins.get_mut(skin).expect("it was just read").1;
+        for skin in worn {
+            let u = &mut skins.get_mut(skin.as_str()).expect("it was just read").1;
             *u = [u[0].max(used[0]), u[1].max(used[1])];
         }
         pack.models.push(Model { key: key(name), parts });

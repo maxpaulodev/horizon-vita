@@ -327,12 +327,18 @@ impl Sim {
             self.later.insert((self.ticks + 32, p));
         }
     }
+    /// How TNT leaps up when it is lit.
+    pub(super) fn primed(&mut self) -> Vec3 {
+        let a = self.random.float() * std::f32::consts::TAU;
+        [-a.sin() * 0.02, 0.2, -a.cos() * 0.02]
+    }
     /// Turns TNT loose.
     pub(super) fn prime(&mut self, land: &mut dyn Land, p: [i32; 3], fuse: i32) {
         let Some(id) = land.block(p[0], p[1], p[2]).filter(|&b| b != 0) else { return };
         self.change(land, p, 0);
         let at = [p[0] as f64 + 0.5, p[1] as f64, p[2] as f64 + 0.5];
-        self.falling.push(Falling { id, at, last: at, speed: 0.2, fuse: Some(fuse) });
+        let velocity = self.primed();
+        self.falling.push(Falling { id, at, last: at, velocity, fuse: Some(fuse) });
         self.say("entity.tnt.primed", at, 1.0, 1.0);
     }
 }

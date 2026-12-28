@@ -40,7 +40,7 @@ bits! {
     Explosion = "explosion", SonicBoom = "sonic_boom", Gust = "gust", SmallGust = "small_gust", Sweep = "sweep_attack",
     Cosy = "campfire_cosy_smoke", Signal = "campfire_signal_smoke", Note = "note", Dust = "dust", Transition = "dust_color_transition",
     SculkCharge = "sculk_charge", SculkPop = "sculk_charge_pop", Shriek = "shriek", Vibration = "vibration",
-    Totem = "totem_of_undying", EndRod = "end_rod",
+    Totem = "totem_of_undying", EndRod = "end_rod", Firework = "firework",
     Cherry = "cherry_leaves", PaleOak = "pale_oak_leaves", Leaves = "tinted_leaves", RedPoplar = "red_poplar_leaves",
     OrangePoplar = "orange_poplar_leaves", YellowPoplar = "yellow_poplar_leaves",
     Effect = "effect", InstantEffect = "instant_effect", EntityEffect = "entity_effect", Witch = "witch", Infested = "infested",
@@ -593,6 +593,17 @@ impl Particle {
                 if what.kind == B::Trail {
                     p.hue([0, 1, 2].map(|i| (what.color[i] * (0.875 + r.float() * 0.25)).min(1.0)));
                 }
+                p
+            }
+            // `FireworkParticles.SparkParticle`.
+            B::Firework => {
+                let mut p = Self::still(r, kind, at);
+                p.velocity = v;
+                p.size *= 0.75;
+                (p.life, p.glow, p.aged) = (48 + r.int(12), Glow::Full, true);
+                (p.friction, p.gravity) = (0.91, 0.1);
+                p.hue([what.color[0], what.color[1], what.color[2]]);
+                p.way = Way::Fades(None);
                 p
             }
             B::Totem | B::EndRod => {

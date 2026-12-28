@@ -1,5 +1,10 @@
 //! What the player must bear: hunger, blows, fire, drowning, and what armour keeps off.
 use super::*;
+use crate::mobs::flag;
+use crate::sound::Hum;
+use super::craft::{Make, PLAYER};
+use crate::effects as fx;
+use crate::enchant::Harm;
 
 /// `FoodData`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,9 +26,16 @@ impl Default for Needs {
 pub enum Cause {
     /// Struck from there: armour helps, and one is thrown back.
     Blow([f64; 3]),
-    /// Lava, flames, thorns: armour helps.
+    /// An explosion: armour helps, and the push comes with it.
+    Blast,
+    /// Cactus, thorns, lightning: armour helps.
     Touch,
-    /// A fall, hunger, want of air.
+    /// Lava and flames one stands in; armour helps against these too, and flames on oneself, where it does not.
+    Flame,
+    Burn,
+    /// The end of a fall.
+    Fall,
+    /// Hunger, want of air, magic.
     Own,
 }
 
@@ -37,6 +49,78 @@ impl Sim {
         self.needs.food = (self.needs.food + food as i32).min(20);
         self.needs.rest = (self.needs.rest + rest).min(self.needs.food as f32);
     }
+    /// What is underfoot: magma, soul sand under quick boots, water that freezes under others, and loose snow all round.
+    fn trample(&mut self, land: &mut dyn Land, at: [f64; 3]) {
+        let boots = self.inventory.armor[3];
+        let [x, y, z] = [at[0], at[1] - 0.2, at[2]].map(|v| v.floor() as i32);
+        let under = land.info(x, y, z).map_or("", |i| i.block);
+        self.on_soul = matches!(under, "soul_sand" | "soul_soil");
+        if self.on_soul && self.player.on_ground && enchant::of(&boots, "soul_speed") > 0 && self.player.walked - self.walked > 1.5 && self.random.float() < 0.04 {
+            items::wear(&mut self.inventory.armor[3], 1);
+        }
+        let frost = enchant::of(&boots, "frost_walker") as i32;
+        if self.player.on_ground && under == "magma_block" && !self.sneaking && frost == 0 {
+            self.harm(1.0, Cause::Flame);
+        }
+        if frost > 0 && self.player.on_ground && let Some(ice) = land.blocks().state("frosted_ice[age=0]") {
+            let r = (2 + frost).min(16);
+            let floor = at[1].floor() as i32 - 1;
+            for (dx, dz) in (-r..=r).flat_map(|x| (-r..=r).map(move |z| (x, z))).filter(|d| d.0 * d.0 + d.1 * d.1 <= r * r) {
+                let p = [at[0].floor() as i32 + dx, floor, at[2].floor() as i32 + dz];
+                let still = land.info(p[0], p[1], p[2]).is_some_and(|i| i.fluid && !i.wet && !i.lava && i.amount >= 8 && !i.falling);
+                if still && land.block(p[0], p[1] + 1, p[2]) == Some(0) {
+                    self.change(land, p, ice);
+                }
+            }
+        }
+        // `Entity.isInPowderSnow`: seven seconds in it, and one freezes, unless leather keeps one warm.
+        let feet = at.map(|v| (v + 0.05).floor() as i32);
+        let snow = (0..2).any(|k| land.info(feet[0], feet[1] + k, feet[2]).is_some_and(|i| i.block == "powder_snow"));
+        let warm = self.inventory.armor.iter().any(|a| a.name().starts_with("leather_"));
+        self.frozen = if snow && !warm { (self.frozen + 1).min(140) } else { (self.frozen - 2).max(0) };
+        if self.frozen >= 140 && self.ticks.is_multiple_of(40) {
+            self.harm(1.0, Cause::Own);
+        }
+    }
+    /// Wings on the back: they wear a little every second (`LivingEntity.updateFallFlying`).
+    pub(super) fn glide_on(&mut self) {
+        if !self.player.gliding {
+            self.glided = 0;
+            return;
+        }
+        self.glided += 1;
+        if self.glided % 20 == 0 {
+            let by = enchant::worn(&self.inventory.armor[1], 1, &mut self.random);
+            let a = &mut self.inventory.armor[1];
+            a.worn = (a.worn + by).min(a.info().map_or(432, |i| i.lasts) - 1);
+        }
+    }
+    /// What goes on sounding: wings (`ElytraOnPlayerSoundInstance`), carts on their rails and bees.
+    pub fn hums(&self) -> Vec<Hum> {
+        let mut out = Vec::new();
+        if self.player.gliding && self.glided > 20 {
+            let fast = self.player.velocity.iter().map(|v| v * v).sum::<f32>();
+            let volume = (fast / 4.0).min(1.0) * ((self.glided - 20) as f32 / 20.0).min(1.0);
+            out.push(Hum { key: PLAYER, name: "item.elytra.flying", at: self.eye(), volume, pitch: 1.0 + (volume - 0.8).max(0.0) });
+        }
+        let near = |at: [f64; 3], far: f64| distance2(at, self.player.pos) < far * far;
+        for c in self.crafts.iter().filter(|c| c.make() == Make::Cart && near(c.at, 16.0)) {
+            let speed = c.velocity[0].hypot(c.velocity[2]) as f32;
+            if speed >= 0.01 {
+                let mine = self.craft == Some(c.id);
+                out.push(Hum { key: c.id, name: if mine { "entity.minecart.inside" } else { "entity.minecart.riding" }, at: c.at, volume: speed.min(0.5) * 0.7, pitch: 1.0 });
+            }
+        }
+        for m in self.mobs.iter().filter(|m| m.species == Species::Bee && m.alive() && near(m.at, 10.0)).take(4) {
+            let speed = m.velocity[0].hypot(m.velocity[2]);
+            if speed >= 0.01 {
+                let (low, high) = if m.baby() { (1.1, 1.5) } else { (0.7, 1.1) };
+                let name = if m.is(flag::ANGRY) { "entity.bee.loop_aggressive" } else { "entity.bee.loop" };
+                out.push(Hum { key: m.id, name, at: m.at, volume: speed.min(0.5) * 1.2, pitch: low + (high - low) * speed.clamp(low, high) });
+            }
+        }
+        out
+    }
     /// `FoodData.tick`, at normal difficulty.
     fn hunger(&mut self) {
         let n = &mut self.needs;
@@ -44,18 +128,19 @@ impl Sim {
             n.tired -= 4.0;
             if n.rest > 0.0 { n.rest = (n.rest - 1.0).max(0.0) } else { n.food = (n.food - 1).max(0) }
         }
-        let hurt = self.health < HEALTH;
+        let most = HEALTH + 4.0 * self.ills.level(fx::HEALTH_BOOST) as f32;
+        let hurt = self.health < most;
         n.tick += 1;
         if n.food >= 20 && n.rest > 0.0 && hurt {
             if n.tick >= 10 {
                 let by = n.rest.min(6.0);
                 (n.tick, n.tired) = (0, n.tired + by);
-                self.health = (self.health + by / 6.0).min(HEALTH);
+                self.health = (self.health + by / 6.0).min(most);
             }
         } else if n.food >= 18 && hurt {
             if n.tick >= 80 {
                 (n.tick, n.tired) = (0, n.tired + 6.0);
-                self.health = (self.health + 1.0).min(HEALTH);
+                self.health = (self.health + 1.0).min(most);
             }
         } else if n.food <= 0 {
             if n.tick >= 80 {
@@ -96,11 +181,33 @@ impl Sim {
             }
             let under = land.info(at[0].floor() as i32, (at[1] - 0.2).floor() as i32, at[2].floor() as i32);
             let soft = under.is_some_and(|i| i.block == "hay_block" || i.block == "honey_block");
-            self.harm((fall - 3.0).ceil() * if soft { 0.2 } else { 1.0 }, Cause::Own);
+            // `safe_fall_distance` grows with a leap's effect, and who falls slowly is not hurt at all.
+            let safe = 3.0 + self.ills.level(fx::JUMP) as f32;
+            // Blown up by oneself, or thrown back by a mace, one only falls from there.
+            let fall = self.leapt.take().map_or(fall, |y| fall.min((y - at[1]).max(0.0) as f32));
+            if !self.ills.has(fx::SLOW_FALLING) && fall > safe {
+                self.harm(((fall - safe) * if soft { 0.2 } else { 1.0 }).ceil(), Cause::Fall);
+            }
+        }
+        if self.player.crash > 0.0 {
+            let crash = std::mem::take(&mut self.player.crash);
+            self.say(if crash > 4.0 { "entity.player.big_fall" } else { "entity.player.small_fall" }, at, 1.0, 1.0);
+            self.harm(crash, Cause::Own);
         }
         let eye = [at[0], at[1] + self.player.pose.eye() as f64, at[2]].map(|v| v.floor() as i32);
         if land.info(eye[0], eye[1], eye[2]).is_some_and(|i| i.fluid && !i.lava) {
-            self.air -= 1;
+            // `LivingEntity.decreaseAirSupply`: a helmet that breathes, a potion, a conduit.
+            let breathes = self.ills.has(fx::BREATHING) || self.ills.has(fx::CONDUIT);
+            let helm = enchant::of(&self.inventory.armor[0], "respiration") as i32;
+            if breathes {
+                self.air = (self.air + 4).min(AIR);
+            } else if helm == 0 || self.random.int(helm + 1) == 0 {
+                self.air -= 1;
+            }
+            // A turtle's shell gives ten seconds before that.
+            if self.inventory.armor[0].name() == "turtle_helmet" && self.air == AIR - 1 && !self.ills.has(fx::BREATHING) {
+                self.ills.add(fx::Effect::new(fx::BREATHING, 200, 0));
+            }
             if self.air <= -20 {
                 self.air = 0;
                 self.harm(2.0, Cause::Own);
@@ -121,10 +228,10 @@ impl Sim {
         }
         if lava {
             self.fire = 300;
-            self.harm(4.0, Cause::Touch);
+            self.harm(4.0, Cause::Flame);
         } else if flames {
             self.fire = self.fire.max(160);
-            self.harm(1.0, Cause::Touch);
+            self.harm(1.0, Cause::Flame);
         }
         if thorns {
             self.harm(1.0, Cause::Touch);
@@ -135,9 +242,10 @@ impl Sim {
         if self.fire > 0 {
             self.fire -= 1;
             if self.fire % 20 == 0 && !lava {
-                self.harm(1.0, Cause::Own);
+                self.harm(1.0, Cause::Burn);
             }
         }
+        self.trample(land, at);
         self.hunger();
         if at[1] < land.heights().0 as f64 - 24.0 {
             self.health = 0.0;
@@ -149,38 +257,96 @@ impl Sim {
         if !self.survival || self.dead() || self.hurt > 0 {
             return;
         }
+        if matches!(cause, Cause::Flame | Cause::Burn) && self.ills.has(fx::FIREPROOF) {
+            return;
+        }
+        // A shield takes all that comes from the front; an axe strikes it down.
+        if let Cause::Blow(from) = cause && self.blocks_from(from) {
+            let by = self.bane.and_then(|b| self.mobs.iter().find(|m| m.id == b.0));
+            let axe = !self.shot_at && by.and_then(|m| m.held).is_some_and(|t| t.name().ends_with("_axe"));
+            self.parry(damage, axe);
+            self.hurt = 10;
+            return;
+        }
         let mut damage = damage;
-        if cause != Cause::Own {
+        if !matches!(cause, Cause::Own | Cause::Burn | Cause::Fall) {
             // `CombatRules.getDamageAfterAbsorb`.
             let (points, tough) = self.inventory.guard();
             let kept = (points - damage / (2.0 + tough / 4.0)).clamp(points * 0.2, 20.0);
-            let worn = (damage / 4.0).max(1.0) as u16;
+            let by = (damage / 4.0).max(1.0) as u16;
             damage *= 1.0 - kept / 25.0;
-            for a in &mut self.inventory.armor {
-                items::wear(a, worn);
+            for i in 0..self.inventory.armor.len() {
+                let a = self.inventory.armor[i];
+                // Netherite does not mind fire, and wings are no armour.
+                if a.name() == "elytra" || cause == Cause::Flame && a.info().is_some_and(|i| i.fireproof) {
+                    continue;
+                }
+                let by = enchant::worn(&a, by, &mut self.random);
+                if by > 0 && items::wear(&mut self.inventory.armor[i], by) {
+                    let at = self.player.pos;
+                    self.say("entity.item.break", at, 0.8, 1.0);
+                }
             }
         }
+        damage *= (1.0 - 0.2 * self.ills.level(fx::RESISTANCE) as f32).max(0.0);
+        let harm = match cause {
+            Cause::Blow(_) if self.shot_at => Harm::Shot,
+            Cause::Blast => Harm::Blast,
+            Cause::Flame | Cause::Burn => Harm::Fire,
+            Cause::Fall => Harm::Fall,
+            Cause::Own => Harm::Bare,
+            _ => Harm::Plain,
+        };
+        damage = enchant::shielded(damage, &self.inventory.armor, harm);
         self.tire(0.1);
-        self.health = (self.health - damage).max(0.0);
+        // What absorption gave goes first.
+        let spared = damage.min(self.spare);
+        self.spare -= spared;
+        self.health = (self.health - damage + spared).max(0.0);
         (self.hurt, self.calm) = (10, 0);
-        if let Cause::Blow(f) = cause {
-            let (x, z) = ((f[0] - self.player.pos[0]) as f32, (f[2] - self.player.pos[2]) as f32);
-            let l = (x * x + z * z).sqrt().max(1e-3);
-            let v = &mut self.player.velocity;
-            *v = [v[0] / 2.0 - x / l * 0.4, 0.4, v[2] / 2.0 - z / l * 0.4];
-        }
         let at = self.player.pos;
-        self.sound(Sound::Named(if self.dead() { "entity.player.death" } else if self.fire > 0 && cause == Cause::Touch { "entity.player.hurt_on_fire" } else if self.air <= 0 { "entity.player.hurt_drown" } else { "entity.player.hurt" }), at);
+        if let Cause::Blow(f) = cause {
+            let (x, z) = ((f[0] - at[0]) as f32, (f[2] - at[2]) as f32);
+            let l = (x * x + z * z).sqrt().max(1e-3);
+            let firm = 1.0 - self.inventory.armor.iter().filter_map(|a| a.info()).map(|i| i.firm).sum::<f32>().min(1.0);
+            let v = &mut self.player.velocity;
+            *v = [v[0] / 2.0 - x / l * 0.4 * firm, if firm > 0.0 { 0.4 * firm } else { v[1] }, v[2] / 2.0 - z / l * 0.4 * firm];
+            self.prick(damage);
+        }
+        if self.dead() && self.saved() {
+            return;
+        }
+        self.sound(Sound::Named(if self.dead() { "entity.player.death" } else if matches!(cause, Cause::Flame | Cause::Burn) { "entity.player.hurt_on_fire" } else if self.air <= 0 { "entity.player.hurt_drown" } else { "entity.player.hurt" }), at);
         self.harm_done();
+    }
+    /// `thorns`: who strikes the armour is struck himself, now and then.
+    fn prick(&mut self, _: f32) {
+        let Some(id) = self.bane.filter(|b| b.1 == self.ticks && !self.shot_at).map(|b| b.0) else { return };
+        for i in 0..self.inventory.armor.len() {
+            let level = enchant::of(&self.inventory.armor[i], "thorns");
+            if level == 0 || self.random.float() >= 0.15 * level as f32 {
+                continue;
+            }
+            let hard = 1.0 + self.random.float() * 4.0;
+            let me = self.player.pos;
+            if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+                m.damage(hard, Some(me), Some(mobs::Who::Player), &mut Vec::new());
+                self.say("enchant.thorns.hit", me, 1.0, 1.0);
+            }
+            let by = enchant::worn(&self.inventory.armor[i], 2, &mut self.random);
+            items::wear(&mut self.inventory.armor[i], by);
+        }
     }
     fn harm_done(&mut self) {
         if self.dead() {
             (self.mining, self.eating, self.drawing) = (None, 0, 0);
+            (self.grave, self.hook) = (Some(self.player.pos), None);
+            self.step_down();
             self.shut();
             self.forfeit();
             // All one had lies where one fell.
             let at = [self.player.pos[0], self.player.pos[1] + 0.5, self.player.pos[2]];
-            let all: Vec<Stack> = self.inventory.slots.iter_mut().chain(&mut self.inventory.armor).map(std::mem::take).filter(|s| !s.empty()).collect();
+            let all: Vec<Stack> = self.inventory.slots.iter_mut().chain(&mut self.inventory.armor).chain([&mut self.inventory.off]).map(std::mem::take).filter(|s| !s.empty() && enchant::of(s, "vanishing_curse") == 0).collect();
             for s in all {
                 let angle = self.random.float() * std::f32::consts::TAU;
                 let far = self.random.double() * 0.6;

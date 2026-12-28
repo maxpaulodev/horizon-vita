@@ -40,6 +40,7 @@ impl Sim {
                 self.sprung.push(at);
             }
         }
+        self.chart_offers();
         for at in std::mem::take(&mut self.sprung) {
             self.dust(Bit::Happy, at, 0.6, 8);
         }
@@ -93,7 +94,7 @@ mod tests {
         (s.survival, s.wild) = (true, false);
         let (stone, planks) = (w.blocks.item("stone").unwrap(), w.blocks.item("oak_planks").unwrap());
         let offer = Offer { wants: Stack::new(stone, 10), gives: Stack::new(planks, 2), most: 3, worth: 4, discount: 0.05, ..Default::default() };
-        s.book.market = Market { deals: vec![Deal { who: 5, level: 1, homes: 0, offer }, Deal { who: 5, level: 2, homes: 0, offer }], counts: vec![(5, 1, 2), (5, 2, 1)] };
+        s.book.market = Market { deals: vec![Deal { who: 5, level: 1, homes: 0, offer, how: usize::MAX }, Deal { who: 5, level: 2, homes: 0, offer, how: usize::MAX }], counts: vec![(5, 1, 2), (5, 2, 1)] };
         let id = s.birth(Species::Villager, [0.5, 64.0, 2.5], false);
         s.mobs[0].second = 5;
         s.inventory.slots[4] = Stack::new(stone, 64);

@@ -398,8 +398,13 @@ pub fn setup(m: &Mob, s: &State, p: &mut Poses) {
                 adds(p, "hat", 1, 5.0);
             }
         }
-        S::Horse | S::Donkey | S::Mule | S::SkeletonHorse | S::ZombieHorse => horse(p, s, matches!(m.species, S::Donkey | S::Mule), m.wet, v),
-        S::Llama | S::TraderLlama => llama(p, s, false),
+        S::Horse | S::Donkey | S::Mule | S::SkeletonHorse | S::ZombieHorse => {
+            horse(p, s, matches!(m.species, S::Donkey | S::Mule), m.wet, v);
+            ["left_chest", "right_chest"].iter().for_each(|c| p.visible(c, m.is(flag::CHEST)));
+            // The reins are there while somebody holds them.
+            ["left_saddle_line", "right_saddle_line"].iter().for_each(|c| p.visible(c, m.rider.is_some()));
+        }
+        S::Llama | S::TraderLlama => llama(p, s, m.is(flag::CHEST)),
         S::Goat => {
             // `Goat.getRammingXHeadRot`.
             let low = m.count[0] as f32 / 20.0 * 30.0;
@@ -634,9 +639,6 @@ fn horse(p: &mut Poses, s: &State, donkey: bool, wet: bool, v: &[f32; 8]) {
     t[1] += speed * age;
     t[2] += speed * 2.0 * age;
     t[4] = if v[3] > 0.0 { (s.age * 0.7).mcos() } else { 0.0 };
-    for part in ["left_chest", "right_chest", "left_saddle_line", "right_saddle_line"] {
-        p.visible(part, false);
-    }
 }
 
 fn vex(p: &mut Poses, s: &State, charging: bool) {

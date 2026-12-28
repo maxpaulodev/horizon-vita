@@ -36,11 +36,14 @@ impl Recipes {
         out.market = crate::deals::Market::new(blocks);
         out.sets = p.sets.iter().map(|s| s.iter().filter_map(|n| find(n)).collect()).collect();
         for r in &p.recipes {
-            let Some(item) = find(&r.makes) else { continue };
+            // What is written on it comes after a bar.
+            let (name, more) = r.makes.split_once('|').unwrap_or((&r.makes, ""));
+            let Some(item) = find(name) else { continue };
+            let more = crate::extra::parse(blocks, more);
             if r.cells.iter().any(|&c| c != NONE && out.sets.get(c as usize).is_none_or(Vec::is_empty)) {
                 continue;
             }
-            out.craft.push(Recipe { wide: r.wide, high: r.high, cells: r.cells.clone(), makes: Stack::new(item, r.count) });
+            out.craft.push(Recipe { wide: r.wide, high: r.high, cells: r.cells.clone(), makes: Stack { more, ..Stack::new(item, r.count) } });
         }
         for c in &p.cooking {
             let (Some(item), Some(from)) = (find(&c.makes), out.sets.get(c.from as usize)) else { continue };

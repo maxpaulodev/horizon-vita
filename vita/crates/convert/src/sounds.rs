@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 /// Samples a second in the file: as much as the console's speaker gives back.
 const RATE: u32 = 24000;
 /// What is taken along besides what every block is walked on, dug and placed with: names that begin so.
-const WANTED: [&str; 87] = [
+const WANTED: [&str; 106] = [
     "ambient.cave", "ambient.underwater.enter", "ambient.underwater.exit", "enchant.thorns", "item.", "ui.", "weather.rain",
     // Blocks that do something.
     "block.anvil.", "block.bamboo_wood_", "block.barrel.", "block.beehive.", "block.bell.", "block.blastfurnace.", "block.brewing_stand.", "block.bubble_column.", "block.campfire.", "block.cherry_wood_", "block.chest.", "block.composter.",
@@ -21,10 +21,12 @@ const WANTED: [&str; 87] = [
     "block.pointed_dripstone.", "block.portal.ambient", "block.potent_sulfur.", "block.respawn_anchor.", "block.sculk_sensor.", "block.shelf.", "block.shulker_box.", "block.sniffer_egg.", "block.sponge.", "block.wet_sponge.", "block.sculk_catalyst.",
     // Who and what moves about besides the mobs, which are all taken.
     "entity.arrow.", "entity.boat.", "entity.evoker_fangs.", "entity.experience_", "entity.fish", "entity.generic.", "entity.item.", "entity.lightning_bolt.", "entity.player.", "entity.snowball.", "entity.splash_potion.", "entity.tnt.",
+    "block.amethyst_block.", "block.beacon.", "block.chiseled_bookshelf.", "block.decorated_pot.", "block.grindstone.", "block.sign.", "block.smithing_table.", "block.jukebox.",
+    "entity.armor_stand.", "entity.cushion.", "entity.egg.", "entity.ice_ball.", "entity.ender_eye.", "entity.ender_pearl.", "entity.firework_rocket.", "entity.glow_item_frame.", "entity.lingering_potion.", "entity.minecart.", "entity.wind_charge.",
     "entity.painting.", "entity.item_frame.", "item.trident.hit", "entity.puffer_fish.", "block.cave_vines.",
 ];
-/// Of those the ones that are large and never heard here.
-const UNWANTED: [&str; 8] = ["item.goat_horn", "item.elytra.flying", "item.trident.r", "item.trident.t", "item.mace", "item.armor.equip_wolf", "ui.hud", "ui.toast"];
+/// Of those the ones that are never heard here.
+const UNWANTED: [&str; 2] = ["ui.hud", "ui.toast"];
 /// The old pieces of the game's own music, which it plays now and then.
 const MUSIC: [&str; 12] = ["clark", "danny", "dry_hands", "haggstrom", "key", "living_mice", "mice_on_venus", "minecraft", "oxygene", "subwoofer_lullaby", "sweden", "wet_hands"];
 
@@ -52,6 +54,11 @@ impl Assets {
     }
 }
 
+/// The records, each by the name its event has and where it is.
+fn discs(all: &Value) -> Vec<(&str, String)> {
+    let all = all.as_object().into_iter().flatten();
+    all.filter_map(|(k, v)| Some((k.strip_prefix("music_disc.")?, format!("sounds/{}.ogg", bare(v["sounds"][0]["name"].as_str()?))))).collect()
+}
 /// An event's takes: their file, volume, pitch and weight. An event may stand for others.
 fn takes(all: &Value, event: &str, deep: u8) -> Vec<(String, f32, f32, u8)> {
     let mut out = Vec::new();
@@ -111,7 +118,7 @@ pub fn build(prepared: &Path, assets: &Path, out: &Path, list: bool) -> Result<(
     let mut events: Vec<(&str, Vec<_>)> = names.into_iter().map(|n| (n, takes(&all, n, 0))).filter(|e| !e.1.is_empty()).collect();
     events.iter_mut().for_each(|e| e.1.truncate(255));
     if list {
-        let files: BTreeSet<String> = events.iter().flat_map(|e| &e.1).map(|t| format!("sounds/{}.ogg", t.0)).chain(MUSIC.iter().map(|m| format!("sounds/music/game/{m}.ogg"))).collect();
+        let files: BTreeSet<String> = events.iter().flat_map(|e| &e.1).map(|t| format!("sounds/{}.ogg", t.0)).chain(MUSIC.iter().map(|m| format!("sounds/music/game/{m}.ogg"))).chain(discs(&all).into_iter().map(|d| d.1)).collect();
         files.iter().filter_map(|f| Some((f, assets.hash(f)?))).for_each(|(f, h)| println!("{h} {f}"));
         return Ok(());
     }
@@ -150,8 +157,17 @@ pub fn build(prepared: &Path, assets: &Path, out: &Path, list: bool) -> Result<(
             music += 1;
         }
     }
+    // Records are read as they play, each called as its event is.
+    let mut records = 0;
+    std::fs::create_dir_all(out.join("music/records")).map_err(|e| e.to_string())?;
+    for (disc, file) in discs(&all) {
+        if let Some(b) = assets.path(&file).and_then(|p| std::fs::read(p).ok()) {
+            write(out.join("music/records").join(format!("{disc}.ogg")), &b)?;
+            records += 1;
+        }
+    }
     let seconds: f64 = book.clips.iter().map(|c| c.samples as f64 / c.rate as f64).sum();
-    println!("sounds.hvs: {} events, {} takes of {:.0} s together, {} kinds of blocks, {:.1} MB; {music} pieces of music; {missing} files not found", book.events.len(), book.clips.len(), seconds, book.tones.len(), file.len() as f64 / 1e6);
+    println!("sounds.hvs: {} events, {} takes of {:.0} s together, {} kinds of blocks, {:.1} MB; {music} pieces of music and {records} records; {missing} files not found", book.events.len(), book.clips.len(), seconds, book.tones.len(), file.len() as f64 / 1e6);
     Ok(())
 }
 

@@ -64,6 +64,21 @@ pub enum Kind {
     /// With whom one trades.
     Trade(u32),
     Shelf(At, Shelf),
+    Brew(At),
+    /// The tables that make one thing of others, and the beacon.
+    Bench(At, Bench),
+    /// What an animal wears and bears: whose, and how many places its chest has.
+    Mount(u32, u8),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bench {
+    Enchant,
+    Anvil,
+    Grind,
+    Smith,
+    Loom,
+    Chart,
+    Beacon,
 }
 /// What else holds things: dispensers and droppers, hoppers, shulker boxes, and the player's own in ender chests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +87,8 @@ pub enum Shelf {
     Five,
     Box,
     Ender,
+    /// The chest of a cart or a boat.
+    Hold,
 }
 impl Shelf {
     pub fn places(self) -> usize {
@@ -91,8 +108,14 @@ pub enum Slot {
     Store(usize),
     /// One of the shapes the stonecutter offers.
     Shape(usize),
-    /// One of the trades.
+    /// One of the trades, or of what an enchanting table offers.
     Offer(usize),
+    /// The other hand.
+    Other,
+    /// A beacon's effects, and its button.
+    Power(usize),
+    /// The line an anvil gives a name on.
+    Name,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Press {
@@ -121,13 +144,45 @@ pub struct Window {
     pub trust: i32,
     /// The trades done since the world last looked.
     pub sold: Vec<usize>,
+    /// Something was moved: what comes out has to be worked out anew, by the simulation.
+    pub stale: bool,
+    /// The name an anvil gives, the item it was asked for, what it costs in levels, how many of the second thing it
+    /// takes, and whether the player lacks the levels.
+    pub title: String,
+    pub first: Stack,
+    pub cost: i32,
+    pub used: u8,
+    pub poor: bool,
+    /// What was just taken out, and what that cost.
+    pub taken: Stack,
+    pub paid: i32,
+    /// The patterns a loom offers.
+    pub weaves: Vec<u8>,
+    /// What an enchanting table asks, and one enchantment of each that it lets one see.
+    pub prices: [i32; 3],
+    pub clues: [Option<(u8, u8)>; 3],
+    /// Which offer was pressed.
+    pub wish: Option<usize>,
+    /// A beacon's steps, and the effects that are chosen: 1 and their place.
+    pub level: u8,
+    pub powers: [u8; 2],
+    /// Someone wants to write a name.
+    pub names: bool,
+    /// Whose things they are.
+    pub who: Option<crate::mobs::Species>,
+    /// Places of the grid that are not used up by what is made now.
+    pub(crate) kept: Vec<usize>,
 }
+/// The effects of a beacon, by the step that brings them, and the two of the last.
+pub const POWERS: [(u8, u8); 6] = [(1, crate::effects::SPEED), (1, crate::effects::HASTE), (2, crate::effects::RESISTANCE), (2, crate::effects::JUMP), (3, crate::effects::STRENGTH), (4, crate::effects::REGENERATION)];
 /// How many trades are in sight at once.
 pub const OFFERS: usize = 7;
 
 impl Window {
     pub fn new(kind: Kind) -> Self {
-        Self { kind, grid: [Stack::default(); 9], made: Stack::default(), carried: Stack::default(), shapes: Vec::new(), chosen: None, top: 0, offers: Vec::new(), trust: 0, sold: Vec::new() }
+        Self { kind, grid: [Stack::default(); 9], made: Stack::default(), carried: Stack::default(), shapes: Vec::new(), chosen: None, top: 0, offers: Vec::new(), trust: 0, sold: Vec::new(),
+            stale: true, title: String::new(), first: Stack::default(), cost: 0, used: 0, poor: false, taken: Stack::default(), paid: 0, weaves: Vec::new(), prices: [0; 3], clues: [None; 3], wish: None,
+            level: 0, powers: [0; 2], names: false, who: None, kept: Vec::new() }
     }
     /// How wide its crafting grid is.
     pub fn side(&self) -> usize {
@@ -139,13 +194,18 @@ impl Window {
         }
     }
     pub fn wide(&self) -> i32 {
-        if matches!(self.kind, Kind::Trade(_)) { 276 } else { 176 }
+        match self.kind {
+            Kind::Trade(_) => 276,
+            Kind::Bench(_, Bench::Beacon) => 230,
+            _ => 176,
+        }
     }
     /// The picture's height.
     pub fn high(&self) -> i32 {
         match self.kind {
             Kind::Chest(_, Some(_)) => 222,
-            Kind::Chest(..) | Kind::Shelf(_, Shelf::Box | Shelf::Ender) => 167,
+            Kind::Chest(..) | Kind::Shelf(_, Shelf::Box | Shelf::Ender | Shelf::Hold) => 167,
+            Kind::Bench(_, Bench::Beacon) => 219,
             Kind::Shelf(_, Shelf::Five) => 133,
             _ => 166,
         }
@@ -159,6 +219,7 @@ impl Window {
                 out.extend((0..ARMOR).map(|i| (Slot::Armor(i), [8, 8 + i as i32 * 18])));
                 out.extend((0..4).map(|i| (Slot::Grid(i), cell(i, 2, 98, 18))));
                 out.push((Slot::Made, [154, 28]));
+                out.push((Slot::Other, [77, 62]));
             }
             Kind::Table => {
                 out.extend((0..9).map(|i| (Slot::Grid(i), cell(i, 3, 30, 17))));
@@ -180,8 +241,50 @@ impl Window {
                 out.extend((self.top..self.offers.len().min(self.top + OFFERS)).map(|i| (Slot::Offer(i), [6, 19 + (i - self.top) as i32 * 20])));
                 out.extend([(Slot::Grid(0), [136, 37]), (Slot::Grid(1), [162, 37]), (Slot::Made, [220, 38])]);
             }
+            _ => {}
         }
-        let left = if matches!(self.kind, Kind::Trade(_)) { 108 } else { 8 };
+        match self.kind {
+            Kind::Brew(_) => out.extend([[56, 51], [79, 58], [102, 51], [79, 17], [17, 17]].iter().enumerate().map(|(i, p)| (Slot::Store(i), *p))),
+            Kind::Mount(_, n) => {
+                if self.who.is_some_and(|w| !matches!(w, crate::mobs::Species::Llama | crate::mobs::Species::TraderLlama)) {
+                    out.push((Slot::Store(0), [8, 18]));
+                }
+                if self.who.is_some_and(crate::sim::clad) {
+                    out.push((Slot::Store(1), [8, 36]));
+                }
+                let wide = (n as usize / 3).max(1);
+                out.extend((0..n as usize).map(|i| (Slot::Store(i + 2), cell(i, wide, 80, 18))));
+            }
+            Kind::Bench(_, b) => {
+                let (grid, made): (&[[i32; 2]], Option<[i32; 2]>) = match b {
+                    Bench::Anvil => (&[[27, 47], [76, 47]], Some([134, 47])),
+                    Bench::Grind => (&[[49, 19], [49, 40]], Some([129, 34])),
+                    Bench::Smith => (&[[8, 48], [26, 48], [44, 48]], Some([98, 48])),
+                    Bench::Loom => (&[[13, 26], [33, 26], [23, 45]], Some([143, 57])),
+                    Bench::Chart => (&[[15, 15], [15, 52]], Some([145, 39])),
+                    Bench::Enchant => (&[[15, 47], [35, 47]], None),
+                    Bench::Beacon => (&[[136, 110]], None),
+                };
+                if b == Bench::Anvil {
+                    out.push((Slot::Name, [59, 20]));
+                }
+                out.extend(grid.iter().enumerate().map(|(i, p)| (Slot::Grid(i), *p)));
+                out.extend(made.map(|p| (Slot::Made, p)));
+                if b == Bench::Loom {
+                    out.extend((self.top * 4..self.weaves.len().min(self.top * 4 + 16)).map(|i| (Slot::Shape(i), [60 + (i % 4) as i32 * 14, 13 + (i / 4 - self.top) as i32 * 14])));
+                }
+                if b == Bench::Enchant {
+                    out.extend((0..3).map(|i| (Slot::Offer(i), [60, 14 + i as i32 * 19])));
+                }
+                if b == Bench::Beacon {
+                    let at = [[53, 22], [77, 22], [53, 47], [77, 47], [65, 72], [144, 47], [168, 47], [164, 107]];
+                    out.extend(at.iter().enumerate().map(|(i, p)| (Slot::Power(i), *p)));
+                }
+            }
+            _ => {}
+        }
+        let beacon = matches!(self.kind, Kind::Bench(_, Bench::Beacon));
+        let left = if matches!(self.kind, Kind::Trade(_)) { 108 } else if beacon { 36 } else { 8 };
         let top = if self.high() == 222 { 140 } else { self.high() - 82 };
         out.extend((BAR..SLOTS).map(|i| (Slot::Bag(i), cell(i - BAR, 9, left, top))));
         out.extend((0..BAR).map(|i| (Slot::Bag(i), cell(i, 9, left, top + 58))));
@@ -192,20 +295,22 @@ impl Window {
         match self.kind {
             Kind::Chest(_, Some(p)) if i >= 27 => Some((p, i - 27)),
             Kind::Shelf(_, Shelf::Ender) => Some((crate::sim::ENDER, i)),
-            Kind::Chest(p, _) | Kind::Furnace(p, _) | Kind::Shelf(p, _) => Some((p, i)),
+            Kind::Chest(p, _) | Kind::Furnace(p, _) | Kind::Shelf(p, _) | Kind::Brew(p) => Some((p, i)),
+            Kind::Mount(id, _) => Some((crate::sim::Sim::pack_of(id), i)),
             _ => None,
         }
     }
-    fn place<'a>(&'a mut self, s: Slot, bag: &'a mut Inventory, stores: &'a mut BTreeMap<At, Store>) -> Option<&'a mut Stack> {
+    pub fn place<'a>(&'a mut self, s: Slot, bag: &'a mut Inventory, stores: &'a mut BTreeMap<At, Store>) -> Option<&'a mut Stack> {
         match s {
             Slot::Bag(i) => bag.slots.get_mut(i),
             Slot::Armor(i) => bag.armor.get_mut(i),
+            Slot::Other => Some(&mut bag.off),
             Slot::Grid(i) => self.grid.get_mut(i),
             Slot::Store(i) => {
                 let (p, i) = self.shelf(i)?;
                 stores.get_mut(&p)?.items.get_mut(i)
             }
-            Slot::Made | Slot::Shape(_) | Slot::Offer(_) => None,
+            Slot::Made | Slot::Shape(_) | Slot::Offer(_) | Slot::Power(_) | Slot::Name => None,
         }
     }
     /// What lies in a slot.
@@ -213,6 +318,8 @@ impl Window {
         match s {
             Slot::Bag(i) => bag.slots[i],
             Slot::Armor(i) => bag.armor[i],
+            Slot::Other => bag.off,
+            Slot::Power(_) | Slot::Name => Stack::default(),
             Slot::Grid(i) => self.grid[i],
             Slot::Made => self.made,
             Slot::Shape(i) => self.shapes.get(i).copied().unwrap_or_default(),
@@ -222,16 +329,54 @@ impl Window {
     }
     /// Whether a slot takes such a thing.
     fn takes(&self, s: Slot, what: &Stack, book: &Recipes, blocks: &Blocks) -> bool {
+        let name = || items::name(blocks, what.item);
+        let known = crate::wares::book();
         match (s, self.kind) {
-            (Slot::Armor(i), _) => what.thing().and_then(|t| t.item().armor).is_some_and(|a| a.0 == i),
-            (Slot::Made | Slot::Shape(_) | Slot::Offer(_), _) | (Slot::Store(2), Kind::Furnace(..)) => false,
-            (Slot::Store(1), Kind::Furnace(..)) => items::fuel(&items::name(blocks, what.item)) > 0 || what.name() == "bucket",
+            (Slot::Armor(i), _) => what.info().and_then(|t| t.armor).is_some_and(|a| a.0 == i),
+            (Slot::Made | Slot::Shape(_) | Slot::Offer(_) | Slot::Power(_) | Slot::Name, _) | (Slot::Store(2), Kind::Furnace(..)) => false,
+            (Slot::Store(1), Kind::Furnace(..)) => items::fuel(&name()) > 0 || what.name() == "bucket",
             (Slot::Store(0), Kind::Furnace(_, k)) => book.cook[k as usize].contains_key(&what.item),
+            (Slot::Store(i), Kind::Brew(_)) => match i {
+                0..=2 => matches!(what.name(), "potion" | "splash_potion" | "lingering_potion" | "glass_bottle"),
+                3 => {
+                    let n = name();
+                    known.brews.iter().any(|b| b.by.contains(&n))
+                }
+                _ => what.name() == "blaze_powder",
+            },
+            (Slot::Store(0), Kind::Mount(..)) => what.name() == "saddle",
+            (Slot::Store(1), Kind::Mount(..)) => self.who.is_some_and(|w| crate::sim::dresses(w, &name())),
+            // What is a box itself does not go into one.
+            (Slot::Store(_), Kind::Shelf(_, Shelf::Box)) => !name().ends_with("shulker_box"),
+            (Slot::Grid(i), Kind::Bench(_, b)) => {
+                let n = name();
+                match (b, i) {
+                    (Bench::Enchant, 1) => n == "lapis_lazuli",
+                    (Bench::Grind, _) => what.info().is_some_and(|w| w.lasts > 0) || !what.more.get().enchants.is_empty(),
+                    (Bench::Smith, 0) => known.forges.iter().any(|f| f.template == n),
+                    (Bench::Smith, 1) => known.forges.iter().any(|f| f.base.contains(&n)),
+                    (Bench::Smith, _) => known.forges.iter().any(|f| f.addition.contains(&n)),
+                    (Bench::Loom, 0) => n.ends_with("_banner"),
+                    (Bench::Loom, 1) => crate::special::dye(&n).is_some(),
+                    (Bench::Loom, _) => what.info().is_some_and(|w| !w.layers.is_empty()),
+                    (Bench::Chart, 0) => n == "filled_map",
+                    (Bench::Chart, _) => matches!(n.as_str(), "paper" | "map" | "glass_pane"),
+                    (Bench::Beacon, _) => matches!(n.as_str(), "iron_ingot" | "gold_ingot" | "diamond" | "emerald" | "netherite_ingot"),
+                    _ => true,
+                }
+            }
             _ => true,
         }
     }
+    /// How many of a thing go on a slot.
+    fn holds(&self, s: Slot, what: &Stack) -> u8 {
+        let one = matches!((s, self.kind), (Slot::Armor(_), _) | (Slot::Store(0 | 1), Kind::Mount(..)) | (Slot::Store(0..=2), Kind::Brew(_)) | (Slot::Grid(0), Kind::Bench(_, Bench::Enchant | Bench::Beacon)));
+        if one { 1 } else { most(what.item) }
+    }
     /// Works out anew what the grid makes.
-    pub fn refresh(&mut self, book: &Recipes) {
+    pub fn refresh(&mut self, book: &Recipes, blocks: &Blocks) {
+        self.stale = true;
+        self.kept.clear();
         if self.kind == Kind::Cutter {
             let stone = self.grid[0];
             let shapes: Vec<Stack> = if stone.empty() { Vec::new() } else { book.cut.iter().filter(|c| c.0 == stone.item).map(|c| c.1).collect() };
@@ -246,7 +391,12 @@ impl Window {
             self.made = found.map(|i| self.offers[i]).filter(|o| !o.out()).map_or_else(Stack::default, |o| o.gives);
         } else if self.side() > 0 {
             let side = self.side();
-            self.made = book.made(&self.grid[..side * side], side).unwrap_or_default();
+            let grid = &self.grid[..side * side];
+            self.made = book.made(grid, side).unwrap_or_default();
+            // What looks at more than which things lie there comes first: a banner on a banner, a dye on a full box.
+            if let Some((made, kept)) = crate::special::craft(grid, side, blocks) {
+                (self.made, self.kept) = (made, kept);
+            }
         }
     }
     /// `MerchantMenu.tryMoveItems`: what the chosen trade takes goes from the bag to its places.
@@ -283,7 +433,26 @@ impl Window {
             }
             return;
         }
-        for s in self.grid.iter_mut().filter(|s| !s.empty()) {
+        if let Kind::Bench(_, b) = self.kind {
+            (self.taken, self.paid) = (self.made, self.cost);
+            match b {
+                Bench::Anvil => {
+                    self.grid[0] = Stack::default();
+                    let n = if self.used > 0 { self.used } else { u8::MAX };
+                    self.grid[1].take(n);
+                }
+                Bench::Grind => (self.grid[0], self.grid[1]) = Default::default(),
+                Bench::Loom => {
+                    self.grid[0].take(1);
+                    self.grid[1].take(1);
+                }
+                _ => self.grid[..3].iter_mut().for_each(|s| _ = s.take(1)),
+            }
+            (self.made, self.stale) = (Stack::default(), true);
+            return;
+        }
+        let kept = std::mem::take(&mut self.kept);
+        for (_, s) in self.grid.iter_mut().enumerate().filter(|(i, s)| !s.empty() && !kept.contains(i)) {
             let back = left_over(blocks, s.item);
             s.take(1);
             if let Some(back) = back {
@@ -299,21 +468,24 @@ impl Window {
     pub fn press(&mut self, s: Slot, how: Press, bag: &mut Inventory, stores: &mut BTreeMap<At, Store>, book: &Recipes, blocks: &Blocks) {
         match (s, how) {
             (Slot::Shape(i), _) => self.chosen = Some(i),
+            (Slot::Offer(i), _) if matches!(self.kind, Kind::Bench(..)) => self.wish = Some(i),
+            (Slot::Name, _) => self.names = true,
+            (Slot::Power(i), _) => self.choose(i),
             (Slot::Offer(i), _) => self.lay_out(i, bag),
             (Slot::Made, Press::Quick) => {
                 // As many as the grid and the bag allow.
                 let what = self.made;
-                for _ in 0..64 {
-                    if self.made.empty() || self.made.item != what.item || !room(bag, &self.made) {
+                for _ in 0..if matches!(self.kind, Kind::Bench(..)) { 1 } else { 64 } {
+                    if self.made.empty() || self.poor || self.made.item != what.item || !room(bag, &self.made) {
                         break;
                     }
                     bag.give(self.made);
                     self.consume(blocks, bag);
-                    self.refresh(book);
+                    self.refresh(book, blocks);
                 }
             }
             (Slot::Made, _) => {
-                if !self.made.empty() && Recipes::room(&self.carried, &self.made) {
+                if !self.made.empty() && !self.poor && Recipes::room(&self.carried, &self.made) {
                     self.carried = Stack { count: self.carried.count + self.made.count, ..self.made };
                     self.consume(blocks, bag);
                 }
@@ -324,9 +496,9 @@ impl Window {
                     return;
                 }
                 for to in self.other_side(s, &what, book, blocks) {
+                    let most = self.holds(to, &what);
                     if let Some(t) = self.place(to, bag, stores) {
-                        // Armour goes on one at a time by itself: it does not stack.
-                        t.put(&mut what);
+                        t.put_some(&mut what, most);
                     }
                 }
                 if let Some(t) = self.place(s, bag, stores) {
@@ -336,7 +508,32 @@ impl Window {
             _ => {
                 let takes = self.carried.empty() || self.takes(s, &self.carried, book, blocks);
                 let mut hand = self.carried;
+                let most_there = self.holds(s, &hand);
+                let fits = |s: &Stack| s.name().ends_with("bundle");
                 let Some(t) = self.place(s, bag, stores) else { return };
+                // `BundleItem.overrideStackedOnOther` and `overrideOtherStackedOnMe`.
+                if fits(&hand) && (!t.empty() && how == Press::Whole && !fits(t) || t.empty() && how == Press::Part) {
+                    if t.empty() {
+                        if let Some(out) = crate::special::unstow(&mut hand, 0) {
+                            *t = out;
+                        }
+                    } else {
+                        crate::special::stow(&mut hand, t);
+                    }
+                    self.carried = hand;
+                    self.refresh(book, blocks);
+                    return;
+                }
+                if fits(t) && (hand.empty() && how == Press::Part || !hand.empty() && how == Press::Whole) {
+                    if hand.empty() {
+                        hand = crate::special::unstow(t, 0).unwrap_or_default();
+                    } else {
+                        crate::special::stow(t, &mut hand);
+                    }
+                    self.carried = if hand.empty() { Stack::default() } else { hand };
+                    self.refresh(book, blocks);
+                    return;
+                }
                 if hand.empty() {
                     let n = if how == Press::Part { t.count.div_ceil(2) } else { t.count };
                     hand = t.take(n);
@@ -348,18 +545,18 @@ impl Window {
                 } else if t.empty() || t.like(&hand) {
                     if how == Press::Part {
                         let mut one = hand.take(1);
-                        t.put(&mut one);
+                        t.put_some(&mut one, most_there);
                         hand = if hand.empty() { one } else { Stack { count: hand.count + one.count, ..hand } };
                     } else {
-                        t.put(&mut hand);
+                        t.put_some(&mut hand, most_there);
                     }
-                } else {
+                } else if hand.count <= most_there {
                     std::mem::swap(t, &mut hand);
                 }
                 self.carried = if hand.empty() { Stack::default() } else { hand };
             }
         }
-        self.refresh(book);
+        self.refresh(book, blocks);
     }
     /// Where a quick move from `s` goes, likes first.
     fn other_side(&self, s: Slot, what: &Stack, book: &Recipes, blocks: &Blocks) -> Vec<Slot> {
@@ -371,6 +568,14 @@ impl Window {
             Kind::Furnace(..) => (0..2).map(Slot::Store).filter(|&t| self.takes(t, what, book, blocks)).collect(),
             Kind::Bag => (0..ARMOR).map(Slot::Armor).filter(|&t| self.takes(t, what, book, blocks)).collect(),
             Kind::Trade(_) => (0..2).map(Slot::Grid).collect(),
+            Kind::Brew(_) => (0..5).map(Slot::Store).filter(|&t| self.takes(t, what, book, blocks)).collect(),
+            Kind::Mount(_, n) => (0..2 + n as usize).map(Slot::Store).filter(|&t| self.takes(t, what, book, blocks)).collect(),
+            // `EnchantmentMenu.quickMoveStack`: lapis is only ever the price.
+            Kind::Bench(_, Bench::Enchant) if what.name() == "lapis_lazuli" => vec![Slot::Grid(1)],
+            Kind::Bench(_, _) => {
+                let slots = self.slots();
+                slots.into_iter().map(|s| s.0).filter(|&t| matches!(t, Slot::Grid(_)) && self.takes(t, what, book, blocks)).collect()
+            }
             Kind::Cutter if book.cut.iter().any(|c| c.0 == what.item) => vec![Slot::Grid(0)],
             _ => Vec::new(),
         };
@@ -378,6 +583,22 @@ impl Window {
             to.extend(if from < BAR { BAR..SLOTS } else { 0..BAR }.map(Slot::Bag));
         }
         to
+    }
+    /// A beacon's button: an effect its steps allow, or the one that says yes.
+    fn choose(&mut self, i: usize) {
+        match i {
+            0..=4 if self.level >= POWERS[i].0 => {
+                let same = self.powers[1] > 0 && self.powers[1] == self.powers[0];
+                self.powers[0] = POWERS[i].1 + 1;
+                if same {
+                    self.powers[1] = self.powers[0];
+                }
+            }
+            5 if self.level >= 4 => self.powers[1] = POWERS[5].1 + 1,
+            6 if self.level >= 4 && self.powers[0] > 0 => self.powers[1] = self.powers[0],
+            7 => self.wish = Some(0),
+            _ => {}
+        }
     }
     /// Takes back what lies about in it; returns what the bag has no room for.
     pub fn close(&mut self, bag: &mut Inventory) -> Vec<Stack> {

@@ -21,6 +21,14 @@ pub struct Area {
     pub changed: [bool; 9],
 }
 
+/// A place whose light is to be mended, more than once if it changed more than once: whether it lets less through than before, and whether it shines less.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dim {
+    pub at: [i32; 3],
+    denser: bool,
+    duller: bool,
+}
+
 impl Area {
     pub fn new(columns: [Option<Arc<Column>>; 9], at: (i32, i32), floor: i32, height: i32) -> Self {
         Self { columns, at, floor, height, stale: [0; 9], shaped: [0; 9], changed: [false; 9] }
@@ -64,10 +72,12 @@ impl Area {
         }
     }
 
-    pub fn set(&mut self, blocks: &Blocks, x: i32, y: i32, z: i32, id: u16) -> bool {
-        let Some((old, light)) = self.get(x, y, z) else { return false };
+    /// Sets a block and leaves the light as it was. `None` where nothing changed, else how the light has to: see
+    /// [`Dim`].
+    pub fn set(&mut self, blocks: &Blocks, x: i32, y: i32, z: i32, id: u16) -> Option<Option<Dim>> {
+        let (old, _) = self.get(x, y, z)?;
         if old == id {
-            return false;
+            return None;
         }
         self.with(x, y, z, |s, i| s.blocks[i] = id);
         self.shaped = self.stale;
@@ -77,28 +87,44 @@ impl Area {
             Arc::make_mut(c).lively |= 1 << ((y - self.floor) as usize / S);
         }
         let (a, b) = (blocks.get(old), blocks.get(id));
-        if (a.opacity, a.glow) != (b.opacity, b.glow) {
-            for shift in [4, 0] {
-                self.relight(blocks, [x, y, z], light >> shift & 15, shift);
-            }
-        }
-        true
+        Some(((a.opacity, a.glow) != (b.opacity, b.glow)).then(|| Dim { at: [x, y, z], denser: b.opacity > a.opacity, duller: b.glow < a.glow }))
     }
 
-    /// First takes away all light that came through the cell, then lets what is left flow back.
-    fn relight(&mut self, blocks: &Blocks, at: [i32; 3], old: u8, shift: u8) {
+    /// Mends the light after many changes at once, as `LightEngine.runLightUpdates` does: first takes away all that
+    /// came through the cells that got darker, then lets what is left flow back.
+    pub fn relight(&mut self, blocks: &Blocks, all: &[Dim]) {
+        for shift in [4, 0] {
+            self.flow(blocks, all, shift);
+        }
+    }
+    fn flow(&mut self, blocks: &Blocks, all: &[Dim], shift: u8) {
         let sky = shift == 4;
         let put = |area: &mut Self, p: [i32; 3], l: u8| area.with(p[0], p[1], p[2], |s, i| s.light[i] = s.light[i] & !(15 << shift) | l << shift);
-        let mut gone = VecDeque::from([(at, old)]);
-        let mut flow = VecDeque::new();
-        if old > 0 {
-            put(self, at, 0);
+        let (mut gone, mut flow) = (VecDeque::new(), VecDeque::new());
+        for d in all {
+            let at = d.at;
+            let Some((id, light)) = self.get(at[0], at[1], at[2]) else { continue };
+            let (have, glow) = (light >> shift & 15, if sky { 0 } else { blocks.get(id).glow });
+            if glow < have && (d.denser || !sky && d.duller) {
+                put(self, at, 0);
+                gone.push_back((at, have));
+            } else {
+                // Nothing gets darker for this: what is around it may shine into it now.
+                for (d, dir) in DIRS.iter().enumerate() {
+                    let n = [at[0] + dir[0], at[1] + dir[1], at[2] + dir[2]];
+                    match self.get(n[0], n[1], n[2]) {
+                        Some((_, light)) if light >> shift & 15 > 1 => flow.push_back((n, light >> shift & 15)),
+                        // Above the world is open sky.
+                        None if sky && d == 1 && n[1] >= self.floor + self.height => flow.push_back((n, 15)),
+                        _ => {}
+                    }
+                }
+            }
         }
         while let Some((p, l)) = gone.pop_front() {
             for (d, dir) in DIRS.iter().enumerate() {
                 let n = [p[0] + dir[0], p[1] + dir[1], p[2] + dir[2]];
                 let Some((id, light)) = self.get(n[0], n[1], n[2]) else {
-                    // Above the world is open sky.
                     if sky && d == 1 && n[1] >= self.floor + self.height {
                         flow.push_back((n, 15));
                     }
@@ -121,11 +147,12 @@ impl Area {
                 }
             }
         }
-        if !sky && let Some((id, _)) = self.get(at[0], at[1], at[2]) {
+        for d in all.iter().filter(|_| !sky) {
+            let Some((id, light)) = self.get(d.at[0], d.at[1], d.at[2]) else { continue };
             let glow = blocks.get(id).glow;
-            if glow > 0 {
-                put(self, at, glow);
-                flow.push_back((at, glow));
+            if glow > 0 && glow >= light & 15 {
+                put(self, d.at, glow);
+                flow.push_back((d.at, glow));
             }
         }
         while let Some((p, l)) = flow.pop_front() {
@@ -232,7 +259,7 @@ mod tests {
         let blocks = Blocks::new(&states);
         let optics: Vec<(u8, u8)> = states.iter().map(|s| (s.opacity, s.glow)).collect();
         let id = |n: &str| blocks.state(n).unwrap();
-        let kinds = [0, 0, 0, id("stone"), id("stone"), id("torch"), id("water[level=0]"), id("oak_fence")];
+        let kinds = [0, 0, id("lava[level=0]"), id("stone"), id("stone"), id("torch"), id("water[level=0]"), id("oak_fence")];
         let mut columns: Vec<Column> = (0..9).map(|i| Column { x: i % 3 - 1, z: i / 3 - 1, sections: vec![Some(Section::new(0)), Some(Section::new(0)), None], tints: [[[0; 3]; 3]; 16], ..Default::default() }).collect();
         for c in &mut columns {
             c.sections[0].as_mut().unwrap().blocks.fill(id("stone"));
@@ -244,9 +271,16 @@ mod tests {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
             (seed >> 16) % n
         };
+        let mut dim: Vec<Dim> = Vec::new();
         for i in 0..600 {
             let p = [random(16) as i32, random(26) as i32 - 9, random(16) as i32];
-            area.set(&blocks, p[0], p[1], p[2], kinds[random(8) as usize]);
+            if let Some(Some(d)) = area.set(&blocks, p[0], p[1], p[2], kinds[random(8) as usize]) {
+                dim.push(d);
+            }
+            // One at a time, and many together.
+            if i % 120 < 60 || i % 20 == 19 {
+                area.relight(&blocks, &std::mem::take(&mut dim));
+            }
             if i % 60 != 59 {
                 continue;
             }
@@ -268,9 +302,9 @@ mod tests {
         let column = |i: i32| Some(Arc::new(Column { x: i % 3, z: i / 3, sections: vec![Some(Section::new(15)); 2], tints: [[[0; 3]; 3]; 16], ..Default::default() }));
         let mut a = Area::new(std::array::from_fn(|i| column(i as i32)), (1, 1), 0, 32);
         // Same light in and out, so that only the block itself counts.
-        assert!(a.set(&blocks, 16, 15, 20, blocks.state("oak_fence").unwrap()));
+        assert!(a.set(&blocks, 16, 15, 20, blocks.state("oak_fence").unwrap()).is_some());
         assert_eq!(a.stale, [0, 0, 0, 3, 3, 0, 0, 0, 0]);
         assert_eq!(a.changed.iter().filter(|c| **c).count(), 1);
-        assert!(!a.set(&blocks, 16, 200, 20, 1));
+        assert!(a.set(&blocks, 16, 200, 20, 1).is_none());
     }
 }

@@ -9,7 +9,8 @@ mod ways;
 
 pub use crate::specks::Bit;
 use crate::blocks::World;
-use crate::items::Thing;
+use crate::effects::{self, Effect, Effects};
+use crate::items::{Stack, Thing};
 use crate::math::Vec3;
 use crate::random::Random;
 use crate::sound::{Cry, Sound};
@@ -75,7 +76,13 @@ pub mod flag {
     /// In a long leap: the air does not slow it.
     pub const SOARS: u64 = 1 << 34;
     /// Those kept with a saved mob.
-    pub const KEPT: u64 = TAME | SIT | SHORN | NECTAR | STUNG | EGG | LEFT_LOST | RIGHT_LOST | SCREAMS | KEEP | TRAP;
+    /// It bears a chest; a lead holds it; it stays as young as it is.
+    pub const CHEST: u64 = 1 << 35;
+    pub const HELD: u64 = 1 << 36;
+    pub const LOCKED: u64 = 1 << 37;
+    /// A creeper that lightning struck.
+    pub const CHARGED: u64 = 1 << 38;
+    pub const KEPT: u64 = CHEST | LOCKED | CHARGED | TAME | SIT | SHORN | NECTAR | STUNG | EGG | LEFT_LOST | RIGHT_LOST | SCREAMS | KEEP | TRAP;
 }
 
 /// Whom a mob is after, or who struck it.
@@ -87,29 +94,35 @@ pub enum Who {
 /// What a blow leaves behind, and for how many ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ill {
-    Poison(i32),
-    Slow(i32),
-    Hunger(i32),
-    Weak(i32),
+    Has(Effect),
     Fire(i32),
-    /// Darkness before the eyes.
-    Dark(i32),
-    /// Tired arms.
-    Fatigue(i32),
-    Freeze(i32),
+}
+impl Ill {
+    pub const fn new(kind: u8, ticks: i32) -> Self {
+        Ill::Has(Effect::new(kind, ticks, 0))
+    }
 }
 /// Slowness, poison and weakness, a bit for each.
-pub fn ills(all: &[Ill]) -> u8 {
-    all.iter().fold(0, |b, i| b | match i {
-        Ill::Slow(_) => 1,
-        Ill::Poison(_) => 2,
-        Ill::Weak(_) => 4,
-        _ => 0,
-    })
+pub fn ills(all: &Effects) -> u8 {
+    [effects::SLOWNESS, effects::POISON, effects::WEAKNESS].iter().enumerate().map(|(i, &k)| (all.has(k) as u8) << i).sum()
+}
+/// What a rider makes his mount do in the next tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reins {
+    pub ahead: f32,
+    pub side: f32,
+    pub up: f32,
+    pub speed: f32,
+    /// Degrees.
+    pub yaw: f32,
+    pub pitch: f32,
+    /// How high it is to jump, 0 to 1.
+    pub leap: f32,
 }
 /// What flies from one to another.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Shot {
+    #[default]
     Arrow,
     /// Arrows of strays, bogged and parched.
     Slow,
@@ -120,9 +133,17 @@ pub enum Shot {
     /// A frostbite's.
     Ice,
     Wind,
-    /// Witches': harm, slowness, poison and weakness, by the liquid's colour.
-    Potion(Ill),
-    Harm,
+    /// Witches', by the place of the potion.
+    Potion(u8),
+    // What the player throws.
+    Snowball,
+    Egg,
+    Pearl,
+    Bottle,
+    Splash,
+    Linger,
+    Eye,
+    Rocket,
 }
 
 /// What a mob does to the world around it, carried out after all have moved.
@@ -350,7 +371,7 @@ pub struct Mob {
     pub angry_at: Option<Who>,
     pub anger: i32,
     pub by_player: bool,
-    pub ills: Vec<Ill>,
+    pub ills: Effects,
     pub random: Random,
     pub foe: Option<Who>,
     pub raised: bool,
@@ -379,6 +400,28 @@ pub struct Mob {
     pub busy: bool,
     pub mount: Option<u32>,
     pub rider: Option<u32>,
+    /// What somebody has named it.
+    pub name: String,
+    /// Its saddle, and its armour or carpet.
+    pub saddle: Stack,
+    pub gear: Stack,
+    /// Armour of helmet, chestplate, leggings and boots on the dead: 1 and its place in `looks::MAILS`.
+    pub wears: [Stack; 4],
+    /// How far it trusts whoever tries to ride it, and how high it jumps.
+    pub temper: i32,
+    pub spring: f32,
+    /// Ticks until it can dash again, and how long a pig still runs: of how many, and how many are over.
+    pub dash: i32,
+    pub boost: (i32, i32),
+    /// What its rider wants of it.
+    pub reins: Option<Reins>,
+    /// Its lead, where the other end of that is, and whether it is taut.
+    pub tie: Option<crate::sim::Tie>,
+    pub held_at: Option<[f64; 3]>,
+    pub pulled: bool,
+    /// How much of its armour the blow it takes goes through, and what the weapon has of looting.
+    pub pierced: f32,
+    pub looting: u8,
     /// Who called it: an evoker its vexes.
     pub owner: Option<u32>,
     /// The one it walks behind.
@@ -400,6 +443,8 @@ pub struct Mob {
     up: f32,
     jump: bool,
     jump_wait: i32,
+    /// The rider moves it now.
+    rode: bool,
     /// It hangs in the air and does not fall.
     afloat: bool,
     /// It was small a tick ago.
@@ -493,7 +538,7 @@ impl Mob {
             angry_at: None,
             anger: 0,
             by_player: false,
-            ills: Vec::new(),
+            ills: Effects::default(),
             random,
             foe: None,
             raised: false,
@@ -514,6 +559,20 @@ impl Mob {
             busy: false,
             mount: None,
             rider: None,
+            name: String::new(),
+            saddle: Stack::default(),
+            gear: Stack::default(),
+            wears: [Stack::default(); 4],
+            temper: 0,
+            spring: 0.5,
+            dash: 0,
+            boost: (0, 0),
+            reins: None,
+            tie: None,
+            held_at: None,
+            pulled: false,
+            pierced: 0.0,
+            looting: 0,
             owner: None,
             leader: None,
             becomes: None,
@@ -532,6 +591,7 @@ impl Mob {
             up: 0.0,
             jump: false,
             jump_wait: 0,
+            rode: false,
             afloat: false,
             small: false,
             glides: false,
@@ -689,9 +749,13 @@ impl Mob {
             return false;
         }
         let Some(amount) = ways::struck(self, amount, by, events) else { return false };
-        // `CombatRules.getDamageAfterAbsorb`.
-        let armor = self.kind().armor;
-        self.health -= if armor > 0.0 && from.is_some() { amount * (1.0 - (armor - amount / 2.0).clamp(armor * 0.2, 20.0) / 25.0) } else { amount };
+        // `CombatRules.getDamageAfterAbsorb`, and then what the armour is enchanted with.
+        let plates = self.wears.iter().filter_map(|s| s.info()?.armor);
+        let (points, tough) = plates.fold((0.0, 0.0), |a, p| (a.0 + p.1 as f32, a.1 + p.2));
+        let armor = (self.kind().armor + points + crate::sim::plate(self.gear.name())) * (1.0 - self.pierced).max(0.0);
+        let stands = from.is_some() || by.is_some();
+        let left = if armor > 0.0 && stands { amount * (1.0 - (armor - amount / (2.0 + tough / 4.0)).clamp(armor * 0.2, 20.0) / 25.0) } else { amount };
+        self.health -= if stands && points > 0.0 { crate::enchant::shielded(left, &self.wears, crate::enchant::Harm::Plain) } else { left };
         (self.hurt, self.hurt_at, self.love) = (10, self.age, 0);
         self.by_player |= by == Some(Who::Player);
         if by.is_some() || from.is_some() {
@@ -708,19 +772,28 @@ impl Mob {
     }
     /// An illness, unless it has it for longer already.
     pub fn sicken(&mut self, ill: Ill) {
+        match ill {
+            Ill::Fire(t) => self.fire = self.fire.max(t),
+            Ill::Has(e) => self.affect(e, 1.0, &mut Vec::new()),
+        }
+    }
+    /// `LivingEntity.canBeAffected`, `MobEffect.applyInstantenousEffect` and the rest: `part` of it for who is only
+    /// near where a bottle broke.
+    pub fn affect(&mut self, e: Effect, part: f32, events: &mut Vec<Event>) {
+        use effects as fx;
         let undead = self.kind().undead;
-        if undead && matches!(ill, Ill::Poison(_)) || matches!(self.species, Species::Spider | Species::CaveSpider) && matches!(ill, Ill::Poison(_)) {
+        let spider = matches!(self.species, Species::Spider | Species::CaveSpider);
+        if undead && matches!(e.kind, fx::POISON | fx::REGENERATION) || spider && e.kind == fx::POISON || !self.alive() {
             return;
         }
-        if let Ill::Fire(t) = ill {
-            self.fire = self.fire.max(t);
-            return;
+        match e.kind {
+            fx::HEALTH | fx::DAMAGE if (e.kind == fx::HEALTH) != undead => self.health = (self.health + ((4 << e.amp) as f32 * part + 0.5).floor()).min(self.most),
+            fx::HEALTH | fx::DAMAGE => _ = self.damage(((6 << e.amp) as f32 * part + 0.5).floor(), None, None, events),
+            _ => self.ills.add(e),
         }
-        self.ills.retain(|i| std::mem::discriminant(i) != std::mem::discriminant(&ill));
-        self.ills.push(ill);
     }
     pub fn slowed(&self) -> bool {
-        self.ills.iter().any(|i| matches!(i, Ill::Slow(_) | Ill::Freeze(_)))
+        self.ills.has(effects::FREEZING)
     }
     fn cry(&self, cry: Cry) -> Event {
         let high = match self.species {
@@ -744,6 +817,156 @@ impl Mob {
         let l = (x * x + z * z).sqrt().max(1e-4);
         let v = &mut self.velocity;
         *v = [v[0] / 2.0 - (x / l) as f32 * power, if self.on_ground { (v[1] / 2.0 + power).min(0.4) } else { v[1] }, v[2] / 2.0 - (z / l) as f32 * power];
+    }
+    /// `LivingEntity.travelRidden`, `AbstractHorse.tickRidden` and `executeRidersJump`.
+    fn ridden(&mut self, cx: &mut Cx, r: Reins) {
+        self.stop();
+        (self.foe, self.graze) = (None, 0);
+        self.count[1] = 0;
+        let camel = self.species == Species::Camel;
+        if camel && goals::minds::refuses(self) {
+            if r.ahead > 0.0 && self.is(flag::SIT) {
+                goals::minds::stand_up(self, cx);
+            }
+            self.travel(cx.w);
+            return;
+        }
+        (self.yaw, self.body_yaw, self.head_yaw, self.pitch) = (r.yaw, r.yaw, r.yaw, r.pitch);
+        let swims = matches!(self.species, Species::Nautilus | Species::ZombieNautilus);
+        if r.leap > 0.0 && (self.on_ground || swims) {
+            let look = ahead(r.yaw, if swims { r.pitch } else { 0.0 });
+            if camel || swims {
+                let far = if camel { 22.2222 } else if self.wet { 1.2 } else { 0.5 } * r.leap * self.pace;
+                (0..3).for_each(|i| self.velocity[i] += look[i] * far);
+                if camel {
+                    self.velocity[1] += 1.4285 * r.leap * 0.42;
+                }
+                self.dash = if camel { 55 } else { 40 };
+                self.say(if camel { "entity.camel.dash" } else { "entity.nautilus.dash" }, cx.events);
+            } else {
+                self.velocity[1] = self.spring * r.leap;
+                if r.ahead > 0.0 {
+                    self.velocity[0] += look[0] * 0.4 * r.leap;
+                    self.velocity[2] += look[2] * 0.4 * r.leap;
+                }
+                self.rear();
+                self.say(match self.species { Species::Donkey => "entity.donkey.jump", Species::Mule => "entity.mule.jump", _ => "entity.horse.jump" }, cx.events);
+            }
+            self.on_ground = false;
+        }
+        let input = [r.side, r.up, r.ahead];
+        (self.side, self.up, self.ahead) = (input[0], input[1], input[2]);
+        self.speed_now = r.speed;
+        self.speed = r.speed;
+        if self.wet && !swims && r.ahead > 0.0 && self.under {
+            self.velocity[1] += 0.04;
+        }
+        self.rode = true;
+        self.travel(cx.w);
+        self.rode = false;
+        ways::live(self, cx);
+        self.voice(cx);
+    }
+    /// `PathfinderMob.closeRangeLeashBehaviour`: it follows whoever holds its lead.
+    fn on_lead(&mut self, cx: &mut Cx) {
+        let Some(to) = self.held_at else { return };
+        if std::mem::take(&mut self.pulled) || self.rider.is_some() || self.is(flag::SIT) {
+            return;
+        }
+        let far = distance2(self.at, to).sqrt();
+        if far > 3.0 && self.idle_nav() && (self.age as u32).wrapping_add(self.id).is_multiple_of(5) {
+            let k = ((far - 2.0) / far).max(0.0);
+            let spot = std::array::from_fn(|i| self.at[i] + (to[i] - self.at[i]) * k);
+            self.go_to(cx, spot, 1, 1.0);
+        }
+    }
+    /// Where whoever rides it sits; his own seat is `foot` above his feet. (`EntityAttachments.PASSENGER`.)
+    pub fn seat(&self, foot: f64) -> [f64; 3] {
+        use Species as S;
+        let (up, ahead) = match self.species {
+            S::Horse => (1.44375, 0.0),
+            S::Donkey => (1.1125, 0.0),
+            S::Mule => (1.2125, 0.0),
+            S::SkeletonHorse | S::ZombieHorse => (1.31875, 0.0),
+            S::Camel => (if self.is(flag::SIT) { 2.2 - 1.43 + 0.2 } else { 2.0 }, 0.5),
+            S::Pig => (0.86875, 0.0),
+            S::Llama | S::TraderLlama => (1.37, -0.3),
+            S::Nautilus | S::ZombieNautilus => (1.1375, 0.0),
+            S::Chicken => (0.7, -0.1),
+            S::Spider | S::CaveSpider => (0.765 * self.height() as f64 / 0.9, 0.0),
+            S::Ravager => (2.2625, -0.0625),
+            _ => (self.height() as f64, 0.0),
+        };
+        let k = if self.baby() { 0.5 } else { 1.0 };
+        let (s, c) = self.body_yaw.to_radians().sin_cos();
+        [self.at[0] - (s as f64) * ahead * k, self.at[1] + up * k - foot, self.at[2] + c as f64 * ahead * k]
+    }
+    /// How far below its feet the place it is held by lies when it rides: `EntityAttachments.VEHICLE`.
+    pub fn foot(&self) -> f64 {
+        use Species as S;
+        let k = if self.baby() { 0.5 } else { 1.0 };
+        k * match self.species {
+            S::Zombie | S::ZombieVillager | S::Husk | S::Drowned | S::Frostbite | S::Skeleton | S::Stray | S::Bogged | S::Parched => 0.7,
+            S::Pillager | S::Vindicator | S::Evoker | S::Villager | S::WanderingTrader | S::Witch => 0.6,
+            _ => 0.0,
+        }
+    }
+    /// It stands on its hind legs.
+    pub fn rear(&mut self) {
+        if matches!(self.species, Species::Horse | Species::Donkey | Species::Mule | Species::SkeletonHorse | Species::ZombieHorse) {
+            self.count[1] = 20;
+        }
+    }
+    pub fn anger_cry(&self) -> &'static str {
+        match self.species {
+            Species::Donkey => "entity.donkey.angry",
+            Species::Mule => "entity.mule.angry",
+            Species::Llama | Species::TraderLlama => "entity.llama.angry",
+            Species::ZombieHorse => "entity.zombie_horse.ambient",
+            Species::SkeletonHorse => "entity.skeleton_horse.ambient",
+            _ => "entity.horse.angry",
+        }
+    }
+    /// How strong a llama is, which is how much it carries: 1 to 5.
+    pub fn burden(&self) -> i32 {
+        self.size.clamp(1, 5)
+    }
+    /// `AbstractHorse.handleEating`, `Llama.handleEating`. `None` for what it does not eat, else whether it did.
+    pub fn graze_on(&mut self, food: &str) -> Option<bool> {
+        let llama = matches!(self.species, Species::Llama | Species::TraderLlama);
+        let (heal, age, temper, loves) = match food {
+            "wheat" if llama => (2.0, 10, 3, false),
+            "hay_block" if llama => (10.0, 90, 6, true),
+            _ if llama => return None,
+            "red_mushroom" if self.species == Species::ZombieHorse => (3.0, 0, 3, false),
+            _ if matches!(self.species, Species::ZombieHorse | Species::SkeletonHorse) => return None,
+            "wheat" => (2.0, 20, 3, false),
+            "sugar" => (1.0, 30, 3, false),
+            "hay_block" => (20.0, 180, 0, false),
+            "apple" | "carrot" => (3.0, 60, 3, false),
+            "golden_carrot" => (4.0, 60, 5, true),
+            "golden_apple" | "enchanted_golden_apple" => (10.0, 240, 10, true),
+            _ => return None,
+        };
+        let tame = self.is(flag::TAME);
+        let mut used = false;
+        if loves && tame && self.growth == 0 && self.love == 0 && self.species != Species::Mule {
+            (self.love, used) = (600, true);
+        }
+        if self.health < self.most {
+            self.health = (self.health + heal).min(self.most);
+            used = true;
+        }
+        if self.baby() && age > 0 && !self.is(flag::LOCKED) {
+            self.growth = (self.growth + age * 20).min(-1);
+            used = true;
+        }
+        let most = if llama { 30 } else { 100 };
+        if temper > 0 && (used || !tame) && self.temper < most {
+            self.temper += temper;
+            used = true;
+        }
+        Some(used)
     }
     pub fn eats(&self, food: &str) -> bool {
         self.kind().food.contains(&food)
@@ -900,6 +1123,15 @@ impl Mob {
         self.temper(cx);
         self.velocity.iter_mut().filter(|v| v.abs() < 0.003).for_each(|v| *v = 0.0);
 
+        if self.is(flag::LOCKED) && self.growth < 0 {
+            self.growth -= 1;
+        }
+        self.dash = (self.dash - 1).max(0);
+        if let Some(r) = self.reins.take() {
+            self.ridden(cx, r);
+            return;
+        }
+        self.on_lead(cx);
         if self.busy {
             // `TradeWithPlayer`, `LookAtTradingPlayer`.
             self.stop();
@@ -960,7 +1192,16 @@ impl Mob {
         let bright = sky.saturating_sub(cx.dark).max(block) as f32 / 15.0;
         let bright = bright / (4.0 - 3.0 * bright);
         if burns && bright > 0.5 && cx.dark < 4 && open && !self.wet && !rained && self.random.float() * 30.0 < (bright - 0.4) * 2.0 {
-            self.fire = self.fire.max(160);
+            // Whoever wears something on the head is spared until that is worn out.
+            let hat = &mut self.wears[0];
+            if hat.empty() {
+                self.fire = self.fire.max(160);
+            } else if let Some(lasts) = hat.info().map(|i| i.lasts).filter(|l| *l > 0) {
+                hat.worn += self.random.int(2) as u16;
+                if hat.worn >= lasts {
+                    *hat = Stack::default();
+                }
+            }
         }
         // `WaterAnimal` and all others: some live in water only, most never, and some do not mind.
         let k = self.kind();
@@ -1003,19 +1244,10 @@ impl Mob {
             }
         }
         if !self.ills.is_empty() {
-            let mut poisoned = false;
-            self.ills.retain_mut(|i| match i {
-                Ill::Poison(t) => {
-                    *t -= 1;
-                    poisoned |= *t % 25 == 0;
-                    *t > 0
-                }
-                Ill::Slow(t) | Ill::Hunger(t) | Ill::Weak(t) | Ill::Fire(t) | Ill::Dark(t) | Ill::Fatigue(t) | Ill::Freeze(t) => {
-                    *t -= 1;
-                    *t > 0
-                }
-            });
-            if poisoned && self.health > 1.0 && self.damage(1.0, None, None, cx.events) {
+            let f = self.ills.tick();
+            self.health = (self.health + f.heals).min(self.most);
+            let bitten = f.poison && self.health > 1.0 || f.wither || self.ills.has(effects::FREEZING) && self.age % 40 == 0;
+            if bitten && self.damage(1.0, None, None, cx.events) {
                 self.scare(false);
             }
         }

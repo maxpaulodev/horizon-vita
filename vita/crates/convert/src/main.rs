@@ -8,6 +8,7 @@ mod java;
 mod land;
 mod pack;
 mod sounds;
+mod wares;
 
 use horizon_vita_core::format::{self, Column, Header};
 use std::path::{Path, PathBuf};

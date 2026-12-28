@@ -10,6 +10,9 @@ pub struct Orb {
     pub age: i32,
 }
 impl Orb {
+    pub(super) fn push(&mut self, by: Vec3) {
+        (0..3).for_each(|i| self.velocity[i] += by[i]);
+    }
     /// Which of the eleven sizes it is.
     pub fn size(&self) -> usize {
         SIZES.iter().position(|&s| self.worth >= s).map_or(0, |i| 10 - i)
@@ -89,6 +92,22 @@ impl Sim {
         self.reward(worth, at);
     }
 
+    /// `ExperienceOrb.repairPlayerItems`: what is worn and has `mending` is made whole first; what of the orb is left.
+    fn mend(&mut self, mut worth: i32) -> i32 {
+        loop {
+            let b = &mut self.inventory;
+            let held = b.held;
+            let mut all: Vec<&mut Stack> = b.armor.iter_mut().chain([&mut b.off]).chain([&mut b.slots[held]]).filter(|s| s.worn > 0 && enchant::of(s, "mending") > 0).collect();
+            if all.is_empty() || worth <= 0 {
+                return worth;
+            }
+            let n = self.random.int(all.len() as i32) as usize;
+            let s = &mut all[n];
+            let by = (worth * 2).min(s.worn as i32);
+            s.worn -= by as u16;
+            worth -= (by + 1) / 2;
+        }
+    }
     pub(super) fn orbs(&mut self, w: &dyn World) {
         let me = self.player.pos;
         let middle = [me[0], me[1] + self.player.pose.eye() as f64 / 2.0, me[2]];
@@ -120,7 +139,8 @@ impl Sim {
             if alive && near && self.picked == 0 {
                 self.picked = 2;
                 let before = self.levels.level;
-                self.levels.give(o.worth);
+                let left = self.mend(o.worth);
+                self.levels.give(left);
                 let pitch = self.random.triangle() * 0.35 + 0.9;
                 self.say("entity.experience_orb.pickup", me, 0.1, pitch);
                 if self.levels.level / 5 > before / 5 {

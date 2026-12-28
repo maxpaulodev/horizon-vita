@@ -163,6 +163,8 @@ pub struct Renderer {
     stirring: u64,
     font: u32,
     art: u32,
+    /// The maps that are on it: number, how often it had changed, and the frame it was last seen in.
+    charts: Vec<(u32, u32, u32)>,
     /// One for each list of moving things and the sky. vitaGL keeps an attribute's place in a buffer in 16 bits, so
     /// what is drawn has to start at a buffer's beginning.
     moving_buffers: [u32; 6],
@@ -295,9 +297,36 @@ impl Renderer {
             glGenBuffers(1, &mut hud_buffer);
             glGenBuffers(6, moving_buffers.as_mut_ptr());
         }
-        Ok(Self { passes, hud, models, models_at, atlas, atlas_size: h.atlas_size as usize, moves: h.moves.clone(), shown: vec![(0, 0); h.moves.len()], stirring: 0, font, art, moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), late: Default::default(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), scout: Culler::default(), scouted: ([i32::MAX; 3], true), frame: 0, wanted: Vec::new(), min_section: h.min_section, sections: h.sections as i32 })
+        Ok(Self { passes, hud, models, models_at, atlas, atlas_size: h.atlas_size as usize, moves: h.moves.clone(), shown: vec![(0, 0); h.moves.len()], stirring: 0, font, art, charts: Vec::new(), moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), late: Default::default(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), scout: Culler::default(), scouted: ([i32::MAX; 3], true), frame: 0, wanted: Vec::new(), min_section: h.min_section, sections: h.sections as i32 })
     }
 
+    /// The place of a map on the art sheet, whose lowest rows are kept for them; sixteen at most are there at once.
+    pub fn chart(&mut self, id: u32, m: &horizon_vita_core::sim::Map) -> Option<art::Patch> {
+        const SIDE: usize = horizon_vita_core::sim::SIDE;
+        let [wide, high] = art::size();
+        if wide < SIDE * 4 || high < SIDE * 2 {
+            return None;
+        }
+        let i = match self.charts.iter().position(|c| c.0 == id) {
+            Some(i) => i,
+            None if self.charts.len() < wide / SIDE => {
+                self.charts.push((id, 0, 0));
+                self.charts.len() - 1
+            }
+            // The one that was not seen for longest makes way.
+            None => (0..self.charts.len()).min_by_key(|&i| self.charts[i].2)?,
+        };
+        let at = [i * SIDE, high - SIDE];
+        let c = &mut self.charts[i];
+        // One that is being drawn is brought up to date only now and then.
+        let old = self.frame.wrapping_sub(c.2) > 4 || c.0 != id || c.1 == 0;
+        if (c.0 != id || c.1 != m.changes) && (old || self.frame % 6 == 0) {
+            (c.0, c.1) = (id, m.changes);
+            patch(self.art, wide, 0, at, SIDE, &crate::things::paint(m));
+        }
+        c.2 = self.frame;
+        Some(art::Patch(at[0] as u16, at[1] as u16, SIDE as u16, SIDE as u16))
+    }
     /// Lets what was in sight in the last frame, and moves, go on: fire, water, lanterns.
     pub fn stir(&mut self, tick: u32) {
         let mut px = [0; FRAME];
@@ -656,8 +685,8 @@ impl Renderer {
                 self.use_models(&hand, (0.0, 0.0), color);
                 glDisable(DEPTH_TEST);
                 glEnable(CULL_FACE);
-                self.batch(4, counts[4], Sheet::Art);
                 self.batch(5, counts[5], Sheet::Atlas);
+                self.batch(4, counts[4], Sheet::Art);
             }
         }
         stats.quads += (counts.iter().sum::<usize>() / 4) as u32;
@@ -685,8 +714,16 @@ impl Renderer {
     }
     /// A picture and a word that wait for [`Self::settle`], so that many slots do not each change sheets.
     pub fn picture_late(&mut self, x: f32, y: f32, w: f32, h: f32, p: art::Patch) {
-        let corner = |a: f32, b: f32| HudVertex { pos: [x + a * w, y + b * h], uv: p.uv(a, b), color: [255; 4] };
+        self.tinted_late(x, y, w, h, p, [255; 4]);
+    }
+    pub fn tinted_late(&mut self, x: f32, y: f32, w: f32, h: f32, p: art::Patch, color: [u8; 4]) {
+        let corner = |a: f32, b: f32| HudVertex { pos: [x + a * w, y + b * h], uv: p.uv(a, b), color };
         self.late[0].extend([corner(0.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0), corner(1.0, 0.0)]);
+    }
+    /// The same between any four corners, from the upper left one down and round.
+    pub fn bent_late(&mut self, at: [[f32; 2]; 4], p: art::Patch, color: [u8; 4]) {
+        let uv = [p.uv(0.0, 0.0), p.uv(0.0, 1.0), p.uv(1.0, 1.0), p.uv(1.0, 0.0)];
+        self.late[0].extend((0..4).map(|i| HudVertex { pos: at[i], uv: uv[i], color }));
     }
     /// What `draw` lays on the font's sheet waits likewise, above the pictures.
     pub fn over(&mut self, draw: impl FnOnce(&mut Self)) {
@@ -706,8 +743,11 @@ impl Renderer {
     }
     /// A picture of the art sheet.
     pub fn picture(&mut self, x: f32, y: f32, w: f32, h: f32, p: art::Patch) {
+        self.tinted(x, y, w, h, p, [255; 4]);
+    }
+    pub fn tinted(&mut self, x: f32, y: f32, w: f32, h: f32, p: art::Patch, color: [u8; 4]) {
         let corner = |a: f32, b: f32| ([x + a * w, y + b * h], p.uv(a, b));
-        self.quad(Sheet::Art, [corner(0.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0), corner(1.0, 0.0)], [255; 4]);
+        self.quad(Sheet::Art, [corner(0.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0), corner(1.0, 0.0)], color);
     }
     /// A part of one: its left, top, right and bottom, 0..1.
     pub fn part(&mut self, x: f32, y: f32, w: f32, h: f32, p: art::Patch, of: [f32; 4]) {
