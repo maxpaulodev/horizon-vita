@@ -88,6 +88,8 @@ pub use crate::specks::{Bit, Particle, Puff, Speck};
 pub const HEALTH: f32 = 20.0;
 pub const AIR: i32 = 300;
 const REACH: f64 = 4.5;
+/// How many blocks an explosion takes in a tick: light has to follow each.
+const BURST: usize = 16;
 /// How many of the liquids that lie ready to run are looked at in a tick.
 const RUNS: usize = 6;
 
@@ -167,6 +169,8 @@ pub struct Sim {
     /// Liquids that will run on, by when, and where they are.
     drips: BTreeSet<(u32, [i32; 3])>,
     dripping: std::collections::HashSet<[i32; 3]>,
+    /// How many of the blocks an explosion takes go in a tick.
+    pub burst: usize,
     /// What an explosion still takes, and whether all of it is left lying.
     blast: VecDeque<([i32; 3], bool)>,
     /// A tree on its way up.
@@ -265,6 +269,7 @@ impl Sim {
             runs: VecDeque::new(),
             drips: BTreeSet::new(),
             dripping: Default::default(),
+            burst: BURST,
             blast: VecDeque::new(),
             rising: VecDeque::new(),
             bare: BTreeSet::new(),
@@ -315,8 +320,20 @@ impl Sim {
         new.stores = std::mem::take(&mut self.stores);
         (new.survival, new.wild, new.clock_runs) = (true, self.wild, self.clock_runs);
         (new.random, new.seed, new.hives) = (self.random.clone(), self.seed, std::mem::take(&mut self.hives));
+        // The land goes on as it was, and what is due in it is counted in ticks.
+        (new.hoppers, new.dust, new.ticks) = (std::mem::take(&mut self.hoppers), self.dust, self.ticks);
         (new.rules, new.course) = (self.rules.take(), std::mem::replace(&mut self.course, rule::Course::new(0)));
         *self = new;
+    }
+    /// Another game in the same land by the same rules, for trying things out.
+    pub fn sketch(&self, at: [f64; 3], yaw: f32) -> Self {
+        let mut new = Self::new(at, yaw);
+        (new.seed, new.dust, new.rules, new.course) = (self.seed, self.dust, self.rules.clone(), rule::Course::new(self.seed));
+        new
+    }
+    /// Whether an explosion has yet to take some of its blocks.
+    pub fn blasting(&self) -> bool {
+        !self.blast.is_empty()
     }
     pub fn respawn(&mut self) {
         self.player = Player::new(self.spawn, self.player.yaw);
@@ -526,7 +543,7 @@ impl Sim {
 
     /// Water, sand, and what has lost its footing.
     fn blocks(&mut self, land: &mut dyn Land) {
-        for _ in 0..16 {
+        for _ in 0..self.burst {
             let Some((p, all)) = self.blast.pop_front() else { break };
             let chance = all || self.random.int(3) == 0;
             let id = land.block(p[0], p[1], p[2]).unwrap_or(0);

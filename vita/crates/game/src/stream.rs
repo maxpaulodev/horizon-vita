@@ -12,6 +12,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::io::BufReader;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 pub type At = (i32, i32);
 type Around = [Option<Arc<Column>>; 9];
@@ -51,13 +52,24 @@ enum Done {
     Load(At, std::io::Result<Option<Column>>),
     /// With the liquids in it that have somewhere to run.
     Mesh(At, Vec<Mesh>, Vec<[i32; 3]>),
-    Patch(At, Vec<(usize, Mesh)>),
+    /// With the seconds it took.
+    Patch(At, Vec<(usize, Mesh)>, f32),
     Regrade(At, Vec<Mesh>),
     Save(Option<At>, std::io::Result<()>),
 }
+/// What waits for a worker. Few enough at a time that what comes first is decided late, by what is then near.
+#[derive(Default)]
+struct Jobs {
+    /// Changes of shape near the player, which go before all else, even in the middle of a column.
+    near: VecDeque<Job>,
+    rest: VecDeque<Job>,
+    /// What has to do with the card, for the thread that does nothing else.
+    card: VecDeque<Job>,
+}
 struct Shared {
-    jobs: Mutex<VecDeque<Job>>,
+    jobs: Mutex<Jobs>,
     wake: Condvar,
+    card: Condvar,
     header: Arc<Header>,
     models: Arc<Models>,
     blocks: Arc<Blocks>,
@@ -137,6 +149,10 @@ pub struct News {
     pub patched: Vec<(At, Vec<(usize, Mesh)>)>,
     pub regraded: Vec<(At, Vec<Mesh>)>,
     pub gone: Vec<At>,
+    /// How long changes took from the world to the screen, in seconds, a column's oldest each.
+    pub waited: Vec<f32>,
+    /// The same for what was to be timed.
+    pub echo: Option<f32>,
     /// Liquids of new columns that have somewhere to run.
     pub runs: Vec<[i32; 3]>,
 }
@@ -152,7 +168,20 @@ pub struct Stream {
     coarse: Set,
     /// Sections to mesh again, and the columns that is under way for.
     stale: Map<u64>,
+    /// Those that changed shape near the player.
+    near: Map<u64>,
     patching: Set,
+    /// Where the player is.
+    pub me: [i32; 3],
+    /// Since when the oldest change of a column has waited to be meshed, and of those that are being meshed.
+    since: Map<Instant>,
+    away: Map<Instant>,
+    /// What is being timed: since when, and the columns still to be seen, with whether their mesh is under way.
+    timed: Option<(Instant, Map<bool>)>,
+    /// Sections meshed because of changes, and the seconds that took.
+    pub meshing: (usize, f32),
+    /// While nothing is to last: the columns that were changed, as they were.
+    held: Option<Map<Arc<Column>>>,
     /// Sections that were held back and are now looked for.
     asked: Map<u64>,
     /// Changed or new columns, by how many updates ago and whether the player changed them, and those being written.
@@ -161,7 +190,10 @@ pub struct Stream {
     /// The player's side of the game to write next, and whether one is being written.
     game: Option<String>,
     writing: bool,
+    /// Meshes under way.
     waiting: usize,
+    /// Columns being read.
+    reading: usize,
     making: Option<Making>,
     /// Whether new land is written to the card.
     pub keep: bool,
@@ -175,6 +207,16 @@ pub struct Stream {
 /// Jobs handed out at once: enough to keep both threads busy, few enough that turning round is noticed.
 const IN_FLIGHT: usize = 6;
 const THREADS: usize = 2;
+/// Of these, columns with changes. More changes to one that waits come along with it, so few at a time are also less
+/// work in all.
+const PATCHES: usize = 3;
+/// How near a change has to be to go before everything else, in blocks.
+const HOT: i32 = 12;
+/// What a chunk's distance counts for against time spent waiting, in seconds.
+const PATIENCE: f32 = 0.1;
+/// Columns that are read at once, and those that are written.
+const READS: usize = 6;
+const WRITES: usize = 2;
 /// Columns this near get all their faces, those this far away keep only the ones for the view from afar: that saves
 /// more than half of the memory the GPU needs.
 const FINE: i32 = 4;
@@ -186,15 +228,20 @@ const REST: u32 = 180;
 
 impl Stream {
     pub fn new(path: &str, header: Arc<Header>, models: Arc<Models>, blocks: Arc<Blocks>, store: Option<Store>, land: Option<Recipe>) -> std::io::Result<Self> {
-        let shared = Arc::new(Shared { jobs: Mutex::default(), wake: Condvar::new(), header, models, blocks: blocks.clone(), store });
+        let shared = Arc::new(Shared { jobs: Mutex::default(), wake: Condvar::new(), card: Condvar::new(), header, models, blocks: blocks.clone(), store });
         let (send, done) = channel();
         for i in 0..THREADS {
-            let (shared, send, file) = (shared.clone(), send.clone(), File::open(path)?);
+            let (shared, send) = (shared.clone(), send.clone());
             std::thread::Builder::new().name(format!("stream {i}")).stack_size(256 << 10).spawn(move || {
                 crate::platform::pin_worker(i);
-                work(&shared, &send, file)
+                work(&shared, &send)
             })?;
         }
+        let (s, file) = (shared.clone(), File::open(path)?);
+        std::thread::Builder::new().name("card".into()).stack_size(256 << 10).spawn(move || {
+            crate::platform::pin_card();
+            tend_card(&s, &send, file)
+        })?;
         let making = land.and_then(|r| Making::start(r).map_err(|e| crate::platform::log(&format!("no new land: {e}"))).ok());
         Ok(Self {
             shared,
@@ -206,13 +253,21 @@ impl Stream {
             meshed: Map::default(),
             coarse: Set::default(),
             stale: Map::default(),
+            near: Map::default(),
+            me: [0; 3],
             patching: Set::default(),
+            since: Map::default(),
+            away: Map::default(),
+            timed: None,
+            meshing: (0, 0.0),
+            held: None,
             asked: Map::default(),
             unsaved: Map::default(),
             saving: Set::default(),
             game: None,
             writing: false,
             waiting: 0,
+            reading: 0,
             order: (-1, Vec::new()),
             errors: 0,
             trouble: None,
@@ -230,7 +285,7 @@ impl Stream {
     }
     /// Whether everything within `radius` is meshed.
     pub fn settled(&self, center: At, radius: i32) -> bool {
-        self.waiting == 0 && self.stale.is_empty() && self.asked.is_empty() && (-radius..=radius).all(|z| (-radius..=radius).all(|x| self.settled_at((center.0 + x, center.1 + z))))
+        self.waiting == 0 && self.reading == 0 && self.saving.is_empty() && self.stale.is_empty() && self.near.is_empty() && self.asked.is_empty() && (-radius..=radius).all(|z| (-radius..=radius).all(|x| self.settled_at((center.0 + x, center.1 + z))))
     }
     fn settled_at(&self, at: At) -> bool {
         matches!(self.columns.get(&at), Some(Slot::Missing)) || self.meshed.get(&at) == Some(&true)
@@ -278,6 +333,41 @@ impl Stream {
     pub fn fetch(&mut self, at: At, sections: u64) {
         *self.asked.entry(at).or_insert(0) |= sections;
     }
+    pub fn timing(&self) -> bool {
+        self.timed.is_some()
+    }
+    /// What holds a column's changes back, for the log.
+    #[cfg(not(target_os = "vita"))]
+    pub fn why(&self, x: i32, z: i32) -> String {
+        let at = (x >> 4, z >> 4);
+        format!("meshed {:?} patching {} stale {} asked {} coarse {}; in all: waiting {} stale {} asked {} patching {} unsaved {} saving {}", self.meshed.get(&at), self.patching.contains(&at), self.stale.contains_key(&at), self.asked.contains_key(&at), self.coarse.contains(&at), self.waiting, self.stale.len(), self.asked.len(), self.patching.len(), self.unsaved.len(), self.saving.len())
+    }
+    /// Times what began at `from` until all that changed in these columns so far is on the screen.
+    pub fn time(&mut self, from: Instant, columns: impl IntoIterator<Item = At>) {
+        let waits = |at: &At| self.stale.contains_key(at) || self.near.contains_key(at);
+        self.timed = Some((from, columns.into_iter().filter(|at| waits(at) || self.patching.contains(at)).map(|at| (at, !waits(&at))).collect()));
+    }
+    /// From here on nothing that changes is written, until `undo` takes it back.
+    pub fn hold(&mut self) {
+        self.held.get_or_insert_default();
+    }
+    pub fn undo(&mut self) {
+        for (at, old) in self.held.take().into_iter().flatten() {
+            let Some(Slot::Ready(now)) = self.columns.get_mut(&at) else { continue };
+            let same = |a: &Option<format::Section>, b: &Option<format::Section>| match (a, b) {
+                (Some(a), Some(b)) => a.blocks.same(&b.blocks) && a.light.same(&b.light),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            let mask = now.sections.iter().zip(&old.sections).enumerate().filter(|(_, (a, b))| !same(a, b)).fold(0u64, |m, (i, _)| m | 1 << i);
+            *now = old;
+            let mask = (mask | mask << 1 | mask >> 1) & ((1 << self.shared.header.sections) - 1);
+            for i in 0..9 {
+                let at = (at.0 + i % 3 - 1, at.1 + i / 3 - 1);
+                *self.stale.entry(at).or_insert(0) |= mask;
+                self.since.entry(at).or_insert_with(Instant::now);
+            }
+        }
+    }
     /// Has all changes written at the next update.
     pub fn save_now(&mut self) {
         self.unsaved.values_mut().for_each(|a| a.0 = REST);
@@ -287,9 +377,12 @@ impl Stream {
     pub fn update(&mut self, center: At, radius: i32) -> News {
         let mut news = News::default();
         while let Ok(done) = self.done.try_recv() {
-            self.waiting -= 1;
+            if matches!(done, Done::Mesh(..) | Done::Patch(..) | Done::Regrade(..)) {
+                self.waiting -= 1;
+            }
             match done {
                 Done::Load(at, result) => {
+                    self.reading -= 1;
                     let none = if self.making.is_some() { Slot::New } else { Slot::Missing };
                     let slot = match result {
                         Ok(Some(c)) => Slot::Ready(Arc::new(c)),
@@ -312,8 +405,13 @@ impl Stream {
                         news.fresh.push((at, meshes));
                     }
                 }
-                Done::Patch(at, sections) => {
+                Done::Patch(at, sections, seconds) => {
                     self.patching.remove(&at);
+                    self.meshing = (self.meshing.0 + sections.len(), self.meshing.1 + seconds);
+                    if let Some((_, left)) = &mut self.timed {
+                        left.retain(|t, under_way| *t != at || !*under_way);
+                    }
+                    news.waited.extend(self.away.remove(&at).map(|t| t.elapsed().as_secs_f32()));
                     if self.meshed.contains_key(&at) {
                         news.patched.push((at, sections));
                     }
@@ -351,41 +449,56 @@ impl Stream {
             self.meshed.remove(at);
             self.coarse.remove(at);
         }
+        if let Some((_, left)) = &mut self.timed {
+            left.retain(|at, _| self.meshed.contains_key(at));
+        }
+        news.echo = self.timed.take_if(|t| t.1.is_empty()).map(|t| t.0.elapsed().as_secs_f32());
         self.make(center, radius);
-        let mut urgent = Vec::new();
+        let (mut card, mut new) = (Vec::new(), Vec::new());
         let keep = radius + self.margin();
-        for (at, (age, changed)) in &mut self.unsaved {
-            *age += 1;
-            if (*age > REST || far(at) > keep)
-                && !self.saving.contains(at)
-                && let Some(Slot::Ready(c)) = self.columns.get(at)
-            {
-                self.saving.insert(*at);
-                urgent.push(Job::Save(*at, c.clone(), *changed));
-            }
+        self.unsaved.values_mut().for_each(|u| u.0 += 1);
+        // Few at a time and the oldest first: what changes again while it waits is written once.
+        while self.held.is_none() && self.saving.len() < WRITES {
+            let due = |(at, u): &(&At, &(u32, bool))| (u.0 > REST || far(at) > keep) && !self.saving.contains(at) && matches!(self.columns.get(at), Some(Slot::Ready(_)));
+            let Some((at, changed)) = self.unsaved.iter().filter(due).max_by_key(|(_, u)| u.0).map(|(at, u)| (*at, u.1)) else { break };
+            let Some(Slot::Ready(c)) = self.columns.get(&at) else { break };
+            card.push(Job::Save(at, c.clone(), changed));
+            self.saving.insert(at);
+            self.unsaved.remove(&at);
         }
         if !self.writing && let Some(text) = self.game.take() {
             self.writing = true;
-            urgent.push(Job::Game(text));
-        }
-        for j in &urgent {
-            if let Job::Save(at, ..) = j {
-                self.unsaved.remove(at);
-            }
+            card.push(Job::Game(text));
         }
         // A column still being read stays until it arrives, a changed one until it is written.
         let (unsaved, saving) = (&self.unsaved, &self.saving);
         self.columns.retain(|at, s| far(at) <= keep || matches!(s, Slot::Loading) || unsaved.contains_key(at) || saving.contains(at));
 
-        // Changes come before new land.
+        // Changes come before new land: those of shape near the player at once, the others by how near they are and
+        // how long they have waited.
         self.stale.retain(|at, _| self.meshed.contains_key(at));
-        let ready: Vec<At> = self.stale.keys().filter(|at| self.meshed.get(at) == Some(&true) && !self.patching.contains(at)).copied().collect();
-        for at in ready {
+        self.near.retain(|at, _| self.meshed.contains_key(at));
+        self.since.retain(|at, _| self.stale.contains_key(at) || self.near.contains_key(at));
+        let ready = |s: &Self, at: &At| s.meshed.get(at) == Some(&true) && !s.patching.contains(at);
+        let mut near = Vec::new();
+        for at in self.near.keys().filter(|at| ready(self, at)).copied().collect::<Vec<_>>() {
             if let Some(around) = self.around(at) {
-                let mask = self.stale.remove(&at).unwrap_or(0);
-                self.patching.insert(at);
-                urgent.push(Job::Patch(at, mask, around, !self.coarse.contains(&at)));
+                let mask = self.near.remove(&at).unwrap_or(0);
+                if let Some(rest) = self.stale.get_mut(&at) {
+                    *rest &= !mask;
+                    if *rest == 0 {
+                        self.stale.remove(&at);
+                    }
+                }
+                near.push(self.patch(at, mask, around));
             }
+        }
+        while self.patching.len() < PATCHES {
+            let rank = |at: &At| far(at) as f32 * PATIENCE - self.since.get(at).map_or(0.0, |t| t.elapsed().as_secs_f32());
+            let Some(at) = self.stale.keys().filter(|at| ready(self, at)).min_by(|a, b| rank(a).total_cmp(&rank(b))).copied() else { break };
+            let Some(around) = self.around(at) else { break };
+            let mask = self.stale.remove(&at).unwrap_or(0);
+            new.push(self.patch(at, mask, around));
         }
 
         if self.order.0 != radius {
@@ -394,11 +507,11 @@ impl Stream {
             all.sort_by_key(|a| a.0 * a.0 + a.1 * a.1);
             self.order = (radius, all);
         }
-        let mut new = Vec::new();
         self.asked.retain(|at, _| self.meshed.contains_key(at));
         // One at a time for each column, or an older mesh could come last.
-        let ready: Vec<At> = self.asked.keys().filter(|at| !self.patching.contains(at)).take(IN_FLIGHT.saturating_sub(self.waiting)).copied().collect();
-        for at in ready {
+        let mut ready: Vec<At> = self.asked.keys().filter(|at| !self.patching.contains(at)).copied().collect();
+        ready.sort_unstable_by_key(far);
+        for at in ready.into_iter().take(IN_FLIGHT.saturating_sub(self.waiting)) {
             if let Some(around) = self.around(at) {
                 self.patching.insert(at);
                 new.push(Job::Patch(at, self.asked.remove(&at).unwrap_or(0), around, !self.coarse.contains(&at)));
@@ -420,9 +533,10 @@ impl Stream {
             }
             let at = (center.0 + o.0, center.1 + o.1);
             match self.columns.get(&at) {
-                None => {
+                None if self.reading < READS => {
                     self.columns.insert(at, Slot::Loading);
-                    new.push(Job::Load(at));
+                    self.reading += 1;
+                    card.push(Job::Load(at));
                 }
                 Some(Slot::Ready(_)) if far(&at) <= radius && !self.meshed.contains_key(&at) => {
                     if let Some(around) = self.around(at) {
@@ -449,19 +563,41 @@ impl Stream {
                 new.push(Job::Regrade(at, around, false));
             }
         }
-        if !new.is_empty() || !urgent.is_empty() {
-            self.waiting += new.len() + urgent.len();
+        let work = near.len() + new.len();
+        if work + card.len() > 0 {
+            self.waiting += work;
+            let writes = !card.is_empty();
             let mut jobs = self.shared.jobs.lock().unwrap();
-            jobs.extend(new);
-            for j in urgent {
-                jobs.push_front(j);
-            }
+            jobs.near.extend(near);
+            jobs.rest.extend(new);
+            // What is to be seen soon is read before anything is written.
+            let (read, write): (Vec<_>, Vec<_>) = card.into_iter().partition(|j| matches!(j, Job::Load(_)));
+            read.into_iter().rev().for_each(|j| jobs.card.push_front(j));
+            jobs.card.extend(write);
             drop(jobs);
-            self.shared.wake.notify_all();
+            if work > 0 {
+                self.shared.wake.notify_all();
+            }
+            if writes {
+                self.shared.card.notify_one();
+            }
         }
         news
     }
 
+    /// Has some of a column's sections meshed anew.
+    fn patch(&mut self, at: At, mask: u64, around: Box<Around>) -> Job {
+        self.patching.insert(at);
+        if let Some(under_way) = self.timed.as_mut().and_then(|t| t.1.get_mut(&at)) {
+            *under_way = true;
+        }
+        // What is left for later goes on counting.
+        let since = if self.stale.contains_key(&at) { self.since.get(&at).copied() } else { self.since.remove(&at) };
+        if let Some(t) = since {
+            self.away.insert(at, t);
+        }
+        Job::Patch(at, mask, around, !self.coarse.contains(&at))
+    }
     /// Has the missing columns in range made, and takes in those that are.
     fn make(&mut self, center: At, radius: i32) {
         let Some(making) = &mut self.making else { return };
@@ -479,7 +615,7 @@ impl Stream {
                 // Left behind meanwhile, it is made again when one comes back.
                 if matches!(self.columns.get(&at), Some(Slot::New)) {
                     self.columns.insert(at, Slot::Ready(Arc::new(c)));
-                    if self.keep {
+                    if self.keep && self.held.is_none() {
                         self.unsaved.insert(at, (0, false));
                     }
                 }
@@ -573,8 +709,14 @@ impl Land for Stream {
         let middle = (x >> 4, z >> 4);
         let place = |i: usize| (middle.0 + i as i32 % 3 - 1, middle.1 + i as i32 / 3 - 1);
         // Taken out rather than copied: a column nobody else holds is then changed where it is.
+        let mut old: [Option<Arc<Column>>; 9] = Default::default();
         let columns = std::array::from_fn(|i| {
             let slot = self.columns.get_mut(&place(i))?;
+            if let Slot::Ready(c) = &slot
+                && self.held.as_ref().is_some_and(|h| !h.contains_key(&place(i)))
+            {
+                old[i] = Some(c.clone());
+            }
             match std::mem::replace(slot, Slot::Missing) {
                 Slot::Ready(c) => Some(c),
                 other => {
@@ -591,9 +733,16 @@ impl Land for Stream {
             self.columns.insert(place(i), Slot::Ready(c));
             if area.stale[i] != 0 {
                 *self.stale.entry(place(i)).or_insert(0) |= area.stale[i];
+                if area.shaped[i] != 0 && done && [x, y, z].iter().zip(self.me).all(|(a, b)| (a - b).abs() <= HOT) {
+                    *self.near.entry(place(i)).or_insert(0) |= area.shaped[i];
+                }
+                self.since.entry(place(i)).or_insert_with(Instant::now);
             }
             if area.changed[i] {
-                self.unsaved.entry(place(i)).or_insert((0, true)).1 = true;
+                match &mut self.held {
+                    Some(h) => _ = old[i].take().map(|c| h.insert(place(i), c)),
+                    None => self.unsaved.entry(place(i)).or_insert((0, true)).1 = true,
+                }
             }
         }
         done
@@ -605,28 +754,114 @@ impl Land for Stream {
         let place = (at[0] >> 4, at[2] >> 4);
         let Some(Slot::Ready(c)) = self.columns.get_mut(&place) else { return None };
         let i = c.loot.iter().position(|l| l.0 == at)?;
+        match &mut self.held {
+            Some(h) => _ = h.entry(place).or_insert_with(|| c.clone()),
+            None => self.unsaved.entry(place).or_insert((0, true)).1 = true,
+        }
         let table = Arc::make_mut(c).loot.swap_remove(i).1;
-        self.unsaved.entry(place).or_insert((0, true)).1 = true;
         Some(table)
     }
 }
 
-fn work(shared: &Shared, send: &Sender<Done>, file: File) {
-    let mut file = BufReader::with_capacity(64 << 10, file);
+/// As slow as the console is, for trying things out on a PC: how many times the work takes there.
+#[cfg(not(target_os = "vita"))]
+fn drag(begin: Instant) {
+    if let Some(slow) = std::env::var("SLOW").ok().and_then(|s| s.parse::<f32>().ok()) {
+        std::thread::sleep(begin.elapsed().mul_f32(slow - 1.0));
+    }
+}
+#[cfg(target_os = "vita")]
+fn drag(_: Instant) {}
+
+/// Meshes, nothing else, so that a change never waits for the card.
+fn work(shared: &Shared, send: &Sender<Done>) {
     let mut mesher = Mesher::default();
-    let mut tables = Tables::new();
+    let h = &shared.header;
+    let patch = |mesher: &mut Mesher, at: At, mask: u64, around: &Around, fine: bool| {
+        let start = Instant::now();
+        let all = (0..h.sections as usize).filter(|sy| mask >> sy & 1 != 0).map(|sy| {
+            let begin = Instant::now();
+            let m = mesh(shared, mesher, at, around, sy, true, fine);
+            drag(begin);
+            (sy, m)
+        });
+        let all = all.collect();
+        Done::Patch(at, all, start.elapsed().as_secs_f32())
+    };
+    // Between two sections there is time for what cannot wait. False when nobody listens any more.
+    let aside = |mesher: &mut Mesher| {
+        while let Some(Job::Patch(at, mask, around, fine)) = { shared.jobs.lock().unwrap().near.pop_front() } {
+            if send.send(patch(mesher, at, mask, &around, fine)).is_err() {
+                return false;
+            }
+        }
+        true
+    };
     loop {
         let job = {
             let mut jobs = shared.jobs.lock().unwrap();
             loop {
-                match jobs.pop_front() {
+                match jobs.near.pop_front().or_else(|| jobs.rest.pop_front()) {
                     Some(j) => break j,
                     None => jobs = shared.wake.wait(jobs).unwrap(),
                 }
             }
         };
-        let h = &shared.header;
-        let store = shared.store.as_ref();
+        let done = match job {
+            Job::Mesh(at, around, fine) => {
+                let (mut runs, mut all) = (Vec::new(), Vec::new());
+                for sy in 0..h.sections as usize {
+                    if !aside(&mut mesher) {
+                        return;
+                    }
+                    let begin = Instant::now();
+                    all.push(mesh(shared, &mut mesher, at, &around, sy, false, fine));
+                    if around[4].as_ref().is_some_and(|c| c.sections.get(sy).is_some_and(Option::is_some)) {
+                        let corner = [at.0 * 16, (h.min_section + sy as i32) * 16, at.1 * 16];
+                        mesher.padded.runs(&shared.models, |p| runs.push(std::array::from_fn(|i| corner[i] + p[i])));
+                    }
+                    drag(begin);
+                }
+                Done::Mesh(at, all, runs)
+            }
+            Job::Regrade(at, around, fine) => {
+                let mut all = Vec::new();
+                for sy in 0..h.sections as usize {
+                    if !aside(&mut mesher) {
+                        return;
+                    }
+                    let begin = Instant::now();
+                    all.push(mesh(shared, &mut mesher, at, &around, sy, false, fine));
+                    drag(begin);
+                }
+                Done::Regrade(at, all)
+            }
+            Job::Patch(at, mask, around, fine) => patch(&mut mesher, at, mask, &around, fine),
+            Job::Load(_) | Job::Save(..) | Job::Game(_) => continue,
+        };
+        if send.send(done).is_err() {
+            return;
+        }
+    }
+}
+/// Reads and writes columns and the player's side of the game.
+fn tend_card(shared: &Shared, send: &Sender<Done>, file: File) {
+    let mut file = BufReader::with_capacity(64 << 10, file);
+    let mut tables = Tables::new();
+    let (h, store) = (&shared.header, shared.store.as_ref());
+    loop {
+        let job = {
+            let mut jobs = shared.jobs.lock().unwrap();
+            loop {
+                match jobs.card.pop_front() {
+                    Some(j) => break j,
+                    None => jobs = shared.card.wait(jobs).unwrap(),
+                }
+            }
+        };
+        #[cfg(not(target_os = "vita"))]
+        let writes = !matches!(job, Job::Load(_));
+        let begin = Instant::now();
         let mut done = match job {
             Job::Load(at) => Done::Load(at, match store.and_then(|s| s.load(at.0, at.1, h, &mut tables)) {
                 Some(mut c) => {
@@ -642,26 +877,18 @@ fn work(shared: &Shared, send: &Sender<Done>, file: File) {
                 }
                 None => format::read_column(&mut file, h, at.0, at.1),
             }),
-            Job::Mesh(at, around, fine) => {
-                let mut runs = Vec::new();
-                let mut one = |sy: usize| {
-                    let m = mesh(shared, &mut mesher, at, &around, sy, false, fine);
-                    if around[4].as_ref().is_some_and(|c| c.sections.get(sy).is_some_and(Option::is_some)) {
-                        let corner = [at.0 * 16, (h.min_section + sy as i32) * 16, at.1 * 16];
-                        mesher.padded.runs(&shared.models, |p| runs.push(std::array::from_fn(|i| corner[i] + p[i])));
-                    }
-                    m
-                };
-                let all = (0..h.sections as usize).map(&mut one).collect();
-                Done::Mesh(at, all, runs)
-            }
-            Job::Regrade(at, around, fine) => Done::Regrade(at, (0..h.sections as usize).map(|sy| mesh(shared, &mut mesher, at, &around, sy, false, fine)).collect()),
-            Job::Patch(at, mask, around, fine) => Done::Patch(at, (0..h.sections as usize).filter(|sy| mask >> sy & 1 != 0).map(|sy| (sy, mesh(shared, &mut mesher, at, &around, sy, true, fine))).collect()),
             Job::Save(at, c, changed) => Done::Save(Some(at), store.map_or(Ok(()), |s| if changed { s.save(&c) } else { s.keep(&c) })),
             Job::Game(text) => Done::Save(None, store.map_or(Ok(()), |s| s.save_game(&text))),
+            _ => continue,
         };
         if let Done::Load(_, Ok(Some(c))) = &mut done {
             c.enliven(&shared.blocks.lives);
+        }
+        drag(begin);
+        // What a small write takes on a memory card, roughly.
+        #[cfg(not(target_os = "vita"))]
+        if writes && std::env::var_os("SLOW").is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(120));
         }
         if send.send(done).is_err() {
             return;
@@ -680,4 +907,69 @@ fn mesh(shared: &Shared, mesher: &mut Mesher, at: At, around: &Around, sy: usize
     let corner = [at.0 * 16, (shared.header.min_section + sy as i32) * 16, at.1 * 16];
     let base = corner.map(|b| b - origin(b));
     if all { mesher.build(&shared.models, base, &middle.tints, fine) } else { mesher.glance(&shared.models, base, &middle.tints, fine) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_vita_core::format::{OPAQUE, Section, State};
+    /// Seventeen columns squared with a floor of stone, all meshed, and where that is saved.
+    fn land(name: &str) -> (Stream, String) {
+        let root = std::env::temp_dir().join(format!("hvw-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = |name: &str, opacity, flags| State { name: name.into(), opacity, flags, ..Default::default() };
+        let header = Header { sections: 4, min_x: -10, min_z: -10, size_x: 21, size_z: 21, states: vec![state("air", 0, 0), state("stone", 15, OPAQUE)], ..Default::default() };
+        let mut floor = Section::new(0);
+        floor.blocks.fill(1);
+        let columns: Vec<Column> = (0..441).map(|i| Column { x: i % 21 - 10, z: i / 21 - 10, sections: vec![Some(floor.clone()), Some(Section::new(15)), None, None], ..Default::default() }).collect();
+        let path = root.join("world.hvw");
+        format::write(&mut File::create(&path).unwrap(), header.clone(), &columns).unwrap();
+        let header = format::read_header(&mut File::open(&path).unwrap()).unwrap();
+        let (blocks, models) = (Arc::new(Blocks::new(&header.states)), Arc::new(Models::new(header.states.clone(), 16, Vec::new())));
+        let root = root.to_str().unwrap().to_string();
+        let store = Store::open(&root, &header, blocks.clone()).unwrap();
+        let mut s = Stream::new(path.to_str().unwrap(), Arc::new(header), models, blocks, Some(store), None).unwrap();
+        until(&mut s, |s, _| s.settled((0, 0), 8));
+        (s, root)
+    }
+    fn until(s: &mut Stream, done: impl Fn(&Stream, &News) -> bool) {
+        let begin = Instant::now();
+        loop {
+            let news = s.update((0, 0), 8);
+            if done(s, &news) {
+                return;
+            }
+            assert!(begin.elapsed().as_secs() < 20, "it never comes");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    #[test]
+    fn a_block_put_down_is_seen_before_what_changed_far_away() {
+        let (mut s, _) = land("order");
+        s.me = [8, 16, 8];
+        for i in 0..200 {
+            assert!(s.set((i % 14 - 8) * 16 + 5, 20, (i / 14 - 8) * 16 + 5, 1));
+        }
+        assert!(s.set(9, 16, 9, 1));
+        s.time(Instant::now(), [(0, 0)]);
+        until(&mut s, |_, news| news.echo.is_some());
+        assert!(s.stale.len() > 100, "{} columns were still to come", s.stale.len());
+        until(&mut s, |s, _| s.settled((0, 0), 8));
+    }
+    #[test]
+    fn what_is_not_to_last_is_taken_back_and_never_written() {
+        let (mut s, root) = land("undo");
+        assert!(s.set(3, 17, 3, 1));
+        s.hold();
+        assert!(s.set(4, 17, 4, 1) && s.set(3, 17, 3, 0) && s.set(4, 15, 4, 0));
+        s.undo();
+        assert_eq!([[3, 17, 3], [4, 17, 4], [4, 15, 4]].map(|p| s.block(p[0], p[1], p[2])), [Some(1), Some(0), Some(1)]);
+        assert_eq!(s.light(4, 17, 4), (15, 0));
+        s.save_now();
+        until(&mut s, |s, _| s.saved() && s.settled((0, 0), 8));
+        let h = s.shared.header.clone();
+        let kept = Store::open(&root, &h, s.blocks.clone()).unwrap().load(0, 0, &h, &mut Tables::new()).unwrap();
+        let above = kept.sections[1].as_ref().unwrap();
+        assert_eq!((above.blocks[index(3, 1, 3)], above.blocks[index(4, 1, 4)]), (1, 0));
+    }
 }

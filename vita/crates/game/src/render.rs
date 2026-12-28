@@ -367,7 +367,7 @@ impl Renderer {
         }
     }
     /// Asks for dark sections that are in sight or about to be, and lets go of those that have long not been.
-    fn tend(&mut self, eye: Vec3) {
+    pub fn tend(&mut self, eye: Vec3) {
         self.frame += 1;
         let place = eye.map(|v| (v / 16.0).floor() as i32);
         if place != self.scouted.0 || (self.scouted.1 && self.frame.is_multiple_of(32)) {

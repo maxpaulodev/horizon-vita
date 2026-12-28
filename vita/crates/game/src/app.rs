@@ -69,11 +69,12 @@ pub enum Entry {
     Moving,
     Particles,
     Bobbing,
+    Blasts,
     Plants,
     Back,
 }
 pub const MENU: [Entry; 11] = [Entry::Resume, Entry::Mode, Entry::Fresh, Entry::Graphics, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Volume, Entry::Music, Entry::Help, Entry::Bench];
-pub const GRAPHICS: [Entry; 8] = [Entry::Distance, Entry::Bright, Entry::Moving, Entry::Particles, Entry::Plants, Entry::Bobbing, Entry::Numbers, Entry::Back];
+pub const GRAPHICS: [Entry; 9] = [Entry::Distance, Entry::Bright, Entry::Moving, Entry::Particles, Entry::Plants, Entry::Bobbing, Entry::Blasts, Entry::Numbers, Entry::Back];
 
 /// The menu's first page with the pointer on an entry.
 fn menu_at(e: Entry) -> Screen {
@@ -127,8 +128,13 @@ pub struct App {
     since_save: f32,
     /// Seconds this frame's ticks took.
     pub ticking: f32,
+    /// Whether an explosion opens its hole at once.
+    pub at_once: bool,
     pub meter: Meter,
     pub bench: Option<Bench>,
+    /// How long changes took to be seen, all of them and those that were timed.
+    pub waited: Vec<f32>,
+    pub echoes: Vec<f32>,
     pub report: Vec<String>,
 }
 
@@ -151,20 +157,73 @@ impl Meter {
     }
 }
 
-/// The scenes a benchmark plays, with vsync off. The last only where new land can be made.
-pub const SCENES: [&str; 6] = ["Turn on the spot", "Fly over", "Look down from high", "Forty mobs around", "Two of every kind", "Land made on the way"];
+/// The scenes a benchmark plays, with vsync off. They keep their numbers, so that one version compares with another.
+pub const SCENES: [&str; 11] = ["Turn on the spot", "Fly over", "Look down from high", "Forty mobs around", "Two of every kind", "Land made on the way", "Blocks put and taken", "Explosions", "Water and redstone", "Rain and particles", "All of the game"];
+/// The order they come in: new land last, as it is far away, and only where it can be made.
+const ORDER: [usize; 11] = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, MAKING];
+const MAKING: usize = 5;
+const PLACING: usize = 6;
+const BLASTS: usize = 7;
+const CIRCUIT: usize = 8;
+const RAIN: usize = 9;
+const ALL: usize = 10;
+/// Seconds of a scene.
+fn lasts(scene: usize) -> f32 {
+    match scene {
+        MAKING => 60.0,
+        BLASTS => 25.0,
+        ALL => 30.0,
+        _ => 15.0,
+    }
+}
 const SCENE_TIME: f32 = 15.0;
-/// Seconds and place of the last: so far out that nobody has been there.
-const MAKING_TIME: f32 = 60.0;
+/// So far out that nobody has been there.
 const FAR_OUT: f64 = 200_000.0;
+/// Blocks an explosion takes in a tick: a few, so that the hole opens bit by bit, or all of one explosion as the
+/// original has it. Of several at once each still gets its turn.
+pub const BURSTS: [usize; 2] = [16, 400];
+
+/// A frame of a benchmark, in seconds.
+struct Sample {
+    whole: f32,
+    /// What the one before took to prepare.
+    cpu: f32,
+    ticks: f32,
+    /// What came in from the other cores, all that moves, and the drawing.
+    land: f32,
+    things: f32,
+    drawing: f32,
+    stats: Stats,
+    /// In the second half of a scene that compares two ways.
+    late: bool,
+}
 pub struct Bench {
     pub scene: usize,
+    /// How many scenes came before it.
+    pub turn: usize,
     time: f32,
+    /// Ticks since it began, for scenes that go by them.
+    ticks: u32,
+    /// Seconds until changes were seen, in either half.
+    seen: [Vec<f32>; 2],
+    /// Changes that were made, and when the last explosion was, if it still takes blocks.
+    asked: usize,
+    blown: Option<(std::time::Instant, (i32, i32))>,
+    /// A block to be taken away again, and blocks still to be set up.
+    laid: Option<[i32; 3]>,
+    plan: std::collections::VecDeque<([i32; 3], u16)>,
+    /// What is switched on and off.
+    sources: Vec<[i32; 3]>,
+    /// Sections meshed before the scene, and the seconds that took.
+    meshing: (usize, f32),
+    /// The most that was in use at the end of a scene, in MB.
+    memory: f32,
+    /// Liquids of new land that began to run meanwhile: they do in the game that waits.
+    runs: Vec<[i32; 3]>,
     /// What was made before the scene.
     made: (usize, usize, [f32; 3]),
     start: [f64; 3],
-    /// Frame time, what the last one took to prepare, what its ticks took, and what was drawn.
-    frames: Vec<(f32, f32, f32, Stats)>,
+    frames: Vec<Sample>,
     csv: String,
     /// The game that waits meanwhile.
     before: Sim,
@@ -181,6 +240,13 @@ fn glow((sky, block): (u8, u8), daylight: f32, bright: f32) -> Vec3 {
         let v = v.min(1.0);
         v + (1.0 - (1.0 - v).powi(4) - v) * bright
     })
+}
+
+impl Bench {
+    /// Whether the second of two ways is being tried.
+    fn late(&self) -> bool {
+        self.scene == BLASTS && self.time > lasts(BLASTS) / 2.0
+    }
 }
 
 impl App {
@@ -276,6 +342,9 @@ impl App {
             ticking: 0.0,
             meter: Meter::default(),
             bench: None,
+            at_once: true,
+            waited: Vec::new(),
+            echoes: Vec::new(),
             report: Vec::new(),
         };
         app.load_settings();
@@ -294,6 +363,7 @@ impl App {
                 "numbers" => self.numbers = v != 0,
                 "moving" => self.moving = v != 0,
                 "bobbing" => self.bobbing = v != 0,
+                "blasts" => self.at_once = v != 0,
                 "plants" => self.plants = v.clamp(0, 2) as u8,
                 "particles" => self.sim.dust = v.clamp(0, 2) as u8,
                 _ => {}
@@ -301,7 +371,7 @@ impl App {
         }
     }
     fn save_settings(&self) {
-        let text = format!("radius {}\nvolume {}\nmusic {}\nbright {}\nnumbers {}\nmoving {}\nbobbing {}\nplants {}\nparticles {}\n", self.radius, self.volume, self.music, self.bright, self.numbers as u8, self.moving as u8, self.bobbing as u8, self.plants, self.sim.dust);
+        let text = format!("radius {}\nvolume {}\nmusic {}\nbright {}\nnumbers {}\nmoving {}\nbobbing {}\nblasts {}\nplants {}\nparticles {}\n", self.radius, self.volume, self.music, self.bright, self.numbers as u8, self.moving as u8, self.bobbing as u8, self.at_once as u8, self.plants, self.sim.dust);
         if let Err(e) = std::fs::write(format!("{}/{SETTINGS}", platform::folder()), text) {
             platform::log(&format!("settings not saved: {e}"));
         }
@@ -317,12 +387,20 @@ impl App {
 
     /// One frame, `dt` seconds after the last; `cpu` is what the last one took to prepare.
     pub fn frame(&mut self, pad: &Pad, dt: f32, cpu: f32) -> Stats {
+        let begin = std::time::Instant::now();
+        self.stream.me = self.sim.player.pos.map(|v| v.floor() as i32);
         let news = self.stream.update(self.center(), self.radius);
         news.gone.into_iter().for_each(|at| self.render.forget(at));
         news.fresh.into_iter().for_each(|(at, m)| self.render.add(at, m));
         news.patched.into_iter().for_each(|(at, m)| self.render.patch(at, m));
+        if let Some(b) = &mut self.bench {
+            b.runs.extend(&news.runs);
+        }
         self.sim.runs.extend(news.runs);
+        self.waited.extend(news.waited);
+        self.echoes.extend(news.echo);
         news.regraded.into_iter().for_each(|(at, m)| self.render.regrade(at, m));
+        let land = begin.elapsed().as_secs_f32();
         if !self.ready {
             return self.loading();
         }
@@ -344,9 +422,13 @@ impl App {
         self.play_sounds(dt);
         #[cfg(not(target_os = "vita"))]
         if self.blind {
+            self.render.tend(self.sim.player.eye(1.0).map(|v| v as f32));
+            for (at, sections) in self.render.wanted.drain(..) {
+                self.stream.fetch(at, sections);
+            }
             return Stats::default();
         }
-        let part = if self.bench.as_ref().is_some_and(|b| b.scene < 3) { 1.0 } else { self.lag / TICK };
+        let part = if self.bench.as_ref().is_some_and(|b| b.scene < 3 || b.scene == MAKING) { 1.0 } else { self.lag / TICK };
         let eye = self.sim.player.eye(part);
         // `AbstractClientPlayer.getFieldOfViewModifier`: running and flying widen the view.
         let p = &self.sim.player;
@@ -354,20 +436,24 @@ impl App {
         self.wide += (wide - self.wide) * (step * 14.0).min(1.0);
         let [x, y, z] = eye.map(|v| v.floor() as i32);
         let under_water = self.stream.info(x, y, z).is_some_and(|i| i.fluid && !i.lava);
-        let time = if self.bench.is_some() { 6000.0 } else { self.sim.time as f32 };
-        let weather = if self.bench.is_some() { Weather::default() } else { self.sim.weather };
+        let noon = self.bench.as_ref().is_some_and(|b| b.scene != ALL);
+        let time = if noon { 6000.0 } else { self.sim.time as f32 };
+        let weather = if noon && self.bench.as_ref().is_some_and(|b| b.scene != RAIN) { Weather::default() } else { self.sim.weather };
         let daylight = if weather.flash > 0 { 1.0 } else { (clock::daylight(time) - 0.2) / 0.8 * 0.87 * weather.light() + 0.13 };
         // What the deep does to the eyes.
         let seen = 1.0 - self.sim.blinded() * 0.85;
         let daylight = daylight * seen;
+        let begin = std::time::Instant::now();
         self.gather(eye, part, daylight);
         if weather.rain > 0.0 {
             self.shower(eye, part, daylight);
         }
+        let things = begin.elapsed().as_secs_f32();
         let still = self.bench.is_some() || self.sim.player.flying || !self.bobbing;
         let sway = if still { math::moved([0.0; 3]) } else { self.sway.view(part) };
         let p = &self.sim.player;
         let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, bright: self.bright as f32 / 10.0 * seen, plants: crate::render::PLANTS[self.plants as usize], time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
+        let begin = std::time::Instant::now();
         let beat = self.beat;
         self.beat = self.sim.ticks as u32;
         if self.moving && self.beat != beat {
@@ -378,11 +464,15 @@ impl App {
             self.stream.fetch(at, sections);
         }
         if let Some(b) = &mut self.bench {
+            let late = b.late();
+            b.seen[late as usize].append(&mut self.echoes);
             // The first second of a scene still pays for the change of place.
             if b.time > 1.0 {
-                b.frames.push((dt, cpu, self.ticking, stats));
+                b.frames.push(Sample { whole: dt, cpu, ticks: self.ticking, land, things, drawing: begin.elapsed().as_secs_f32(), stats, late });
             }
         }
+        self.waited.clear();
+        self.echoes.clear();
         self.hint = (self.hint - step).max(0.0);
         self.named = (self.named - step).max(0.0);
         self.notice = self.notice.map(|n| (n.0, n.1 - step)).filter(|n| n.1 > 0.0);
@@ -576,6 +666,7 @@ impl App {
             Entry::Back if press => self.screen = menu_at(Entry::Graphics),
             Entry::Moving => self.moving = !self.moving,
             Entry::Bobbing => self.bobbing = !self.bobbing,
+            Entry::Blasts => self.at_once = !self.at_once,
             Entry::Plants => self.plants = (self.plants as i32 + step).rem_euclid(3) as u8,
             Entry::Particles => {
                 s.dust = (s.dust as i32 + step).rem_euclid(3) as u8;
@@ -588,7 +679,7 @@ impl App {
             _ => {}
         }
         self.click();
-        if matches!(e, Entry::Distance | Entry::Bright | Entry::Volume | Entry::Music | Entry::Numbers | Entry::Moving | Entry::Bobbing | Entry::Plants | Entry::Particles) {
+        if matches!(e, Entry::Distance | Entry::Bright | Entry::Volume | Entry::Music | Entry::Numbers | Entry::Moving | Entry::Bobbing | Entry::Blasts | Entry::Plants | Entry::Particles) {
             self.save_settings();
         }
     }
@@ -608,6 +699,7 @@ impl App {
             return;
         }
         self.lag += dt;
+        self.sim.burst = BURSTS[self.at_once as usize];
         // One walks slowly while eating or with a bow drawn.
         let busy = self.sim.eating > 0 || self.sim.drawing > 0;
         let slow = if busy { 0.2 } else { 1.0 };
@@ -994,7 +1086,7 @@ impl App {
 
     /// How many of the scenes there are here.
     pub fn scenes(&self) -> usize {
-        if self.stream.makes() { SCENES.len() } else { SCENES.len() - 1 }
+        if self.stream.makes() { ORDER.len() } else { ORDER.len() - 1 }
     }
     pub fn start_bench(&mut self) {
         self.save();
@@ -1002,12 +1094,168 @@ impl App {
         self.screen = Screen::Play;
         (self.hint, self.lag, self.act) = (0.0, 0.0, Act::default());
         let start = self.header.spawn.map(f64::from);
-        let mut sim = Sim::new(start, self.header.yaw);
-        // Mobs hunt, but nothing they do lasts.
-        (sim.survival, sim.wild, sim.clock_runs, sim.still, sim.player.flying) = (true, false, false, true, true);
+        let sim = self.idle(start);
         let before = std::mem::replace(&mut self.sim, sim);
-        self.bench = Some(Bench { scene: 0, time: 0.0, made: Default::default(), start, frames: Vec::new(), csv: "scene,frame_ms,cpu_ms,tick_ms,sections,draws,quads\n".into(), before });
+        self.bench = Some(Bench {
+            scene: ORDER[0],
+            turn: 0,
+            time: 0.0,
+            ticks: 0,
+            seen: Default::default(),
+            asked: 0,
+            blown: None,
+            laid: None,
+            plan: Default::default(),
+            sources: Vec::new(),
+            meshing: (0, 0.0),
+            memory: 0.0,
+            runs: Vec::new(),
+            made: Default::default(),
+            start,
+            frames: Vec::new(),
+            csv: "scene,frame_ms,cpu_ms,tick_ms,sections,draws,quads,land_ms,things_ms,drawing_ms,second_half\n".into(),
+            before,
+        });
         platform::vsync(false);
+    }
+
+    /// A game where mobs hunt, but nothing they do lasts.
+    fn idle(&self, start: [f64; 3]) -> Sim {
+        let mut sim = Sim::new(start, self.header.yaw);
+        (sim.survival, sim.wild, sim.clock_runs, sim.still, sim.player.flying) = (true, false, false, true, true);
+        sim
+    }
+    /// Goes on from a scene, for a look at it.
+    #[cfg(not(target_os = "vita"))]
+    pub fn bench_from(&mut self, scene: usize) {
+        if let (Some(b), Some(turn)) = (&mut self.bench, ORDER.iter().position(|s| *s == scene)) {
+            (b.scene, b.turn) = (scene, turn);
+        }
+    }
+
+    /// The height of the highest block one can stand on.
+    fn top(&self, x: i32, z: i32) -> i32 {
+        let (lo, hi) = self.stream.heights();
+        (lo..hi).rev().find(|&y| self.stream.info(x, y, z).is_some_and(|i| !i.boxes.is_empty())).unwrap_or(64)
+    }
+    /// The scenes where the land changes, played by the real rules. All of it is taken back afterwards.
+    fn play_out(&mut self, dt: f32) {
+        let Some(b) = &mut self.bench else { return };
+        let (scene, start) = (b.scene, b.start);
+        if b.ticks == 0 {
+            b.ticks = 1;
+            self.sim = b.before.sketch(start, self.header.yaw);
+            let s = &mut self.sim;
+            (s.survival, s.wild, s.clock_runs, s.time, s.player.flying) = (true, scene == ALL, scene == ALL, 1000, true);
+            self.stream.hold();
+            self.set_up();
+        }
+        self.lag += dt;
+        while self.lag >= TICK {
+            self.lag -= TICK;
+            self.stage();
+            (self.sim.health, self.sim.hurt) = (20.0, 10);
+            let held = self.sim.player.clone();
+            let begin = std::time::Instant::now();
+            self.sim.tick(&mut self.stream, &Input::default(), &Act::default());
+            self.ticking += begin.elapsed().as_secs_f32();
+            self.sim.player = held;
+            let Some(b) = &mut self.bench else { return };
+            b.ticks += 1;
+            if let Some((from, (x, z))) = b.blown.take_if(|_| !self.sim.blasting()) {
+                self.stream.time(from, (0..9).map(|i| (x + i % 3 - 1, z + i / 3 - 1)));
+            }
+        }
+    }
+    /// What a scene has to have around it, a few blocks a tick so that nothing stands still for it.
+    fn set_up(&mut self) {
+        let Some(b) = &self.bench else { return };
+        let (scene, [x, y, z]) = (b.scene, b.start.map(|v| v.floor() as i32));
+        let id = |name: &str| self.blocks.state(name).unwrap_or(0);
+        let (mut plan, mut sources) = (Vec::new(), Vec::new());
+        match scene {
+            CIRCUIT => {
+                // Six lines of redstone with a lamp at the end on a floor before the player, and four springs beside it.
+                let spots = || (0..11).flat_map(|j| (0..17).map(move |i| (x - 8 + i, z + 4 + j)));
+                let y = spots().map(|(x, z)| self.top(x, z)).max().unwrap_or(y) + 1;
+                plan.extend(spots().map(|(x, z)| ([x, y, z], id("stone"))));
+                for j in 0..6 {
+                    let z = z + 4 + j * 2;
+                    plan.extend((1..16).map(|i| ([x - 8 + i, y + 1, z], id("redstone_wire"))));
+                    plan.push(([x + 8, y + 1, z], id("redstone_lamp")));
+                    sources.push([x - 8, y + 1, z]);
+                }
+                plan.extend([[x - 11, y + 3, z + 5], [x + 11, y + 3, z + 5], [x - 11, y + 3, z + 13], [x + 11, y + 3, z + 13]].map(|p| (p, id("water[level=0]"))));
+            }
+            RAIN => {
+                for i in 0..24 {
+                    let a = i as f64 * 2.399;
+                    let r = 4.0 + (i % 5) as f64 * 1.5;
+                    let (x, z) = (x + (a.cos() * r) as i32, z + (a.sin() * r) as i32);
+                    plan.push(([x, self.top(x, z) + 1, z], id(["torch", "campfire", "soul_torch"][i % 3])));
+                }
+            }
+            _ => {}
+        }
+        if let Some(b) = &mut self.bench {
+            (b.plan, b.sources) = (plan.into(), sources);
+        }
+    }
+    /// What happens in a tick of a scene.
+    fn stage(&mut self) {
+        let Some(b) = &mut self.bench else { return };
+        let (n, yaw) = (b.ticks, self.sim.player.yaw as f64);
+        let ahead = |far: f64| [b.start[0] - yaw.sin() * far, b.start[2] + yaw.cos() * far].map(|v| v.floor() as i32);
+        for _ in 0..12 {
+            let Some((p, id)) = b.plan.pop_front() else { break };
+            self.sim.change(&mut self.stream, p, id);
+        }
+        match b.scene {
+            // Four a second, there and gone again.
+            PLACING if n.is_multiple_of(5) && !self.stream.timing() => {
+                b.asked += 1;
+                let (p, id) = match b.laid.take() {
+                    Some(p) => (p, 0),
+                    None => {
+                        let [x, z] = ahead(5.0);
+                        let p = [x, self.top(x, z) + 1, z];
+                        (p, self.blocks.state("stone").unwrap_or(0))
+                    }
+                };
+                let from = std::time::Instant::now();
+                self.sim.change(&mut self.stream, p, id);
+                self.stream.time(from, [(p[0] >> 4, p[2] >> 4)]);
+                if let Some(b) = self.bench.as_mut().filter(|_| id != 0) {
+                    b.laid = Some(p);
+                }
+            }
+            BLASTS if n % 60 == 20 => {
+                b.asked += 1;
+                self.sim.burst = BURSTS[b.late() as usize];
+                let [x, z] = ahead(10.0);
+                let at = [x as f64 + 0.5, self.top(x, z) as f64 + 1.0, z as f64 + 0.5];
+                // What lies about from the last one is not to weigh on this one.
+                self.sim.drops.clear();
+                let from = std::time::Instant::now();
+                self.sim.explode(&mut self.stream, at, 4.0);
+                self.ticking += from.elapsed().as_secs_f32();
+                if let Some(b) = &mut self.bench {
+                    b.blown = Some((from, (x >> 4, z >> 4)));
+                }
+            }
+            // Each line by itself, twice a second.
+            CIRCUIT if b.plan.is_empty() => {
+                for (i, &p) in b.sources.iter().enumerate().filter(|(i, _)| (n + *i as u32 * 2).is_multiple_of(10)) {
+                    let on = (n + i as u32 * 2) / 10 % 2 == 0;
+                    self.sim.change(&mut self.stream, p, if on { self.blocks.state("redstone_block").unwrap_or(0) } else { 0 });
+                }
+            }
+            RAIN => {
+                let w = &mut self.sim.weather;
+                (w.raining, w.rain, w.until) = (true, 1.0, [100_000; 2]);
+            }
+            _ => {}
+        }
     }
 
     fn play_bench(&mut self, dt: f32) {
@@ -1015,8 +1263,8 @@ impl App {
         b.time += dt;
         let (t, tau) = (b.time, std::f64::consts::TAU);
         let p = &mut self.sim.player;
-        let start = b.start;
-        match b.scene {
+        let (start, scene) = (b.start, b.scene);
+        match scene {
             0 => {
                 p.pos = start;
                 (p.yaw, p.pitch) = (t * tau as f32 / SCENE_TIME * 2.0, 0.05);
@@ -1035,6 +1283,29 @@ impl App {
                 p.pos = [start[0], start[1] + 3.0, start[2]];
                 (p.yaw, p.pitch) = (t * 0.6, 0.3);
             }
+            PLACING | RAIN => {
+                p.pos = [start[0], start[1] + 1.0, start[2]];
+                (p.yaw, p.pitch) = (t * 0.6, 0.35);
+            }
+            BLASTS => {
+                p.pos = [start[0], start[1] + 4.0, start[2]];
+                // From one hole to the next, a step for each explosion.
+                (p.yaw, p.pitch) = ((b.ticks / 60) as f32 * 2.399 % tau as f32, 0.45);
+            }
+            CIRCUIT => {
+                p.pos = [start[0], start[1] + 6.0, start[2]];
+                (p.yaw, p.pitch) = (0.0, 0.4);
+            }
+            ALL => {
+                // As fast as one runs, in a circle over the land.
+                let angle = t as f64 * 5.6 / 40.0;
+                let [x, z] = [start[0] + 40.0 * angle.sin(), start[2] + 40.0 * (1.0 - angle.cos())];
+                let y = p.pos[1];
+                p.pos = [x, y, z];
+                (p.yaw, p.pitch) = ((angle as f32 - std::f32::consts::FRAC_PI_2).rem_euclid(tau as f32), 0.15);
+                let floor = self.top(x.floor() as i32, z.floor() as i32) as f64 + 1.0;
+                self.sim.player.pos[1] += (floor - y) * (dt as f64 * 6.0).min(1.0);
+            }
             _ => {
                 self.stream.keep = false;
                 // Standing still, as it is about how fast the land comes.
@@ -1042,16 +1313,19 @@ impl App {
                 (p.yaw, p.pitch) = (t * 0.2, 0.6);
             }
         }
+        let p = &mut self.sim.player;
         p.last = p.pos;
-        if matches!(b.scene, 3 | 4) {
+        if scene > MAKING {
+            self.play_out(dt);
+        }
+        if matches!(scene, 3 | 4) {
             if self.sim.mobs.is_empty() {
                 // First as in every version, then as many as there are about at most.
-                let all: Vec<(Species, f64)> = if b.scene == 3 { (0..40).map(|i| (Species::ALL[i % 7], 5.0 + (i % 7) as f64 * 2.2)).collect() } else { (0..Species::ALL.len() * 2).map(|i| (Species::ALL[i / 2], 7.0 + (i * 37 % 60) as f64)).collect() };
+                let all: Vec<(Species, f64)> = if scene == 3 { (0..40).map(|i| (Species::ALL[i % 7], 5.0 + (i % 7) as f64 * 2.2)).collect() } else { (0..Species::ALL.len() * 2).map(|i| (Species::ALL[i / 2], 7.0 + (i * 37 % 60) as f64)).collect() };
                 for (i, (s, r)) in all.into_iter().enumerate() {
                     let a = i as f64 * 2.399;
                     let (x, z) = (start[0] + a.cos() * r, start[2] + a.sin() * r);
-                    let (lo, hi) = self.stream.heights();
-                    let y = (lo..hi).rev().find(|&y| self.stream.info(x.floor() as i32, y, z.floor() as i32).is_some_and(|i| !i.boxes.is_empty())).unwrap_or(64);
+                    let y = self.top(x.floor() as i32, z.floor() as i32);
                     self.sim.birth(s, [x, y as f64 + 1.0, z], false);
                 }
             }
@@ -1069,50 +1343,85 @@ impl App {
             }
         }
         let Some(b) = &mut self.bench else { return };
-        if b.time < if b.scene == 5 { MAKING_TIME } else { SCENE_TIME } {
+        if b.time < lasts(b.scene) {
             return;
         }
-        let mut frames: Vec<f32> = b.frames.iter().map(|f| f.0 * 1000.0).collect();
+        let mut frames: Vec<f32> = b.frames.iter().map(|f| f.whole * 1000.0).collect();
         for f in &b.frames {
-            b.csv += &format!("{},{:.2},{:.2},{:.2},{},{},{}\n", b.scene, f.0 * 1000.0, f.1 * 1000.0, f.2 * 1000.0, f.3.sections, f.3.draws, f.3.quads);
+            let ms = [f.land, f.things, f.drawing].map(|t| t * 1000.0);
+            b.csv += &format!("{},{:.2},{:.2},{:.2},{},{},{},{:.2},{:.2},{:.2},{}\n", b.scene, f.whole * 1000.0, f.cpu * 1000.0, f.ticks * 1000.0, f.stats.sections, f.stats.draws, f.stats.quads, ms[0], ms[1], ms[2], f.late as u8);
         }
         frames.sort_by(f32::total_cmp);
         let n = b.frames.len().max(1) as f32;
         let mean = frames.iter().sum::<f32>() / n;
         let worst = &frames[frames.len() - (frames.len() / 100).max(1).min(frames.len())..];
         let low = worst.iter().sum::<f32>() / worst.len().max(1) as f32;
-        let cpu = b.frames.iter().map(|f| f.1 * 1000.0).sum::<f32>() / n;
-        let quads = b.frames.iter().map(|f| f.3.quads as f32).sum::<f32>() / n;
-        let draws = b.frames.iter().map(|f| f.3.draws as f32).sum::<f32>() / n;
+        let each = |f: fn(&Sample) -> f32| b.frames.iter().map(f).sum::<f32>() / n;
+        let (cpu, quads, draws) = (each(|f| f.cpu * 1000.0), each(|f| f.stats.quads as f32), each(|f| f.stats.draws as f32));
         let line = format!("{:<20} {:>5.1} FPS  1% low {:>5.1}  CPU {:>4.1} ms  {:>3.0} draws  {:>5.0} quads", SCENES[b.scene], 1000.0 / mean, 1000.0 / low, cpu, draws, quads);
         platform::log(&line);
         self.report.push(line);
-        if b.scene == 5 {
-            let ((n, grounds, s), old) = (self.stream.made(), b.made);
-            let (n, grounds) = (n - old.0, grounds - old.1);
-            let each = |i: usize, n: usize| (s[i] - old.2[i]) * 1000.0 / n.max(1) as f32;
-            for line in [
-                format!("{n} columns of new land in {MAKING_TIME:.0} s, {grounds} grounds"),
-                format!("ground {:.0} ms, furnishing {:.0} ms, light {:.0} ms", each(0, grounds), each(1, n), each(2, n)),
-            ] {
-                platform::log(&line);
-                self.report.push(line);
+        let memory = platform::memory() as f32 / 1e6;
+        let parts = format!("  of the CPU's time: land {:.1}  ticks {:.1}  things {:.1}  drawing {:.1} ms; memory {memory:.0} MB", each(|f| f.land * 1000.0), each(|f| f.ticks * 1000.0), each(|f| f.things * 1000.0), each(|f| f.drawing * 1000.0));
+        b.memory = b.memory.max(memory);
+        platform::log(&parts);
+        b.csv += &format!("# {}:{parts}\n", SCENES[b.scene]);
+        let spread = |all: &mut Vec<f32>| {
+            all.sort_by(f32::total_cmp);
+            let at = |p: f32| all.get(((all.len() as f32 - 1.0) * p) as usize).map_or(0.0, |t| t * 1000.0);
+            [at(0.5), at(0.9), at(1.0)]
+        };
+        let longest = |late: bool| b.frames.iter().filter(|f| f.late == late).map(|f| f.whole * 1000.0).fold(0.0, f32::max);
+        let mut more = Vec::new();
+        match b.scene {
+            PLACING => {
+                let [half, most, all] = spread(&mut b.seen[0]);
+                let (sections, seconds) = (self.stream.meshing.0 - b.meshing.0, self.stream.meshing.1 - b.meshing.1);
+                more.push(format!("  seen after {half:.0} ms, nine in ten {most:.0}, longest {all:.0}, {} of {}; a section meshes in {:.1} ms", b.seen[0].len(), b.asked, seconds * 1000.0 / sections.max(1) as f32));
             }
+            BLASTS => {
+                let ([few, _, few_all], [once, _, once_all]) = (spread(&mut b.seen[0]), spread(&mut b.seen[1]));
+                more.push(format!("  hole seen after {few:.0} ms ({few_all:.0}), at once {once:.0} ({once_all:.0}); longest frame {:.0} and {:.0} ms", longest(false), longest(true)));
+            }
+            MAKING => {
+                let ((n, grounds, s), old) = (self.stream.made(), b.made);
+                let (n, grounds) = (n - old.0, grounds - old.1);
+                let each = |i: usize, n: usize| (s[i] - old.2[i]) * 1000.0 / n.max(1) as f32;
+                more.push(format!("  {n} columns of new land in {:.0} s, {grounds} grounds", lasts(MAKING)));
+                more.push(format!("  ground {:.0} ms, furnishing {:.0} ms, light {:.0} ms", each(0, grounds), each(1, n), each(2, n)));
+            }
+            _ => {}
         }
-        (b.scene, b.time, b.made) = (b.scene + 1, 0.0, self.stream.made());
+        for line in more {
+            platform::log(&line);
+            self.report.push(line);
+        }
+        let changed = b.scene > MAKING;
+        (b.turn, b.time, b.ticks, b.asked) = (b.turn + 1, 0.0, 0, 0);
+        (b.made, b.meshing, b.seen, b.blown, b.laid) = (self.stream.made(), self.stream.meshing, Default::default(), None, None);
         b.frames.clear();
         self.sim.mobs.clear();
-        let b = self.bench.as_ref().expect("it is under way");
-        if b.scene == self.scenes() {
+        let (turn, start, memory) = (b.turn, b.start, b.memory);
+        if changed {
+            self.stream.undo();
+            self.sim = self.idle(start);
+        }
+        if turn == self.scenes() {
+            self.report.push(format!("memory in use, at most: {memory:.0} MB"));
             platform::log(&format!("terrain on the GPU: {:.1} MB", self.render.weight() as f32 / 1e6));
             self.end_bench(true);
+        } else if let Some(b) = &mut self.bench {
+            b.scene = ORDER[turn];
         }
     }
 
     fn end_bench(&mut self, finished: bool) {
         let Some(mut b) = self.bench.take() else { return };
         self.sim = b.before;
+        let (me, near) = (self.center(), self.radius + 2);
+        self.sim.runs.extend(b.runs.into_iter().filter(|p| ((p[0] >> 4) - me.0).abs().max(((p[2] >> 4) - me.1).abs()) <= near));
         self.lag = 0.0;
+        self.stream.undo();
         self.stream.keep = true;
         platform::vsync(true);
         if !finished {

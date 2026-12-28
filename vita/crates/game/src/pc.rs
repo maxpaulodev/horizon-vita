@@ -49,6 +49,10 @@ unsafe impl GlobalAlloc for Counted {
 static MEMORY: Counted = Counted;
 
 pub fn pin_worker(_: usize) {}
+pub fn pin_card() {}
+pub fn memory() -> usize {
+    HELD.load(Relaxed) as usize
+}
 pub fn pin_maker(_: usize) {}
 pub fn pin_reader() {}
 pub fn gpu() -> &'static str {
@@ -166,7 +170,7 @@ fn pad(name: &str) -> Pad {
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("horizon-vita <world.hvw> <out.png> [--at X Y Z] [--look YAW PITCH] [--radius N] [--time TICKS] [--survival] [--mobs [ONE]] [--young] [--hold ITEM] [--give ITEM COUNT]... [--put X Y Z STATE]... [--drop ITEM]... [--bench [FROM]] [--press BUTTONS[:SECONDS],...] [--down]");
+        eprintln!("horizon-vita <world.hvw> <out.png> [--at X Y Z] [--look YAW PITCH] [--radius N] [--time TICKS] [--survival] [--mobs [ONE]] [--young] [--hold ITEM] [--give ITEM COUNT]... [--put X Y Z STATE]... [--drop ITEM]... [--bench [FROM [SECONDS]]] [--press BUTTONS[:SECONDS],...] [--down]");
         eprintln!("  --press x,r:0.5,walk+x:1   buttons one after the other, each held a moment or as long as said");
         std::process::exit(2);
     }
@@ -280,14 +284,96 @@ pub fn run() {
     if has("--bench") {
         frame(&mut app, &Pad::default());
         app.start_bench();
-        if let (Some(b), Some(n)) = (&mut app.bench, after("--bench", 1)) {
-            b.scene = n as usize;
+        if let Some(n) = after("--bench", 1) {
+            app.bench_from(n as usize);
         }
-        while app.benching() {
+        // All of it, or as many seconds as asked for.
+        let mut left = after("--bench", 2).map_or(i32::MAX, |s| (s * 60.0) as i32);
+        while app.benching() && left > 0 {
+            let turn = app.bench.as_ref().map(|b| b.turn);
             frame(&mut app, &Pad::default());
+            left -= 1;
+            if app.bench.as_ref().map(|b| b.turn) != turn {
+                eprintln!("scene over: {:.1} MB, at most {:.1}", HELD.load(Relaxed) as f32 / 1e6, MOST.swap(0, Relaxed) as f32 / 1e6);
+            }
         }
     }
     app.blind = has("--blind");
+    if let Some(how) = text("--echo") {
+        // A block comes and goes before the player twice a second; how long until it is seen?
+        let set = |app: &mut App, p: [i32; 3], name: &str| {
+            let id = app.blocks.state(name).expect("a block");
+            app.sim.change(&mut app.stream, p, id);
+        };
+        let top = |app: &App, x: i32, z: i32| (-64..319).rev().find(|&y| horizon_vita_core::blocks::World::info(&app.stream, x, y, z).is_some_and(|i| !i.boxes.is_empty())).unwrap_or(64);
+        let home = app.sim.player.pos;
+        let (mut n, mut last, mut was, mut blown, mut longest) = (0, None, Instant::now(), None, 0.0f32);
+        app.sim.player.flying = true;
+        while n < 60 * after("--for", 1).unwrap_or(20.0) as i32 {
+            let begin = Instant::now();
+            if how == "walk" {
+                app.sim.player.pos = [home[0] + n as f64 / 60.0 * after("--speed", 1).unwrap_or(8.0), home[1] + 10.0, home[2]];
+                if n % 600 == 0 {
+                    println!("at {:.0}: {:.1} MB", app.sim.player.pos[0], HELD.load(Relaxed) as f32 / 1e6);
+                }
+            }
+            let [x, _, z] = app.sim.player.pos.map(|v| v.floor() as i32);
+            if how == "water" && n % 600 == 60 {
+                for d in [[-9, 5], [0, 12], [9, 5], [-3, -9], [8, -10]] {
+                    let (x, z) = (x + d[0], z + d[1]);
+                    let y = top(&app, x, z) + 5;
+                    set(&mut app, [x, y, z], if n % 1200 == 60 { "water[level=0]" } else { "air" });
+                }
+            }
+            if how == "boom" {
+                if n % 360 == 60 {
+                    let (x, z) = (x + 7 + n / 360 * 5, z + 6);
+                    let y = top(&app, x, z);
+                    app.sim.burst = after("--burst", 1).unwrap_or(16.0) as usize;
+                    was = Instant::now();
+                    app.sim.explode(&mut app.stream, [x as f64 + 0.5, y as f64 + 1.0, z as f64 + 0.5], 4.0);
+                    println!("boom at {:.2} s, the rays took {:.1} ms", n as f32 / 60.0, was.elapsed().as_secs_f32() * 1000.0);
+                    blown = Some((x >> 4, z >> 4));
+                }
+                if app.ticking > 0.0 && blown.is_some() {
+                    longest = longest.max(app.ticking);
+                }
+                if let Some((x, z)) = blown.filter(|_| !app.sim.blasting()) {
+                    app.stream.time(was, (0..9).map(|i| (x + i % 3 - 1, z + i / 3 - 1)));
+                    println!("  all gone after {:.0} ms, the longest ticks of a frame took {:.1} ms", was.elapsed().as_secs_f32() * 1000.0, longest * 1000.0);
+                    (blown, longest) = (None, 0.0);
+                }
+            } else if n % 30 == 0 && app.stream.timing() {
+                println!("{:.1} s: not yet; {}", n as f32 / 60.0, app.stream.why(x + 2, z + 2));
+            } else if n % 30 == 0 {
+                let p = match last.take() {
+                    Some(p) => {
+                        set(&mut app, p, "air");
+                        p
+                    }
+                    None => {
+                        let p = [x + 2, top(&app, x + 2, z + 2) + 1, z + 2];
+                        set(&mut app, p, "stone");
+                        last = Some(p);
+                        p
+                    }
+                };
+                app.stream.time(Instant::now(), [(p[0] >> 4, p[2] >> 4)]);
+            }
+            app.frame(&Pad::default(), step, 0.0);
+            n += 1;
+            std::thread::sleep(std::time::Duration::from_secs_f32(step).saturating_sub(begin.elapsed()));
+        }
+        let show = |name: &str, all: &mut Vec<f32>| {
+            all.sort_by(f32::total_cmp);
+            let at = |p: f32| all.get(((all.len() as f32 - 1.0) * p) as usize).map_or(0.0, |t| t * 1000.0);
+            println!("{how} {name}: {} times, half within {:.0} ms, nine in ten {:.0}, longest {:.0}", all.len(), at(0.5), at(0.9), at(1.0));
+        };
+        println!("a section takes {:.1} ms to mesh", app.stream.meshing.1 * 1000.0 / app.stream.meshing.0.max(1) as f32);
+        show("own", &mut app.echoes);
+        show("all", &mut app.waited);
+        return;
+    }
     let mut last = Pad::default();
     for press in text("--press").iter().flat_map(|p| p.split(',')) {
         let (name, seconds) = press.split_once(':').unwrap_or((press, "0.05"));

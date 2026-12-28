@@ -289,3 +289,21 @@ fn fire_catches_on_the_side_of_wood_but_not_of_stone() {
     s.use_on("flint_and_steel", [2, 64, 3], [0.5, 1.0, 0.5]);
     assert!(s.at([2, 65, 3]).starts_with("fire"), "{}", s.at([2, 65, 3]));
 }
+#[test]
+fn a_new_life_leaves_the_land_going() {
+    let mut s = scene!();
+    s.put([0, 65, 4], "hopper[enabled=true,facing=down]");
+    s.put([0, 64, 4], "barrel[facing=up,open=false]");
+    s.hold([0, 65, 4], 5, &[("stone", 2)]);
+    s.wait(100);
+    s.put([0, 64, -6], "water[level=0]");
+    s.sim.start_over([0.5, 64.0, 0.5]);
+    s.sim.wild = false;
+    s.wait(60);
+    assert!(s.at([3, 64, -6]).starts_with("water"), "{}", s.at([3, 64, -6]));
+    // What they hold came along, and is passed on as before.
+    let more = s.thing("stone", 1);
+    s.sim.drop(more, [0.5, 66.0, 4.5]);
+    s.wait(60);
+    assert_eq!([s.count([0, 65, 4]), s.count([0, 64, 4])], [0, 3]);
+}

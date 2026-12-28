@@ -148,7 +148,7 @@ pub fn draw(app: &mut App, s: &Stats) {
         r.text(16.0, 74.0, 2.0, &format!("{:02}:{:02}{}", (sim.time / 1000 + 6) % 24, sim.time % 1000 * 60 / 1000, if sim.player.flying { "  Flying" } else { "" }), WHITE);
     }
     if let Some(b) = &app.bench {
-        r.text(16.0, 510.0, 2.0, &format!("Benchmark {}/{}: {}  Circle stops", b.scene + 1, scenes, SCENES[b.scene]), YELLOW);
+        r.text(16.0, 510.0, 2.0, &format!("Benchmark {}/{}: {}  Circle stops", b.turn + 1, scenes, SCENES[b.scene]), YELLOW);
         r.overlay();
         return;
     }
@@ -300,6 +300,7 @@ pub fn draw(app: &mut App, s: &Stats) {
                     Entry::Moving => ("Moving fire, water, lava", on(app.moving)),
                     Entry::Particles => ("Particles", ["Off", "Fewer", "All"][sim.dust as usize].into()),
                     Entry::Bobbing => ("View bobbing", on(app.bobbing)),
+                    Entry::Blasts => ("Explosions", if app.at_once { "At once" } else { "Bit by bit" }.into()),
                     Entry::Plants => ("Grass and flowers", ["Near", "Half way", "Far"][app.plants as usize].into()),
                     Entry::Back => ("Back", String::new()),
                     Entry::Bench => ("Benchmark, 1 to 2 minutes", String::new()),
@@ -339,10 +340,12 @@ pub fn draw(app: &mut App, s: &Stats) {
             r.text(140.0, 462.0, 1.5, "Circle closes", GREY);
         }
         Screen::Report => {
-            let h = app.report.len() as f32 * 26.0 + 24.0;
-            r.rect(20.0, 160.0, WIDTH as f32 - 40.0, h, [0, 0, 0, 190]);
+            let step = (500.0 / app.report.len().max(1) as f32).min(26.0);
+            let h = app.report.len() as f32 * step + 24.0;
+            let y = ((HEIGHT as f32 - h) / 2.0).max(0.0);
+            r.rect(20.0, y, WIDTH as f32 - 40.0, h, [0, 0, 0, 190]);
             for (i, line) in app.report.iter().enumerate() {
-                r.text(34.0, 174.0 + i as f32 * 26.0, 1.75, line, if i == 0 { YELLOW } else { WHITE });
+                r.text(34.0, y + 14.0 + i as f32 * step, 1.75, line, if i == 0 { YELLOW } else { WHITE });
             }
         }
     }

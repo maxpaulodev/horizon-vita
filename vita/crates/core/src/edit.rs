@@ -15,13 +15,15 @@ pub struct Area {
     pub height: i32,
     /// Sections to mesh again, a bit each.
     pub stale: [u64; 9],
+    /// Those of them whose shape changed, not only their light.
+    pub shaped: [u64; 9],
     /// Columns whose contents changed.
     pub changed: [bool; 9],
 }
 
 impl Area {
     pub fn new(columns: [Option<Arc<Column>>; 9], at: (i32, i32), floor: i32, height: i32) -> Self {
-        Self { columns, at, floor, height, stale: [0; 9], changed: [false; 9] }
+        Self { columns, at, floor, height, stale: [0; 9], shaped: [0; 9], changed: [false; 9] }
     }
     fn slot(&self, x: i32, z: i32) -> Option<usize> {
         let (dx, dz) = ((x >> 4) - self.at.0 + 1, (z >> 4) - self.at.1 + 1);
@@ -68,6 +70,7 @@ impl Area {
             return false;
         }
         self.with(x, y, z, |s, i| s.blocks[i] = id);
+        self.shaped = self.stale;
         if blocks.lives[id as usize]
             && let Some(c) = self.slot(x, z).and_then(|s| self.columns[s].as_mut())
         {

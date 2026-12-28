@@ -105,6 +105,23 @@ pub fn pin_worker(i: usize) {
         sceKernelChangeThreadPriority(sceKernelGetThreadId(), 160);
     }
 }
+/// Bytes of the heap that are in use.
+pub fn memory() -> usize {
+    // newlib's `struct mallinfo`: ten sizes, the eighth being what was given out.
+    #[repr(C)]
+    struct Info([usize; 10]);
+    unsafe extern "C" {
+        fn mallinfo() -> Info;
+    }
+    unsafe { mallinfo() }.0[7]
+}
+/// The card's thread mostly waits for the card; what it does itself goes behind the meshes.
+pub fn pin_card() {
+    unsafe {
+        sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_2 as c_int);
+        sceKernelChangeThreadPriority(sceKernelGetThreadId(), 165);
+    }
+}
 /// The reader of sounds and music goes behind what draws the world, but before what makes new land.
 pub fn pin_reader() {
     unsafe {

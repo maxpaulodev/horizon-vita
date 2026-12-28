@@ -184,16 +184,42 @@ pub struct Built {
 /// Grass, foliage and water colours of a 4×4 block cell.
 pub type Tint = [[u8; 3]; 3];
 
+/// Something large that copies share until one of them is written to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Apart<T>(Arc<T>);
+impl<T> Apart<T> {
+    pub fn new(v: T) -> Self {
+        Self(Arc::new(v))
+    }
+    /// Whether neither was written to since one was copied from the other.
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl<T> std::ops::Deref for Apart<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T: Clone> std::ops::DerefMut for Apart<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+/// A copy of a column is made whenever a change comes while its mesh is under way: only what the change touches is
+/// copied then.
 #[derive(Clone, Debug)]
 pub struct Section {
     /// State ids, `y << 8 | z << 4 | x`. State 0 is air.
-    pub blocks: Box<[u16; SECTION]>,
+    pub blocks: Apart<[u16; SECTION]>,
     /// Sky light in the high four bits, block light in the low.
-    pub light: Box<[u8; SECTION]>,
+    pub light: Apart<[u8; SECTION]>,
 }
 impl Section {
     pub fn new(sky: u8) -> Self {
-        Self { blocks: Box::new([0; SECTION]), light: Box::new([sky << 4; SECTION]) }
+        Self { blocks: Apart::new([0; SECTION]), light: Apart::new([sky << 4; SECTION]) }
     }
 }
 pub const fn index(x: usize, y: usize, z: usize) -> usize {
