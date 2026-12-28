@@ -578,6 +578,8 @@ pub const SEA: i32 = 63;
 pub trait Land: World {
     fn set(&mut self, x: i32, y: i32, z: i32, id: u16) -> bool;
     fn world(&self) -> &dyn World;
+    /// Tells whether what changes from here on does so by itself, as plants grow: nobody waits to see that far away.
+    fn nature(&mut self, _on: bool) {}
     /// The table of a chest that nobody has opened, which it gives once.
     fn unlock(&mut self, _at: [i32; 3]) -> Option<String> {
         None

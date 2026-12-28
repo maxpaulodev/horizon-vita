@@ -134,9 +134,32 @@ fn middle(r: &mut Renderer, y: f32, scale: f32, text: &str, color: [u8; 4]) {
     r.text(x, y, scale, text, color);
 }
 
+/// A disk in the corner while the game is being saved: things may go a little slower for that long.
+fn sign(r: &mut Renderer, (begun, done): (f32, Option<f32>), failed: bool) {
+    let (text, color) = match (done, failed) {
+        (None, _) => (["Saving", "Saving.", "Saving..", "Saving..."][(begun * 3.0) as usize % 4], WHITE),
+        (_, true) => ("Not saved!", [255, 110, 100, 255]),
+        (_, false) => ("Saved", [140, 230, 140, 255]),
+    };
+    let (x, y) = (WIDTH as f32 - 42.0, 12.0);
+    // It breathes while there is something to do, and goes when that is done.
+    let alpha = match done {
+        None => 175.0 + 80.0 * (begun * 6.0).cos(),
+        Some(t) => 255.0 * (2.0 - t).clamp(0.0, 1.0).max(failed as u8 as f32),
+    } as u8;
+    r.rect(x - 122.0, y - 6.0, 158.0, 40.0, [0, 0, 0, alpha / 2]);
+    r.rect(x, y, 28.0, 28.0, [70, 120, 220, alpha]);
+    r.rect(x + 7.0, y, 14.0, 10.0, [200, 205, 215, alpha]);
+    r.rect(x + 15.0, y + 2.0, 4.0, 6.0, [50, 60, 90, alpha]);
+    r.rect(x + 5.0, y + 15.0, 18.0, 13.0, [245, 245, 245, alpha]);
+    r.rect(x + 8.0, y + 19.0, 12.0, 2.0, [150, 155, 170, alpha]);
+    r.rect(x + 8.0, y + 23.0, 12.0, 2.0, [150, 155, 170, alpha]);
+    r.text(x - 114.0, y + 6.0, 2.0, text, [color[0], color[1], color[2], alpha]);
+}
+
 pub fn draw(app: &mut App, s: &Stats) {
     let (sim, blocks, models) = (&app.sim, &app.blocks, &app.models);
-    let scenes = app.scenes();
+    let (scenes, reminder) = (app.scenes(), app.reminder());
     let r = &mut app.render;
     if app.numbers {
         let (frame, cpu) = app.meter.means();
@@ -267,6 +290,8 @@ pub fn draw(app: &mut App, s: &Stats) {
         Screen::Play => {
             if app.hint > 0.0 {
                 middle(r, 40.0, 2.0, HINT.0, HINT.1);
+            } else if let Some(minutes) = reminder {
+                middle(r, 40.0, 2.0, &format!("Not saved for {minutes} minutes: START, then Save game"), YELLOW);
             }
         }
         Screen::Catalog(c) => c.draw(r, blocks, models),
@@ -279,9 +304,10 @@ pub fn draw(app: &mut App, s: &Stats) {
             r.text(620.0, 82.0, 1.5, concat!("V", env!("CARGO_PKG_VERSION")), GREY);
             let on = |b: bool| if b { "On" } else { "Off" }.to_string();
             for (i, e) in if first { &MENU[..] } else { &GRAPHICS[..] }.iter().enumerate() {
-                let y = 116.0 + i as f32 * 26.4;
+                let step = (326.0 / MENU.len() as f32).min(26.4);
+                let y = 116.0 + i as f32 * step;
                 if i == *at {
-                    r.rect(244.0, y - 5.0, 472.0, 25.0, [80, 88, 116, 255]);
+                    r.rect(244.0, y - 5.0, 472.0, step - 1.0, [80, 88, 116, 255]);
                 }
                 let (name, value) = match e {
                     Entry::Resume => ("Back to the game", String::new()),
@@ -303,14 +329,21 @@ pub fn draw(app: &mut App, s: &Stats) {
                     Entry::Blasts => ("Explosions", if app.at_once { "At once" } else { "Bit by bit" }.into()),
                     Entry::Plants => ("Grass and flowers", ["Near", "Half way", "Far"][app.plants as usize].into()),
                     Entry::Back => ("Back", String::new()),
-                    Entry::Bench => ("Benchmark, 1 to 2 minutes", String::new()),
+                    Entry::Bench => ("Benchmark, 5 minutes", String::new()),
+                    Entry::Autosave => ("Autosave", if app.autosave == 0 { "Off".into() } else { format!("Every {} min", app.autosave) }),
+                    Entry::Save => ("Save game", match (app.stream.saving(), app.was_saved, (app.since_save / 60.0) as u32) {
+                        (true, ..) => "Saving...".into(),
+                        (_, true, 0) => "Saved".into(),
+                        (_, false, _) => "Not saved yet".into(),
+                        (_, _, n) => format!("{n} min ago"),
+                    }),
                 };
                 r.text(256.0, y, 2.0, name, WHITE);
                 r.text(700.0 - width(&value, 2.0), y, 2.0, &value, YELLOW);
             }
             match &app.stream.trouble {
                 Some(e) => r.text(256.0, 462.0, 1.5, &format!("Not saved: {}", e.chars().take(38).collect::<String>()), [255, 110, 100, 255]),
-                None => r.text(256.0, 462.0, 1.5, "The game saves by itself.   Left / right change", GREY),
+                None => r.text(256.0, 462.0, 1.5, if app.autosave == 0 { "Nothing is saved by itself.   Left / right change" } else { "Left / right change" }, GREY),
             }
         }
         Screen::Help => {
@@ -348,6 +381,9 @@ pub fn draw(app: &mut App, s: &Stats) {
                 r.text(34.0, y + 14.0 + i as f32 * step, 1.75, line, if i == 0 { YELLOW } else { WHITE });
             }
         }
+    }
+    if let Some(state) = app.sign {
+        sign(r, state, app.stream.trouble.is_some());
     }
     r.overlay();
 }

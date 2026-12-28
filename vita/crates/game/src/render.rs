@@ -28,14 +28,37 @@ macro_rules! shader {
 }
 
 struct Section {
+    /// What stands for all its faces from afar.
     buffer: u32,
-    starts: [u32; GROUPS + 1],
-    /// What stands for all that from afar.
     far: [u32; GROUPS + 1],
+    /// All of them, while it is near: a buffer of their own, to be let go of without meshing anything again.
+    near: Option<(u32, [u32; GROUPS + 1])>,
     /// The frame it was last looked for, where no sky shines.
     seen: u32,
     /// Its textures that move.
     moves: u64,
+}
+impl Section {
+    fn new(mesh: &Mesh, frame: u32) -> Option<Self> {
+        if mesh.vertices.is_empty() {
+            return None;
+        }
+        let split = if mesh.starts == mesh.far { 0 } else { mesh.starts[GROUPS] };
+        let (near, far) = mesh.vertices.split_at(split as usize * 4);
+        Some(Self {
+            buffer: buffer(ARRAY_BUFFER, far, STATIC_DRAW),
+            far: mesh.far.map(|q| q - split),
+            near: (split > 0).then(|| (buffer(ARRAY_BUFFER, near, STATIC_DRAW), mesh.starts)),
+            seen: frame,
+            moves: mesh.moves,
+        })
+    }
+    fn delete(self) {
+        unsafe { glDeleteBuffers(1, &self.buffer) };
+        if let Some((near, _)) = self.near {
+            unsafe { glDeleteBuffers(1, &near) };
+        }
+    }
 }
 struct Meshed {
     sections: Vec<Option<Section>>,
@@ -308,11 +331,27 @@ impl Renderer {
     }
     pub fn forget(&mut self, at: At) {
         self.uploads.retain(|u| u.0 != at);
-        for s in self.columns.remove(&at).into_iter().flat_map(|m| m.sections).flatten() {
-            unsafe { glDeleteBuffers(1, &s.buffer) };
+        self.columns.remove(&at).into_iter().flat_map(|m| m.sections).flatten().for_each(Section::delete);
+    }
+    /// Lets go of what only one who is near a column sees of it.
+    pub fn coarsen(&mut self, at: At) {
+        self.uploads.retain_mut(|u| u.0 != at || {
+            let m = &mut u.2;
+            if m.starts != m.far {
+                let split = m.starts[GROUPS];
+                m.vertices.drain(..split as usize * 4);
+                m.far = m.far.map(|q| q - split);
+                m.starts = m.far;
+            }
+            true
+        });
+        for s in self.columns.get_mut(&at).into_iter().flat_map(|c| &mut c.sections).flatten() {
+            if let Some((near, _)) = s.near.take() {
+                unsafe { glDeleteBuffers(1, &near) };
+            }
         }
     }
-    /// Takes a column's sections again with more or fewer faces, a few in each frame.
+    /// Takes a column's sections again with more faces, a few in each frame.
     pub fn regrade(&mut self, at: At, meshes: Vec<Mesh>) {
         // What is held back stays as it is, unless its faces are here: then they are asked for anew.
         let Some(c) = self.columns.get(&at) else { return };
@@ -332,22 +371,32 @@ impl Renderer {
             c.held &= !bit;
             c.dark = c.dark & !bit | if mesh.dark { bit } else { 0 };
             self.scouted.1 = true;
-            let new = (!mesh.vertices.is_empty()).then(|| Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, far: mesh.far, seen: self.frame, moves: mesh.moves });
-            if let Some(old) = std::mem::replace(&mut c.sections[i], new) {
-                unsafe { glDeleteBuffers(1, &old.buffer) };
+            if mesh.held {
+                // Nobody was known to see it. Whoever does keeps the old faces until the new ones are here.
+                match c.sections[i].as_ref().is_some_and(|s| self.frame - s.seen < SWEEP) {
+                    true => self.wanted.push((at, bit)),
+                    false => {
+                        c.held |= bit;
+                        c.sections[i].take().into_iter().for_each(Section::delete);
+                    }
+                }
+                continue;
+            }
+            if let Some(old) = std::mem::replace(&mut c.sections[i], Section::new(&mesh, self.frame)) {
+                old.delete();
             }
         }
     }
     /// Bytes of terrain on the GPU.
     pub fn weight(&self) -> usize {
-        self.columns.values().flat_map(|c| &c.sections).flatten().map(|s| s.far[GROUPS] as usize * 4 * size_of::<Vertex>()).sum()
+        self.columns.values().flat_map(|c| &c.sections).flatten().map(|s| (s.far[GROUPS] + s.near.map_or(0, |n| n.1[GROUPS])) as usize * 4 * size_of::<Vertex>()).sum()
     }
     /// Sections within a few columns that have only the faces for the view from afar.
     #[cfg(not(target_os = "vita"))]
     pub fn coarse(&self, eye: [f64; 3]) -> usize {
         let at = [eye[0], eye[2]].map(|v| v.floor() as i32 >> 4);
         let near = self.columns.iter().filter(|(p, _)| (p.0 - at[0]).abs().max((p.1 - at[1]).abs()) <= 3);
-        near.flat_map(|c| &c.1.sections).flatten().filter(|s| s.starts == s.far).count()
+        near.flat_map(|c| &c.1.sections).flatten().filter(|s| s.near.is_none()).count()
     }
     pub fn uploading(&self) -> bool {
         !self.uploads.is_empty()
@@ -359,9 +408,8 @@ impl Renderer {
             let Some((at, i, mesh)) = self.uploads.pop_front() else { return };
             sent += mesh.vertices.len() * size_of::<Vertex>();
             if let Some(c) = self.columns.get_mut(&at) {
-                let new = (!mesh.vertices.is_empty()).then(|| Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, far: mesh.far, seen: self.frame, moves: mesh.moves });
-                if let Some(old) = std::mem::replace(&mut c.sections[i], new) {
-                    unsafe { glDeleteBuffers(1, &old.buffer) };
+                if let Some(old) = std::mem::replace(&mut c.sections[i], Section::new(&mesh, self.frame)) {
+                    old.delete();
                 }
             }
         }
@@ -394,7 +442,7 @@ impl Renderer {
             for c in self.columns.values_mut() {
                 for (i, s) in c.sections.iter_mut().enumerate().filter(|(i, _)| c.dark >> i & 1 != 0) {
                     if let Some(old) = s.take_if(|s| self.frame - s.seen > KEEP) {
-                        unsafe { glDeleteBuffers(1, &old.buffer) };
+                        old.delete();
                         c.held |= 1 << i;
                     }
                 }
@@ -533,7 +581,10 @@ impl Renderer {
                     let Some(Some(sec)) = self.columns.get(&(v.x, v.z)).map(|c| &c.sections[(v.y - lo) as usize]) else { continue };
                     let middle = horizon_vita_core::cull::corner([v.x, v.y, v.z], whole).map(|c| c + 8.0);
                     let far = math::dot(middle, middle);
-                    let g = if far > JOINED * JOINED { &sec.far } else { &sec.starts };
+                    let (from, g) = match &sec.near {
+                        Some((b, g)) if far <= JOINED * JOINED => (*b, g),
+                        _ => (sec.buffer, &sec.far),
+                    };
                     if far < STIRS * STIRS {
                         self.stirring |= sec.moves;
                     }
@@ -557,7 +608,7 @@ impl Renderer {
                         let d: Vec3 = std::array::from_fn(|i| (o[i] - base[i]) as f32 - eye[i]);
                         glUniform3f(t.origin, d[0], d[1], d[2]);
                     }
-                    glBindBuffer(ARRAY_BUFFER, sec.buffer);
+                    glBindBuffer(ARRAY_BUFFER, from);
                     let p = |o: usize| o as *const c_void;
                     glVertexAttribPointer(0, 3, SHORT, 0, 16, p(0));
                     glVertexAttribPointer(1, 1, SHORT, 0, 16, p(6));

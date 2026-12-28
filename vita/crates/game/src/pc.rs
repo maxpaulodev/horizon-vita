@@ -35,31 +35,81 @@ pub struct Pad {
 struct Counted;
 static HELD: AtomicUsize = AtomicUsize::new(0);
 static MOST: AtomicUsize = AtomicUsize::new(0);
+static PIECES: AtomicUsize = AtomicUsize::new(0);
 unsafe impl GlobalAlloc for Counted {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         MOST.fetch_max(HELD.fetch_add(l.size(), Relaxed) + l.size(), Relaxed);
+        PIECES.fetch_add(1, Relaxed);
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         HELD.fetch_sub(l.size(), Relaxed);
+        PIECES.fetch_sub(1, Relaxed);
         unsafe { System.dealloc(p, l) }
     }
 }
 #[global_allocator]
 static MEMORY: Counted = Counted;
 
-pub fn pin_worker(_: usize) {}
-pub fn pin_card() {}
+/// What the C library's heap has grown to, for this much in use: the console's is of the same kind and never shrinks.
+fn grown() -> f32 {
+    #[repr(C)]
+    struct Info([i32; 10]);
+    unsafe extern "C" {
+        fn mallinfo() -> Info;
+    }
+    unsafe { mallinfo() }.0[0] as u32 as f32 / 1e6
+}
+/// Seconds each thread has worked, by name.
+fn worked() -> Vec<(String, f32)> {
+    let mut all = std::collections::BTreeMap::new();
+    for t in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
+        let Ok(text) = std::fs::read_to_string(t.path().join("stat")) else { continue };
+        let (Some(a), Some(b)) = (text.find('('), text.rfind(')')) else { continue };
+        let v: Vec<&str> = text[b + 2..].split(' ').collect();
+        let ticks = |i: usize| v.get(i).and_then(|n| n.parse::<f32>().ok()).unwrap_or(0.0);
+        *all.entry(text[a + 1..b].to_string()).or_insert(0.0) += (ticks(11) + ticks(12)) / 100.0;
+    }
+    all.into_iter().collect()
+}
+/// The console's order among threads, roughly: with `CARD` set, those that give way there do so here.
+fn behind(nice: i32) {
+    unsafe extern "C" {
+        fn setpriority(which: i32, who: u32, nice: i32) -> i32;
+        fn gettid() -> i32;
+    }
+    if std::env::var_os("CARD").is_some() {
+        unsafe { setpriority(0, gettid() as u32, nice) };
+    }
+}
+/// A memory card's slowness, in milliseconds and by size, where `CARD` asks for it: guesses, not measurements.
+pub fn card(ms: f32, bytes: usize) {
+    static TIMES: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    if let Some(times) = TIMES.get_or_init(|| std::env::var("CARD").ok().and_then(|s| s.parse().ok())) {
+        std::thread::sleep(std::time::Duration::from_secs_f32((ms / 1000.0 + bytes as f32 / 10e6) * times));
+    }
+}
+pub fn pin_worker(_: usize) {
+    behind(3);
+}
+pub fn pin_card() {
+    behind(5);
+}
 pub fn memory() -> usize {
     HELD.load(Relaxed) as usize
 }
-pub fn pin_maker(_: usize) {}
+pub fn pin_maker(_: usize) {
+    behind(15);
+}
 pub fn pin_reader() {}
 pub fn gpu() -> &'static str {
     "no console"
 }
 pub fn vsync(_: bool) {}
 pub fn log(text: &str) {
+    if std::env::var_os("WEIGH").is_some() {
+        eprint!("[{:.1} MB] ", HELD.load(Relaxed) as f32 / 1e6);
+    }
     eprintln!("{text}");
 }
 pub fn world() -> Option<String> {
@@ -270,29 +320,96 @@ pub fn run() {
     let step = 1.0 / 60.0;
     let (mut slowest, mut ticks) = (0.0f32, Vec::new());
     let mut heard = Vec::new();
+    // As fast as it goes, or as the clock does.
+    let (real, busy, mut last, record) = (has("--real"), has("--busy"), Instant::now(), has("--wav"));
     let mut frame = |app: &mut App, p: &Pad| {
         let start = Instant::now();
+        let step = if real { std::mem::replace(&mut last, start).elapsed().as_secs_f32().clamp(step, 0.25) } else { step };
         app.frame(p, step, slowest);
         // Nothing is ever shown, so nothing else would make the driver let go of a frame's memory.
         unsafe { gl::glFinish() };
         slowest = start.elapsed().as_secs_f32();
         ticks.push(app.ticking * 1000.0);
         // The workers get the time they would have had.
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(if real && !busy { std::time::Duration::from_micros(16_667).saturating_sub(start.elapsed()) } else { std::time::Duration::from_millis(2) });
+        if !record {
+            heard.clear();
+        }
         listen(&mut heard, step);
     };
+    if let Some(speed) = after("--tour", 1) {
+        // On and on in one direction, at the pace of one who walks, through all that a game has.
+        let (all, begin) = (after("--tour", 2).unwrap_or(120.0), Instant::now());
+        let from = [after("--tour", 3).unwrap_or(app.sim.player.pos[0]), app.sim.player.pos[2]];
+        app.sim.player.pos = [from[0], 100.0, from[1]];
+        app.sim.player.flying = true;
+        // Until all is there the way has not begun.
+        while begin.elapsed().as_secs() < 200 && app.stream.lacks(app.center(), app.radius).0 > 0 {
+            frame(&mut app, &Pad::default());
+        }
+        println!("all there after {:.0} s, {:.1} MB", begin.elapsed().as_secs_f32(), HELD.load(Relaxed) as f32 / 1e6);
+        MOST.store(0, Relaxed);
+        let (begin, mut told, mut lacks, before) = (Instant::now(), 0, Vec::new(), worked());
+        while begin.elapsed().as_secs_f64() < all {
+            let t = begin.elapsed().as_secs_f64();
+            app.sim.player.pos = [from[0] + t * speed, 100.0, from[1]];
+            app.sim.player.yaw = -std::f32::consts::FRAC_PI_2;
+            (app.sim.player.flying, app.sim.health) = (true, 20.0);
+            frame(&mut app, &Pad::default());
+            if t as i32 > told {
+                told = t as i32;
+                lacks.push(app.stream.lacks(app.center(), app.radius));
+                if told % 20 == 0 {
+                    println!("  {told} s: lacks {} columns, the nearest {} chunks off; {:.0} MB, heap {:.0}; {}", lacks[lacks.len() - 1].0, lacks[lacks.len() - 1].1, HELD.load(Relaxed) as f32 / 1e6, grown(), app.stream.stat());
+                }
+            }
+        }
+        let n = lacks.len().max(1) as f32;
+        println!("tour at {speed} blocks a second: {:.1} columns lacking on average, at most {}; the nearest hole {:.1} chunks off on average, at least {}; at most {:.0} MB, heap {:.0}",
+            lacks.iter().map(|l| l.0).sum::<usize>() as f32 / n, lacks.iter().map(|l| l.0).max().unwrap_or(0),
+            lacks.iter().map(|l| l.1).sum::<i32>() as f32 / n, lacks.iter().map(|l| l.1).min().unwrap_or(0), MOST.load(Relaxed) as f32 / 1e6, grown());
+        for (name, t) in worked() {
+            let t = t - before.iter().find(|b| b.0 == name).map_or(0.0, |b| b.1);
+            println!("  {name}: {:.0} % of a core", t / all as f32 * 100.0);
+        }
+        // What is still to be written is.
+        app.save();
+        while app.stream.saving() {
+            frame(&mut app, &Pad::default());
+        }
+        std::process::exit(0);
+    }
     if has("--bench") {
         frame(&mut app, &Pad::default());
+        // First a way out into land nobody has seen, as many seconds as asked for.
+        let begin = Instant::now();
+        let from = app.sim.player.pos;
+        let mut told = 0;
+        while let Some(all) = after("--explore", 1).filter(|s| begin.elapsed().as_secs_f64() < *s) {
+            let t = begin.elapsed().as_secs_f64();
+            app.sim.player.pos = [from[0] + 200.0 + t * 6.0, from[1] + 20.0, from[2]];
+            app.sim.player.flying = true;
+            frame(&mut app, &Pad::default());
+            if t as i32 / 10 > told {
+                told = t as i32 / 10;
+                eprintln!("out {t:.0} of {all:.0} s: {:.1} MB, heap {:.1}; {}", HELD.load(Relaxed) as f32 / 1e6, grown(), app.stream.stat());
+            }
+        }
         app.start_bench();
         if let Some(n) = after("--bench", 1) {
             app.bench_from(n as usize);
         }
         // All of it, or as many seconds as asked for.
+        let mut since = Instant::now();
         let mut left = after("--bench", 2).map_or(i32::MAX, |s| (s * 60.0) as i32);
         while app.benching() && left > 0 {
             let turn = app.bench.as_ref().map(|b| b.turn);
             frame(&mut app, &Pad::default());
             left -= 1;
+            if real && since.elapsed().as_secs() >= 5 {
+                since = Instant::now();
+                eprintln!("  {:.1} MB in {} pieces, at most {:.1}, heap {:.1}; {}", HELD.load(Relaxed) as f32 / 1e6, PIECES.load(Relaxed), MOST.load(Relaxed) as f32 / 1e6, grown(), app.stream.stat());
+            }
             if app.bench.as_ref().map(|b| b.turn) != turn {
                 eprintln!("scene over: {:.1} MB, at most {:.1}", HELD.load(Relaxed) as f32 / 1e6, MOST.swap(0, Relaxed) as f32 / 1e6);
             }
@@ -314,7 +431,7 @@ pub fn run() {
             if how == "walk" {
                 app.sim.player.pos = [home[0] + n as f64 / 60.0 * after("--speed", 1).unwrap_or(8.0), home[1] + 10.0, home[2]];
                 if n % 600 == 0 {
-                    println!("at {:.0}: {:.1} MB", app.sim.player.pos[0], HELD.load(Relaxed) as f32 / 1e6);
+                    println!("at {:.0}: {:.1} MB, heap {:.1}; {}", app.sim.player.pos[0], HELD.load(Relaxed) as f32 / 1e6, grown(), app.stream.stat());
                 }
             }
             let [x, _, z] = app.sim.player.pos.map(|v| v.floor() as i32);
@@ -401,6 +518,7 @@ pub fn run() {
     if let Some(most) = ticks.last() {
         eprintln!("ticks: mean {:.3} ms, longest {most:.3} ms", ticks.iter().sum::<f32>() / ticks.len() as f32);
     }
+    eprintln!("heap {:.1} MB", grown());
     eprintln!("memory: {:.1} MB, at most {:.1}", HELD.load(Relaxed) as f32 / 1e6, MOST.load(Relaxed) as f32 / 1e6);
     if let Some(s) = text("--meet") {
         // Goes to one of a kind and looks at it, from where nothing is in the way.
@@ -470,8 +588,7 @@ pub fn run() {
     }
     eprintln!("{stats:?} at {:?} health {} mobs {} drops {} hit {:?}", p.pos, app.sim.health, app.sim.mobs.len(), app.sim.drops.len(), app.sim.hit.map(|h| h.at));
     app.save();
-    app.stream.save_now();
-    while !app.stream.saved() {
+    while app.stream.saving() {
         app.frame(&Pad::default(), 0.0, 0.0);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }

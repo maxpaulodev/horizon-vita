@@ -217,12 +217,18 @@ impl Reader {
             k.1 = self.turn;
             return Some((k.0.clone(), c.rate as f32));
         }
-        let mut bytes = vec![0; c.bytes()];
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(c.bytes()).ok()?;
+        bytes.resize(c.bytes(), 0);
         if let Err(e) = file.seek(SeekFrom::Start(*start + c.at as u64)).and_then(|_| file.read_exact(&mut bytes)) {
             crate::platform::log(&format!("sound {clip}: {e}"));
             return None;
         }
-        let data = Arc::new(unfold(&bytes, c.samples as usize));
+        let Some(data) = unfold(&bytes, c.samples as usize).map(Arc::new) else {
+            // What was heard before makes room for what comes.
+            (self.size, self.kept) = (0, HashMap::new());
+            return None;
+        };
         self.size += data.len() * 2;
         self.kept.insert(clip, (data.clone(), self.turn));
         while self.size > KEPT

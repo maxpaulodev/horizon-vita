@@ -8,11 +8,12 @@ use vitasdk_sys::*;
 // Links the C functions Rust's standard library expects and the console lacks.
 use vita_newlib_shims as _;
 
-/// 224 MiB for Rust: eight chunks of blocks and two spare rings take 80, new land up to 80 more. vitaGL takes most of the rest, which is
-/// enough because the package asks for the larger share a game can have (`ATTRIBUTE2`).
+/// 256 MiB for Rust. At eight chunks with two spare rings in new land up to 175 MB are in use, and what was given back
+/// lies in pieces between: of 224 MiB there were 40 MB free once and no 600 KB of them together. vitaGL takes most of the
+/// rest, which is enough because the package asks for the larger share a game can have (`ATTRIBUTE2`).
 #[used]
 #[unsafe(export_name = "_newlib_heap_size_user")]
-pub static HEAP: u32 = 224 << 20;
+pub static HEAP: u32 = 256 << 20;
 #[used]
 #[unsafe(export_name = "sceUserMainThreadStackSize")]
 pub static STACK: u32 = 1 << 20;
@@ -105,6 +106,8 @@ pub fn pin_worker(i: usize) {
         sceKernelChangeThreadPriority(sceKernelGetThreadId(), 160);
     }
 }
+/// The card is as slow as it is.
+pub fn card(_: f32, _: usize) {}
 /// Bytes of the heap that are in use.
 pub fn memory() -> usize {
     // newlib's `struct mallinfo`: ten sizes, the eighth being what was given out.

@@ -169,6 +169,10 @@ impl Land {
 /// A chunk of bare ground: rock, water and caves, before anything stands on it.
 pub struct Ground(ProtoChunk);
 impl Ground {
+    /// Bytes it takes: blocks, their lists, heights, the rest of the land, biomes, and what stands there.
+    pub fn bytes(&self) -> [usize; 6] {
+        self.0.heap_bytes()
+    }
     /// The game's own numbers of all its blocks, some of them more than once.
     pub fn states(&self) -> impl Iterator<Item = u32> + '_ {
         (0..SECTIONS).filter_map(|i| self.0.terrain.section(i)).flat_map(|s| (0..4096).map(|j| s.get(j).map_or(0, |id| id.0)))

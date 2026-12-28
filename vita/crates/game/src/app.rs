@@ -29,8 +29,17 @@ use std::sync::{Arc, Mutex};
 
 pub const MIN_RADIUS: i32 = 2;
 pub const MAX_RADIUS: i32 = 8;
-/// Seconds between two savings of the player and the mobs.
-const SAVE_EVERY: f32 = 15.0;
+/// Minutes between two savings, for whoever wants the game to do that by itself; 0 is never.
+const AUTOSAVE: [u32; 6] = [0, 1, 5, 10, 20, 30];
+/// Without that, this many seconds after the last time the player is told how long ago it was, for so many seconds.
+const REMIND: f32 = 600.0;
+const REMINDED: f32 = 8.0;
+/// Seconds the sign that the game is being saved stays, however fast that goes, and what came of it after.
+const SIGN: f32 = 1.5;
+/// Seconds between two looks at how much memory is in use, and from how much on it is short, until it is this little.
+const WEIGH_EVERY: f32 = 5.0;
+const TIGHT: usize = 215_000_000;
+const ROOMY: usize = 195_000_000;
 const SETTINGS: &str = "settings.txt";
 
 /// What the buttons act on.
@@ -51,6 +60,8 @@ pub enum Screen {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Entry {
     Resume,
+    Save,
+    Autosave,
     Mode,
     /// Survival from the first day, with nothing in the bag.
     Fresh,
@@ -73,7 +84,7 @@ pub enum Entry {
     Plants,
     Back,
 }
-pub const MENU: [Entry; 11] = [Entry::Resume, Entry::Mode, Entry::Fresh, Entry::Graphics, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Volume, Entry::Music, Entry::Help, Entry::Bench];
+pub const MENU: [Entry; 13] = [Entry::Resume, Entry::Save, Entry::Autosave, Entry::Mode, Entry::Fresh, Entry::Graphics, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Volume, Entry::Music, Entry::Help, Entry::Bench];
 pub const GRAPHICS: [Entry; 9] = [Entry::Distance, Entry::Bright, Entry::Moving, Entry::Particles, Entry::Plants, Entry::Bobbing, Entry::Blasts, Entry::Numbers, Entry::Back];
 
 /// The menu's first page with the pointer on an entry.
@@ -125,7 +136,14 @@ pub struct App {
     speaker: Speaker,
     /// How loud music is, 0 to 10.
     pub music: u8,
-    since_save: f32,
+    /// Seconds played since the game was last saved, or since the start, and whether it was saved since then.
+    pub since_save: f32,
+    pub was_saved: bool,
+    /// Minutes between two savings, 0 for only when asked.
+    pub autosave: u32,
+    /// Seconds since the last save began and since it was done, while there is a sign of it on the screen.
+    pub sign: Option<(f32, Option<f32>)>,
+    since_weighed: f32,
     /// Seconds this frame's ticks took.
     pub ticking: f32,
     /// Whether an explosion opens its hole at once.
@@ -158,19 +176,21 @@ impl Meter {
 }
 
 /// The scenes a benchmark plays, with vsync off. They keep their numbers, so that one version compares with another.
-pub const SCENES: [&str; 11] = ["Turn on the spot", "Fly over", "Look down from high", "Forty mobs around", "Two of every kind", "Land made on the way", "Blocks put and taken", "Explosions", "Water and redstone", "Rain and particles", "All of the game"];
+pub const SCENES: [&str; 12] = ["Turn on the spot", "Fly over", "Look down from high", "Forty mobs around", "Two of every kind", "Land made on the way", "Blocks put and taken", "Explosions", "Water and redstone", "Rain and particles", "All of the game", "Walk into new land"];
 /// The order they come in: new land last, as it is far away, and only where it can be made.
-const ORDER: [usize; 11] = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, MAKING];
+const ORDER: [usize; 12] = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, MAKING, WALK];
 const MAKING: usize = 5;
 const PLACING: usize = 6;
 const BLASTS: usize = 7;
 const CIRCUIT: usize = 8;
 const RAIN: usize = 9;
 const ALL: usize = 10;
+/// On from where new land was made, with all of the game: what one sees of it on the way.
+const WALK: usize = 11;
 /// Seconds of a scene.
 fn lasts(scene: usize) -> f32 {
     match scene {
-        MAKING => 60.0,
+        MAKING | WALK => 60.0,
         BLASTS => 25.0,
         ALL => 30.0,
         _ => 15.0,
@@ -216,6 +236,8 @@ pub struct Bench {
     sources: Vec<[i32; 3]>,
     /// Sections meshed before the scene, and the seconds that took.
     meshing: (usize, f32),
+    /// Each second, how many columns were not to be seen yet, and how far off the nearest of them was.
+    lacks: Vec<(usize, i32)>,
     /// The most that was in use at the end of a scene, in MB.
     memory: f32,
     /// Liquids of new land that began to run meanwhile: they do in the game that waits.
@@ -266,14 +288,16 @@ impl App {
             }
         }
         let path = platform::world().ok_or("world.hvw not found")?;
-        let header = std::fs::File::open(&path).map_err(|e| e.to_string()).and_then(|f| format::read_header(&mut std::io::BufReader::new(f)).map_err(|e| e.to_string())).map_err(|e| format!("{path}: {e}"))?;
+        let mut header = std::fs::File::open(&path).map_err(|e| e.to_string()).and_then(|f| format::read_header(&mut std::io::BufReader::new(f)).map_err(|e| e.to_string())).map_err(|e| format!("{path}: {e}"))?;
         let render = Renderer::new(&header)?;
+        // The GPU has it now, and what comes next needs the room.
+        header.atlas = Vec::new();
         // The states' shapes are kept once, with the models; everyone else goes by their names.
         let blocks = Arc::new(Blocks::new(&header.states));
         let optics = header.states.iter().map(|s| (s.opacity, s.glow)).collect();
         let names = header.states.iter().map(|s| State { name: s.name.clone(), ..Default::default() }).collect();
         let models = Arc::new(Models::new(header.states, header.atlas_size as usize, header.greens.clone()).moving(header.moves.iter().map(|m| m.tile)));
-        let header = Arc::new(Header { atlas: Vec::new(), states: names, ..header });
+        let header = Arc::new(Header { states: names, ..header });
         // Without a place to save one can still play.
         let store = Store::open(&platform::folder(), &header, blocks.clone()).map_err(|e| platform::log(&format!("no saving: {e}"))).ok();
         let tables = std::path::Path::new(&platform::folder()).join("land");
@@ -339,6 +363,10 @@ impl App {
             speaker,
             music: 5,
             since_save: 0.0,
+            was_saved: false,
+            autosave: 10,
+            sign: None,
+            since_weighed: 0.0,
             ticking: 0.0,
             meter: Meter::default(),
             bench: None,
@@ -364,6 +392,7 @@ impl App {
                 "moving" => self.moving = v != 0,
                 "bobbing" => self.bobbing = v != 0,
                 "blasts" => self.at_once = v != 0,
+                "autosave" => self.autosave = v as u32,
                 "plants" => self.plants = v.clamp(0, 2) as u8,
                 "particles" => self.sim.dust = v.clamp(0, 2) as u8,
                 _ => {}
@@ -371,13 +400,13 @@ impl App {
         }
     }
     fn save_settings(&self) {
-        let text = format!("radius {}\nvolume {}\nmusic {}\nbright {}\nnumbers {}\nmoving {}\nbobbing {}\nblasts {}\nplants {}\nparticles {}\n", self.radius, self.volume, self.music, self.bright, self.numbers as u8, self.moving as u8, self.bobbing as u8, self.at_once as u8, self.plants, self.sim.dust);
+        let text = format!("radius {}\nvolume {}\nmusic {}\nbright {}\nnumbers {}\nmoving {}\nbobbing {}\nblasts {}\nautosave {}\nplants {}\nparticles {}\n", self.radius, self.volume, self.music, self.bright, self.numbers as u8, self.moving as u8, self.bobbing as u8, self.at_once as u8, self.autosave, self.plants, self.sim.dust);
         if let Err(e) = std::fs::write(format!("{}/{SETTINGS}", platform::folder()), text) {
             platform::log(&format!("settings not saved: {e}"));
         }
     }
 
-    fn center(&self) -> (i32, i32) {
+    pub fn center(&self) -> (i32, i32) {
         (self.sim.player.pos[0].floor() as i32 >> 4, self.sim.player.pos[2].floor() as i32 >> 4)
     }
     /// Whether all terrain in range is on the GPU.
@@ -400,6 +429,7 @@ impl App {
         self.waited.extend(news.waited);
         self.echoes.extend(news.echo);
         news.regraded.into_iter().for_each(|(at, m)| self.render.regrade(at, m));
+        news.coarser.into_iter().for_each(|at| self.render.coarsen(at));
         let land = begin.elapsed().as_secs_f32();
         if !self.ready {
             return self.loading();
@@ -414,12 +444,38 @@ impl App {
             self.play_bench(step);
         } else {
             self.advance(pad, step);
-            self.since_save += step;
-            if self.since_save > SAVE_EVERY {
-                self.save();
+            // The menu stops the world: nothing is lost by staying there.
+            if !matches!(self.screen, Screen::Menu(_) | Screen::Graphics(_) | Screen::Help | Screen::Report) {
+                self.since_save += step;
+                if self.autosave > 0 && self.since_save >= self.autosave as f32 * 60.0 && !self.sim.dead() && !self.stream.saving() {
+                    self.save();
+                }
             }
         }
         self.play_sounds(dt);
+        if let Some((begun, done)) = &mut self.sign {
+            *begun += dt;
+            match done {
+                None if *begun > SIGN && !self.stream.saving() => *done = Some(0.0),
+                None => {}
+                Some(t) => *t += dt,
+            }
+            // Bad news stays longer.
+            if done.is_some_and(|t| t > if self.stream.trouble.is_some() { SIGN * 4.0 } else { SIGN }) {
+                self.sign = None;
+            }
+        }
+        // Land beyond the view is only for later: without it there is room again.
+        self.since_weighed += dt;
+        if self.since_weighed > WEIGH_EVERY {
+            self.since_weighed = 0.0;
+            let used = platform::memory();
+            let tight = used > if self.stream.tight { ROOMY } else { TIGHT };
+            if tight != self.stream.tight {
+                platform::log(&format!("{} MB in use: {}", used / 1_000_000, if tight { "no more land beyond the view" } else { "room again" }));
+                self.stream.tight = tight;
+            }
+        }
         #[cfg(not(target_os = "vita"))]
         if self.blind {
             self.render.tend(self.sim.player.eye(1.0).map(|v| v as f32));
@@ -436,7 +492,7 @@ impl App {
         self.wide += (wide - self.wide) * (step * 14.0).min(1.0);
         let [x, y, z] = eye.map(|v| v.floor() as i32);
         let under_water = self.stream.info(x, y, z).is_some_and(|i| i.fluid && !i.lava);
-        let noon = self.bench.as_ref().is_some_and(|b| b.scene != ALL);
+        let noon = self.bench.as_ref().is_some_and(|b| b.scene < ALL);
         let time = if noon { 6000.0 } else { self.sim.time as f32 };
         let weather = if noon && self.bench.as_ref().is_some_and(|b| b.scene != RAIN) { Weather::default() } else { self.sim.weather };
         let daylight = if weather.flash > 0 { 1.0 } else { (clock::daylight(time) - 0.2) / 0.8 * 0.87 * weather.light() + 0.13 };
@@ -494,8 +550,12 @@ impl App {
     }
 
     pub fn save(&mut self) {
-        self.since_save = 0.0;
-        self.stream.save_game(self.sim.save(&self.blocks));
+        (self.since_save, self.was_saved, self.sign) = (0.0, true, Some((0.0, None)));
+        self.stream.save(self.sim.save(&self.blocks));
+    }
+    /// Minutes since the last save, now and then, for a few seconds.
+    pub fn reminder(&self) -> Option<u32> {
+        (self.autosave == 0 && self.since_save >= REMIND && self.since_save % REMIND < REMINDED).then_some((self.since_save / 60.0) as u32)
     }
 
     fn buttons(&mut self, pad: &Pad, dt: f32) {
@@ -565,9 +625,6 @@ impl App {
         if hit(|p| p.start) {
             self.hint = 0.0;
             self.screen = Screen::Menu(0);
-            // Whoever opens the menu may be about to leave.
-            self.stream.save_now();
-            self.save();
             return;
         }
         if hit(|p| p.triangle) {
@@ -640,6 +697,7 @@ impl App {
         let s = &mut self.sim;
         match e {
             Entry::Resume if press => self.screen = Screen::Play,
+            Entry::Save if press && !self.stream.saving() => self.save(),
             Entry::Mode => {
                 s.survival = !s.survival;
                 s.player.flying = false;
@@ -667,6 +725,10 @@ impl App {
             Entry::Moving => self.moving = !self.moving,
             Entry::Bobbing => self.bobbing = !self.bobbing,
             Entry::Blasts => self.at_once = !self.at_once,
+            Entry::Autosave => {
+                let at = AUTOSAVE.iter().position(|m| *m == self.autosave).unwrap_or(0) as i32;
+                self.autosave = AUTOSAVE[(at + step).rem_euclid(AUTOSAVE.len() as i32) as usize];
+            }
             Entry::Plants => self.plants = (self.plants as i32 + step).rem_euclid(3) as u8,
             Entry::Particles => {
                 s.dust = (s.dust as i32 + step).rem_euclid(3) as u8;
@@ -679,7 +741,7 @@ impl App {
             _ => {}
         }
         self.click();
-        if matches!(e, Entry::Distance | Entry::Bright | Entry::Volume | Entry::Music | Entry::Numbers | Entry::Moving | Entry::Bobbing | Entry::Blasts | Entry::Plants | Entry::Particles) {
+        if matches!(e, Entry::Distance | Entry::Bright | Entry::Volume | Entry::Music | Entry::Numbers | Entry::Moving | Entry::Bobbing | Entry::Blasts | Entry::Autosave | Entry::Plants | Entry::Particles) {
             self.save_settings();
         }
     }
@@ -1086,10 +1148,9 @@ impl App {
 
     /// How many of the scenes there are here.
     pub fn scenes(&self) -> usize {
-        if self.stream.makes() { ORDER.len() } else { ORDER.len() - 1 }
+        if self.stream.makes() { ORDER.len() } else { ORDER.len() - 2 }
     }
     pub fn start_bench(&mut self) {
-        self.save();
         self.report.clear();
         self.screen = Screen::Play;
         (self.hint, self.lag, self.act) = (0.0, 0.0, Act::default());
@@ -1108,6 +1169,7 @@ impl App {
             plan: Default::default(),
             sources: Vec::new(),
             meshing: (0, 0.0),
+            lacks: Vec::new(),
             memory: 0.0,
             runs: Vec::new(),
             made: Default::default(),
@@ -1141,12 +1203,13 @@ impl App {
     /// The scenes where the land changes, played by the real rules. All of it is taken back afterwards.
     fn play_out(&mut self, dt: f32) {
         let Some(b) = &mut self.bench else { return };
-        let (scene, start) = (b.scene, b.start);
+        let scene = b.scene;
         if b.ticks == 0 {
             b.ticks = 1;
-            self.sim = b.before.sketch(start, self.header.yaw);
+            // Where the scene has put the player: the land follows them.
+            self.sim = b.before.sketch(self.sim.player.pos, self.header.yaw);
             let s = &mut self.sim;
-            (s.survival, s.wild, s.clock_runs, s.time, s.player.flying) = (true, scene == ALL, scene == ALL, 1000, true);
+            (s.survival, s.wild, s.clock_runs, s.time, s.player.flying) = (true, scene >= ALL, scene >= ALL, 1000, true);
             self.stream.hold();
             self.set_up();
         }
@@ -1306,6 +1369,19 @@ impl App {
                 let floor = self.top(x.floor() as i32, z.floor() as i32) as f64 + 1.0;
                 self.sim.player.pos[1] += (floor - y) * (dt as f64 * 6.0).min(1.0);
             }
+            WALK => {
+                self.stream.keep = false;
+                let at = [start[0] + FAR_OUT + t as f64 * 4.317, p.pos[1], start[2]];
+                (p.pos, p.yaw, p.pitch) = (at, -std::f32::consts::FRAC_PI_2, 0.1);
+                let floor = self.top(at[0].floor() as i32, at[2].floor() as i32) as f64 + 1.0;
+                self.sim.player.pos[1] += (floor - at[1]) * (dt as f64 * 4.0).min(1.0);
+                if t as usize > self.bench.as_ref().map_or(0, |b| b.lacks.len()) {
+                    let lacks = self.stream.lacks(self.center(), self.radius);
+                    if let Some(b) = &mut self.bench {
+                        b.lacks.push(lacks);
+                    }
+                }
+            }
             _ => {
                 self.stream.keep = false;
                 // Standing still, as it is about how fast the land comes.
@@ -1390,6 +1466,12 @@ impl App {
                 more.push(format!("  {n} columns of new land in {:.0} s, {grounds} grounds", lasts(MAKING)));
                 more.push(format!("  ground {:.0} ms, furnishing {:.0} ms, light {:.0} ms", each(0, grounds), each(1, n), each(2, n)));
             }
+            WALK => {
+                let n = b.lacks.len().max(1) as f32;
+                let (all, most) = b.lacks.iter().fold((0, 0), |s, l| (s.0 + l.0, s.1.max(l.0)));
+                let (sum, least) = b.lacks.iter().fold((0, i32::MAX), |s, l| (s.0 + l.1, s.1.min(l.1)));
+                more.push(format!("  chunks lacking: {:.0} on average, at most {most}; the nearest {:.1} off, at least {least}", all as f32 / n, sum as f32 / n));
+            }
             _ => {}
         }
         for line in more {
@@ -1409,6 +1491,8 @@ impl App {
         if turn == self.scenes() {
             self.report.push(format!("memory in use, at most: {memory:.0} MB"));
             platform::log(&format!("terrain on the GPU: {:.1} MB", self.render.weight() as f32 / 1e6));
+            let [read, packed, written] = self.stream.card_times().map(|(n, s)| (n, s * 1000.0 / n.max(1) as f32));
+            platform::log(&format!("card: {} columns read in {:.1} ms each, {} packed in {:.1} ms, {} writes of {:.0} ms", read.0, read.1, packed.0, packed.1, written.0, written.1));
             self.end_bench(true);
         } else if let Some(b) = &mut self.bench {
             b.scene = ORDER[turn];

@@ -4,7 +4,7 @@ use crate::format::{In, Out, bad};
 use crate::loot::{self, Pool};
 use std::collections::HashMap;
 use std::io;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub const MAGIC: [u8; 4] = *b"HVG6";
 /// Without the pictures of particles, but otherwise the same.
@@ -270,14 +270,32 @@ impl View {
 }
 
 static PACK: OnceLock<Pack> = OnceLock::new();
+/// Its sheet until the GPU has it, and after that only which of the pixels there is something at, a bit each.
+static SHEET: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static SOLID: OnceLock<Vec<u8>> = OnceLock::new();
 /// The pack in use, if any.
 pub fn pack() -> Option<&'static Pack> {
     PACK.get()
 }
 /// Takes a pack into use. To be called before anything is drawn, once.
-pub fn use_pack(p: Pack) {
-    let _ = PACK.set(p);
+pub fn use_pack(mut p: Pack) {
+    let sheet = std::mem::take(&mut p.sheet);
+    let bits = |px: &[u8]| px.as_chunks::<4>().0.iter().enumerate().fold(0, |b, (i, p)| b | ((p[3] > SEEN) as u8) << i);
+    if PACK.set(p).is_ok() {
+        let _ = SOLID.set(sheet.chunks(32).map(bits).collect());
+        *SHEET.lock().unwrap_or_else(|e| e.into_inner()) = sheet;
+    }
 }
+/// Gives the sheet away, once: it is large, and nobody else needs its colours.
+pub fn take_sheet() -> Vec<u8> {
+    std::mem::take(&mut SHEET.lock().unwrap_or_else(|e| e.into_inner()))
+}
+/// Whether there is something at a pixel of the sheet, by its place in it.
+pub fn solid(at: usize) -> bool {
+    SOLID.get().and_then(|s| s.get(at / 8)).is_some_and(|b| b >> (at % 8) & 1 != 0)
+}
+/// The least alpha that counts as something.
+pub const SEEN: u8 = 25;
 
 impl Pack {
     pub fn model(&self, key: u32) -> Option<&Model> {

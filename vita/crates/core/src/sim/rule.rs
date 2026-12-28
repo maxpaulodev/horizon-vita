@@ -136,6 +136,7 @@ impl Sim {
             // `ServerLevel.tickChunk`: three places in each section that has anything to grow. All of a column's are
             // looked at together, and only those that hold such a thing are gone into.
             let (mut places, mut found) = ([[0; 3]; 72], Vec::new());
+            l.land.nature(true);
             for i in 0..(GROWING * 2 + 1).pow(2) {
                 let (x, z) = (x + i % (GROWING * 2 + 1) - GROWING, z + i / (GROWING * 2 + 1) - GROWING);
                 let mut bits = l.land.lively(x, z);
@@ -163,6 +164,7 @@ impl Sim {
             for p in found {
                 r.blocks.random_tick(l, t, at(p));
             }
+            l.land.nature(false);
             r.blocks.run_block_events(l, t);
             t.end_handling_tick();
             r.blocks.tick_block_entities(l, t);

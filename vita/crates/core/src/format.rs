@@ -2,7 +2,7 @@
 //! Columns are LZ4 blocks found through an index, so the console reads one with a single seek.
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const MAGIC: [u8; 4] = *b"HVW4";
 /// Up to 0.7 each state had its own quads, and only those of the land were there.
@@ -131,6 +131,10 @@ pub struct State {
     pub outline: Arc<[[i16; 6]]>,
 }
 impl State {
+    /// Whether nobody could tell one from the other by looking.
+    pub fn looks_like(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.quads, &other.quads) && (self.flags, self.opacity, self.glow, self.group, self.fluid_height) == (other.flags, other.opacity, other.glow, other.group, other.fluid_height)
+    }
     pub fn is(&self, flag: u16) -> bool {
         self.flags & flag != 0
     }
@@ -220,6 +224,24 @@ pub struct Section {
 impl Section {
     pub fn new(sky: u8) -> Self {
         Self { blocks: Apart::new([0; SECTION]), light: Apart::new([sky << 4; SECTION]) }
+    }
+    /// Has what is the same all over (air, darkness, the open sky) lie in memory once for all sections.
+    pub fn share(&mut self) {
+        static AIR: OnceLock<Apart<[u16; SECTION]>> = OnceLock::new();
+        static NIGHT: OnceLock<Apart<[u8; SECTION]>> = OnceLock::new();
+        static DAY: OnceLock<Apart<[u8; SECTION]>> = OnceLock::new();
+        if self.blocks.iter().all(|&b| b == 0) {
+            self.blocks = AIR.get_or_init(|| Apart::new([0; SECTION])).clone();
+        }
+        let first = self.light[0];
+        let one = match first {
+            0 => &NIGHT,
+            0xf0 => &DAY,
+            _ => return,
+        };
+        if self.light.iter().all(|&l| l == first) {
+            self.light = one.get_or_init(|| Apart::new([first; SECTION])).clone();
+        }
     }
 }
 pub const fn index(x: usize, y: usize, z: usize) -> usize {
@@ -712,6 +734,7 @@ pub fn decode_column(bytes: &[u8], x: i32, z: i32, sections: usize, states: usiz
             return Err(bad("unknown state"));
         }
         s.light.copy_from_slice(i.take(SECTION)?);
+        s.share();
         c.sections.push(Some(s));
     }
     while !i.0.is_empty() {

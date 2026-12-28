@@ -204,9 +204,14 @@ pub fn squeeze(samples: &[i16]) -> Vec<u8> {
     }
     out
 }
-pub fn unfold(bytes: &[u8], samples: usize) -> Vec<i16> {
+///
+/// Nothing if there is no room for it: better one sound less than no game.
+pub fn unfold(bytes: &[u8], samples: usize) -> Option<Vec<i16>> {
     let mut c = Coder::default();
-    bytes.iter().flat_map(|b| [b & 15, b >> 4]).take(samples).map(|code| c.next(code)).collect()
+    let mut out = Vec::new();
+    out.try_reserve_exact(samples).ok()?;
+    out.extend(bytes.iter().flat_map(|b| [b & 15, b >> 4]).take(samples).map(|code| c.next(code)));
+    Some(out)
 }
 
 #[cfg(test)]
@@ -234,7 +239,7 @@ mod tests {
         let wave: Vec<i16> = (0..9001).map(|i| ((i as f32 * 0.11).sin() * 9000.0 + (i as f32 * 0.031).sin() * 7000.0) as i16).collect();
         let bytes = squeeze(&wave);
         assert_eq!(bytes.len(), 4501);
-        let back = unfold(&bytes, wave.len());
+        let back = unfold(&bytes, wave.len()).unwrap();
         assert_eq!(back.len(), wave.len());
         // Once it has caught up with the wave.
         let (noise, sound) = wave.iter().zip(&back).skip(200).fold((0.0, 0.0), |a, (w, b)| (a.0 + (*w as f64 - *b as f64).powi(2), a.1 + (*w as f64).powi(2)));

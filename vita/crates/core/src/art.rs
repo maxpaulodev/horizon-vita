@@ -79,12 +79,15 @@ pub fn flat(block: &str) -> Option<Patch> {
 /// Whether there is anything at a pixel of a 16×16 picture of the sheet.
 pub fn solid(p: Patch, x: i32, y: i32) -> bool {
     static OWN: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    let px = pack().map_or_else(|| OWN.get_or_init(own_sheet), |p| &p.sheet);
-    (0..16).contains(&x) && (0..16).contains(&y) && px[((p.1 as usize + y as usize) * size()[0] + p.0 as usize + x as usize) * 4 + 3] > 25
+    if !(0..16).contains(&x) || !(0..16).contains(&y) {
+        return false;
+    }
+    let at = (p.1 as usize + y as usize) * size()[0] + p.0 as usize + x as usize;
+    if pack().is_some() { crate::pack::solid(at) } else { OWN.get_or_init(own_sheet)[at * 4 + 3] > crate::pack::SEEN }
 }
-/// The sheet to draw from.
+/// The sheet to draw from, for whoever hands it to the GPU.
 pub fn sheet() -> Vec<u8> {
-    pack().map_or_else(own_sheet, |p| p.sheet.clone())
+    if pack().is_some() { crate::pack::take_sheet() } else { own_sheet() }
 }
 /// Each mob's skin is a 64×64 part of the sheet.
 pub fn skin(s: Species) -> [u16; 2] {

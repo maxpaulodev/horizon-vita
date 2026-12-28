@@ -96,9 +96,6 @@ const STACK: usize = 1 << 20;
 fn around(at: At) -> impl Iterator<Item = At> {
     (0..9).map(move |i| (at.0 + i % 3 - 1, at.1 + i / 3 - 1))
 }
-fn apart(a: At, b: At) -> i32 {
-    (a.0 - b.0).abs().max((a.1 - b.1).abs())
-}
 
 impl Making {
     pub fn start(recipe: Recipe) -> std::io::Result<Self> {
@@ -162,9 +159,16 @@ impl Making {
         self.stirred = true;
     }
 
-    /// Takes what is done and hands out more. `wanted` are the places to make, nearest first, asked for only when
+    #[cfg(not(target_os = "vita"))]
+    pub fn stat(&self) -> String {
+        let here: Vec<[usize; 6]> = self.grounds.values().filter_map(|g| if let Stage::Here(g) = g { Some(g.bytes()) } else { None }).collect();
+        let sum: Vec<usize> = (0..6).map(|i| here.iter().map(|b| b[i]).sum::<usize>() / here.len().max(1)).collect();
+        format!("{} grounds of {sum:?} bytes, {} finished, {} under way", self.grounds.len(), self.finished.len(), self.under_way)
+    }
+    /// Takes what is done and hands out more. `beyond` tells how far a place, seen from
+    /// the center, lies outside what is ever wanted. `wanted` are the places to make, nearest first, asked for only when
     /// there is room for more work. Gives finished columns, or why there will never be any.
-    pub fn update<W: Iterator<Item = At>>(&mut self, center: At, radius: i32, wanted: impl FnOnce() -> W, world: impl Fn(At) -> Place) -> Result<Vec<Column>, String> {
+    pub fn update<W: Iterator<Item = At>>(&mut self, center: At, beyond: impl Fn(At) -> i32, wanted: impl FnOnce() -> W, world: impl Fn(At) -> Place) -> Result<Vec<Column>, String> {
         let mut made = Vec::new();
         while let Ok((done, seconds)) = self.done.try_recv() {
             self.stirred = true;
@@ -220,7 +224,7 @@ impl Making {
         if center != self.center {
             self.center = center;
             self.stirred = true;
-            self.tidy(radius, &world);
+            self.tidy(beyond, &world);
         }
         if !self.open || !self.stirred || self.under_way >= IN_FLIGHT || !made.is_empty() {
             return Ok(made);
@@ -303,9 +307,11 @@ impl Making {
     }
 
     /// Lets go of what is far away, or done with.
-    fn tidy(&mut self, radius: i32, world: &impl Fn(At) -> Place) {
-        let (center, near) = (self.center, |at: &At, r: i32| apart(*at, self.center) <= radius + r);
-        let there = |at: At| apart(at, center) > radius + 3 || matches!(world(at), Place::Ready(_));
+    fn tidy(&mut self, beyond: impl Fn(At) -> i32, world: &impl Fn(At) -> Place) {
+        let center = self.center;
+        let away = |at: At| beyond((at.0 - center.0, at.1 - center.1));
+        let near = |at: &At, r: i32| away(*at) <= r;
+        let there = |at: At| away(at) > 3 || matches!(world(at), Place::Ready(_));
         self.finished.retain(|at, _| near(at, 4) && !around(*at).all(there));
         let finished = &self.finished;
         self.grounds.retain(|at, s| match s {

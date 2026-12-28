@@ -62,7 +62,11 @@ impl Finisher {
                 out.iter_mut().zip(sky.iter().zip(glow)).for_each(|(o, (s, g))| *o = s << 4 | g);
             }
             // Air in full light need not be kept.
-            c.sections.push((s.is_some() || light.iter().any(|&l| l != 0xf0)).then(|| Section { blocks: s.as_ref().map_or_else(|| Section::new(0).blocks, |s| s.blocks.clone()), light: crate::format::Apart::new(light) }));
+            c.sections.push((s.is_some() || light.iter().any(|&l| l != 0xf0)).then(|| {
+                let mut s = Section { blocks: s.as_ref().map_or_else(|| Section::new(0).blocks, |s| s.blocks.clone()), light: crate::format::Apart::new(light) };
+                s.share();
+                s
+            }));
         }
         c
     }
