@@ -59,17 +59,17 @@ impl Kit {
     fn cube(&mut self, name: &str, t: [Texture; 3], tint: [u8; 3]) -> u16 {
         let [b, u, s] = t.map(|t| self.tile(t));
         let quads = box_quads([0, 0, 0, 32, 32, 32], [b, u, s, s, s, s], [tint[0], tint[1], tint[2], tint[2], tint[2], tint[2]]);
-        self.add(name, State { flags: OPAQUE, quads, boxes: vec![[0, 0, 0, 32, 32, 32]], ..Default::default() }, 15, 0)
+        self.add(name, State { flags: OPAQUE, quads: lay(quads), boxes: vec![[0, 0, 0, 32, 32, 32]].into(), ..Default::default() }, 15, 0)
     }
     fn all(&mut self, name: &str, t: Texture) -> u16 {
         let tile = self.tile(t);
-        self.add(name, State { flags: OPAQUE, quads: box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [0; 6]), boxes: vec![[0, 0, 0, 32, 32, 32]], ..Default::default() }, 15, 0)
+        self.add(name, State { flags: OPAQUE, quads: lay(box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [0; 6])), boxes: vec![[0, 0, 0, 32, 32, 32]].into(), ..Default::default() }, 15, 0)
     }
     /// A log, lying each way; the upright one is returned.
     fn log(&mut self, name: &str, end: Texture, side: Texture) -> u16 {
         let [e, s] = [end, side].map(|t| self.tile(t));
         let quads = box_quads([0, 0, 0, 32, 32, 32], [e, e, s, s, s, s], [0; 6]);
-        let state = |quads| State { flags: OPAQUE, quads, boxes: vec![[0, 0, 0, 32, 32, 32]], ..Default::default() };
+        let state = |quads: Vec<Quad>| State { flags: OPAQUE, quads: lay(quads), boxes: vec![[0, 0, 0, 32, 32, 32]].into(), ..Default::default() };
         let id = self.add(&format!("{name}[axis=y]"), state(quads.clone()), 15, 0);
         self.add(&format!("{name}[axis=x]"), state(turned(&quads, |[x, y, z]| [32 - y, x, z])), 15, 0);
         self.add(&format!("{name}[axis=z]"), state(turned(&quads, |[x, y, z]| [x, z, 32 - y])), 15, 0);
@@ -77,7 +77,7 @@ impl Kit {
     }
     /// Slabs and stairs of a block's texture; the lower slab is returned.
     fn cuts(&mut self, name: &str, tile: u16) -> u16 {
-        let slab = |low: i16| State { quads: box_quads([0, low, 0, 32, low + 16, 32], [tile; 6], [0; 6]), boxes: vec![[0, low, 0, 32, low + 16, 32]], ..Default::default() };
+        let slab = |low: i16| State { quads: lay(box_quads([0, low, 0, 32, low + 16, 32], [tile; 6], [0; 6])), boxes: vec![[0, low, 0, 32, low + 16, 32]].into(), ..Default::default() };
         let id = self.add(&format!("{name}_slab[type=bottom]"), slab(0), 0, 0);
         self.add(&format!("{name}_slab[type=top]"), slab(16), 0, 0);
         for (half, low, high) in [("bottom", 0, 16), ("top", 16, 0)] {
@@ -86,7 +86,7 @@ impl Kit {
             let mut quads: Vec<Quad> = boxes.iter().flat_map(|&b| box_quads(b, [tile; 6], [0; 6])).collect();
             let mut boxes = boxes.to_vec();
             for facing in ["north", "east", "south", "west"] {
-                self.add(&format!("{name}_stairs[facing={facing},half={half}]"), State { quads: quads.clone(), boxes: boxes.clone(), ..Default::default() }, 0, 0);
+                self.add(&format!("{name}_stairs[facing={facing},half={half}]"), State { quads: lay(quads.clone()), boxes: boxes.clone().into(), ..Default::default() }, 0, 0);
                 let quarter = |[x, y, z]: [i16; 3]| [32 - z, y, x];
                 quads = turned(&quads, quarter);
                 boxes = boxes.iter().map(|b| {
@@ -99,7 +99,7 @@ impl Kit {
     }
     fn plant(&mut self, name: &str, t: Texture, tint: u8) -> u16 {
         let tile = self.tile(t);
-        self.add(name, State { flags: CUTOUT, quads: cross(tile, tint), ..Default::default() }, 0, 0)
+        self.add(name, State { flags: CUTOUT, quads: lay(cross(tile, tint)), ..Default::default() }, 0, 0)
     }
 }
 /// Quads carried round by a turn of the block about its middle.
@@ -190,7 +190,7 @@ pub fn build(size: i32, jar: Option<&std::path::Path>) -> Result<(Header, Vec<Co
     };
     let leaves = |k: &mut Kit, name: &str, t: Texture| {
         let tile = k.tile(fast_leaves(t));
-        k.add(name, State { flags: CULL_SAME, quads: box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [2; 6]), boxes: vec![[0, 0, 0, 32, 32, 32]], ..Default::default() }, 1, 0)
+        k.add(name, State { flags: CULL_SAME, quads: lay(box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [2; 6])), boxes: vec![[0, 0, 0, 32, 32, 32]].into(), ..Default::default() }, 1, 0)
     };
     let oak_leaves = leaves(&mut k, "oak_leaves", foliage(15));
     let birch_leaves = leaves(&mut k, "birch_leaves", over(foliage(16), |_, _, p| [p[0] as i32 + 24, p[1] as i32 + 22, p[2] as i32, p[3] as i32]));
@@ -208,7 +208,7 @@ pub fn build(size: i32, jar: Option<&std::path::Path>) -> Result<(Header, Vec<Co
             let frame = x == 0 || y == 0 || x == 15 || y == 15;
             if frame { [196, 226, 232, 255] } else if (x + y == 7 || x + y == 8) && x > 1 && y > 1 { [232, 246, 250, 255] } else { [0, 0, 0, 0] }
         }));
-        k.add("glass", State { flags: CUTOUT | CULL_SAME, quads: box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [0; 6]), boxes: vec![[0, 0, 0, 32, 32, 32]], ..Default::default() }, 0, 0)
+        k.add("glass", State { flags: CUTOUT | CULL_SAME, quads: lay(box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [0; 6])), boxes: vec![[0, 0, 0, 32, 32, 32]].into(), ..Default::default() }, 0, 0)
     };
     let slab = {
         for (name, t) in [("cobblestone", cobble_t), ("stone_brick", brick_t)] {
@@ -236,7 +236,7 @@ pub fn build(size: i32, jar: Option<&std::path::Path>) -> Result<(Header, Vec<Co
         let tile = k.tile(paint(|x, y| if !(7..=8).contains(&x) || y < 6 { [0; 4] } else if y < 8 { [255, 236, 150, 255] } else { [124, 96, 56, 255] }));
         let mut quads = box_quads([14, 0, 14, 18, 20, 18], [tile; 6], [0; 6]);
         quads.iter_mut().for_each(|q| q.shade = 0);
-        k.add("torch", State { flags: CUTOUT, quads, ..Default::default() }, 0, 14)
+        k.add("torch", State { flags: CUTOUT, quads: lay(quads), ..Default::default() }, 0, 14)
     };
     let lantern = k.all("sea_lantern", over(grain([246, 208, 126], 30, 22), |x, y, p| if x % 15 == 0 || y % 15 == 0 { [120, 84, 50, 255] } else { rgb(p) }));
     k.states[lantern as usize].glow = 15;
@@ -249,7 +249,7 @@ pub fn build(size: i32, jar: Option<&std::path::Path>) -> Result<(Header, Vec<Co
         for level in 0..9u8 {
             // 0 is a source, 8 falls, those between run thinner and thinner.
             let fluid_height = if level == 0 || level == 8 { 28 } else { (8 - level) * 32 / 9 };
-            let id = k.add(&format!("water[level={level}]"), State { flags: FLUID | TRANSLUCENT | CULL_SAME, fluid_height, quads: box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [3; 6]), ..Default::default() }, 1, 0);
+            let id = k.add(&format!("water[level={level}]"), State { flags: FLUID | TRANSLUCENT | CULL_SAME, fluid_height, quads: lay(box_quads([0, 0, 0, 32, 32, 32], [tile; 6], [3; 6])), ..Default::default() }, 1, 0);
             k.states[id as usize].group = group;
         }
         group

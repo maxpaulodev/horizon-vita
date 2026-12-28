@@ -42,6 +42,19 @@ fn own(p: Picture) -> Patch {
 pub fn picture(p: Picture) -> Patch {
     pack().map_or_else(|| own(p), |k| k.pictures[p as usize])
 }
+/// The picture a particle shows now; without the game's own, what comes nearest.
+pub fn bit(b: crate::specks::Bit, p: &crate::specks::Particle) -> Patch {
+    use crate::specks::Bit as B;
+    if let Some(all) = pack().and_then(|k| k.bits.get(b as usize)).filter(|a| !a.is_empty()) {
+        return all[p.frame(all.len())];
+    }
+    picture(match b {
+        B::Smoke | B::LargeSmoke | B::WhiteSmoke | B::Poof | B::Cloud | B::Cosy | B::Signal | B::Explosion | B::NoxiousGas => Picture::Smoke,
+        B::Flame | B::SoulFlame | B::SmallFlame | B::Lava => Picture::Flame,
+        B::Heart => Picture::Love,
+        _ => Picture::White,
+    })
+}
 /// How cracked a block looks `progress` of the way, 0..1.
 pub fn crack(progress: f32) -> Patch {
     let stage = |n: usize| ((progress * n as f32) as usize).min(n - 1);

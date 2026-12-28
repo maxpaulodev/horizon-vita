@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::OnceLock;
 
-pub const MAGIC: [u8; 4] = *b"HVG5";
+pub const MAGIC: [u8; 4] = *b"HVG6";
+/// Without the pictures of particles, but otherwise the same.
+const BEFORE: [u8; 4] = *b"HVG5";
 
 /// A rectangle on the sheet: left, top, width and height in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -77,6 +79,19 @@ pub struct Fact {
     pub tool: u8,
     pub tier: u8,
     pub loot: Vec<Pool>,
+}
+/// A trade as it is written: who and at which level, as `deals::Deal` has it.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Bargain {
+    pub who: u8,
+    pub level: u8,
+    pub homes: u8,
+    pub wants: (String, u8),
+    pub also: Option<(String, u8)>,
+    pub gives: (String, u8),
+    pub uses: u8,
+    pub worth: u8,
+    pub discount: f32,
 }
 /// A recipe as it is written: the cells are places in `Pack::sets`.
 #[derive(Clone, Debug, PartialEq)]
@@ -160,8 +175,17 @@ pub enum Picture {
     /// Falling rain and snow, sixteen blocks high.
     Rain,
     Snow,
+    /// The screen of trades, its arrows, whole and crossed, and the bar of what a villager has learned.
+    Market,
+    Deal,
+    NoDeal,
+    Skill0,
+    Skill1,
+    /// The screens of dispensers and of hoppers.
+    Nine,
+    Five,
 }
-pub const PICTURES: usize = 43;
+pub const PICTURES: usize = 50;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Pack {
@@ -191,6 +215,11 @@ pub struct Pack {
     pub spoils: Vec<Vec<Pool>>,
     /// What lies in the chests of buildings, by the name of the table.
     pub chests: Vec<(String, Vec<Pool>)>,
+    /// The pictures of each kind of particle, in the order of `Bit::ALL`.
+    pub bits: Vec<Vec<Patch>>,
+    pub bargains: Vec<Bargain>,
+    /// How many of a level each has: who, level, number.
+    pub counts: Vec<(u8, u8, u8)>,
     /// The font: 16×16 characters of 8×8 pixels, RGBA, and how far each moves the pen.
     pub font: Vec<u8>,
     pub widths: Vec<u8>,
@@ -364,6 +393,21 @@ impl Pack {
             o.text(name);
             loot::write(pools, &mut o);
         }
+        o.u8(self.bits.len() as u8);
+        for all in &self.bits {
+            o.u8(all.len() as u8);
+            all.iter().for_each(|p| patch(&mut o, p));
+        }
+        o.u16(self.bargains.len() as u16);
+        for b in &self.bargains {
+            [b.who, b.level, b.homes, b.uses, b.worth, b.wants.1, b.gives.1, b.also.as_ref().map_or(0, |a| a.1)].iter().for_each(|&v| o.u8(v));
+            o.f32(b.discount);
+            o.text(&b.wants.0);
+            o.text(&b.gives.0);
+            o.text(b.also.as_ref().map_or("", |a| &a.0));
+        }
+        o.u8(self.counts.len() as u8);
+        self.counts.iter().for_each(|c| [c.0, c.1, c.2].iter().for_each(|&v| o.u8(v)));
         o.0.extend(&self.widths);
         o.0.extend(&self.font);
         o.0.extend(&self.sheet);
@@ -372,7 +416,8 @@ impl Pack {
         out
     }
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
-        let body = bytes.strip_prefix(&MAGIC).ok_or_else(|| bad("not a pack of this version"))?;
+        let old = bytes.starts_with(&BEFORE);
+        let body = bytes.strip_prefix(if old { &BEFORE } else { &MAGIC }).ok_or_else(|| bad("not a pack of this version"))?;
         if body.len() < 4 || u32::from_le_bytes(body[..4].try_into().unwrap()) > 32 << 20 {
             return Err(bad("pack too large"));
         }
@@ -490,6 +535,24 @@ impl Pack {
         for _ in 0..i.u16()? {
             p.chests.push((i.text()?, loot::read(&mut i)?));
         }
+        for _ in 0..if old { 0 } else { i.u8()? } {
+            let n = i.u8()?;
+            p.bits.push((0..n).map(|_| patch(&mut i)).collect::<io::Result<_>>()?);
+        }
+        if old {
+            // Pictures that came later are blank.
+            p.pictures.resize(PICTURES, p.pictures.get(Picture::White as usize).copied().unwrap_or(Patch(0, 0, 1, 1)));
+        } else {
+            for _ in 0..i.u16()? {
+                let n: [u8; 8] = i.take(8)?.try_into().unwrap();
+                let discount = i.f32()?.clamp(0.0, 1.0);
+                let (wants, gives, also) = (i.text()?, i.text()?, i.text()?);
+                p.bargains.push(Bargain { who: n[0], level: n[1], homes: n[2], uses: n[3], worth: n[4], wants: (wants, n[5]), gives: (gives, n[6]), also: (n[7] > 0).then_some((also, n[7])), discount });
+            }
+            for _ in 0..i.u8()? {
+                p.counts.push((i.u8()?, i.u8()?, i.u8()?));
+            }
+        }
         p.widths = i.take(256)?.to_vec();
         p.font = i.take(128 * 128 * 4)?.to_vec();
         p.sheet = i.take(size[0] as usize * size[1] as usize * 4)?.to_vec();
@@ -520,6 +583,9 @@ mod tests {
             cooking: vec![Cooking { kind: Cook::Smoker, from: 0, makes: "stone".into(), count: 1, ticks: 100, worth: 0.5 }],
             spoils: vec![vec![]; crate::mobs::Species::ALL.len()],
             chests: vec![("chests/igloo".into(), vec![])],
+            bits: vec![vec![Patch(0, 0, 8, 8), Patch(8, 0, 8, 8)], vec![]],
+            bargains: vec![Bargain { who: 5, level: 1, homes: 3, wants: ("wheat".into(), 20), also: Some(("stick".into(), 1)), gives: ("emerald".into(), 1), uses: 16, worth: 2, discount: 0.05 }],
+            counts: vec![(5, 1, 2)],
             flat: vec![("torch".into(), Patch(16, 0, 16, 16))],
             models: vec![model],
             skins: vec![(9, Patch(0, 0, 64, 32))],

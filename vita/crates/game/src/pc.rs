@@ -257,6 +257,9 @@ pub fn run() {
             if let Some(m) = app.sim.mobs.iter_mut().find(|m| m.id == id) {
                 m.yaw = app.sim.player.yaw.to_degrees() + 150.0;
                 (m.body_yaw, m.head_yaw) = (m.yaw, m.yaw);
+                if let Some(t) = after("--trade", 1) {
+                    m.second = t as u8;
+                }
             }
         }
     }
@@ -344,7 +347,10 @@ pub fn run() {
         sim.mobs.clear();
         let look = after("--look-of", 1);
         let place = mobs::Place { biome: text("--biome").map_or("plains", |v| v) };
+        // Or twelve of one kind, each more badly hurt than the last.
+        let kind = text("--kind").and_then(|n| Species::by_name(n));
         for (i, s) in Species::ALL.into_iter().skip(page as usize * 12).take(12).enumerate() {
+            let s = kind.unwrap_or(s);
             let mut m = Mob::new(900 + i as u32, s, [0.0; 3], 0.0, 7 + page as u64);
             mobs::finish(&mut m, &place, None);
             m.growth = if has("--young") { -9000 } else { 0 };
@@ -356,12 +362,15 @@ pub fn run() {
                 (m.held, m.carries) = (None, app.blocks.state(n).unwrap_or(0));
             }
             m.age = 45;
+            if kind.is_some() {
+                m.health = m.most * (1.0 - i as f32 / 12.0);
+            }
             let (yaw, pitch) = (sim.player.yaw + (i as f32 % 4.0 - 1.5) * 0.44, sim.player.pitch + ((i / 4) as f32 - 1.12) * 0.36);
             let far = (m.height().max(m.width() * 1.5) * 3.0 + 0.6) as f64;
             let f = horizon_vita_core::math::forward(yaw, pitch).map(f64::from);
             let eye = sim.player.eye(1.0);
             m.at = std::array::from_fn(|k| eye[k] + f[k] * far - if k == 1 { m.height() as f64 / 2.0 } else { 0.0 });
-            m.yaw = yaw.to_degrees() + 150.0;
+            m.yaw = yaw.to_degrees() + after("--turn", 1).unwrap_or(150.0) as f32;
             (m.body_yaw, m.head_yaw) = (m.yaw, m.yaw);
             m.settle();
             sim.mobs.push(m);

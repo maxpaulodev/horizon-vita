@@ -6,6 +6,7 @@ use horizon_vita_core::blocks::{Blocks, split};
 use horizon_vita_core::format::{self, Biomes, Built, Column, Dweller, Header, NOWHERE, S, Section, Tint, index};
 use horizon_world::registry::{BlockRegistry, BlockStateId};
 use horizon_world::worldgen::generator::{GeneratorData, GeneratorWorker, OverworldGenerator, ProtoChunk};
+use horizon_world::worldgen::live::LiveFeatures;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -75,6 +76,8 @@ pub struct Land {
     tints: Vec<Tint>,
     /// Each biome's place in `format::BIOMES`.
     biomes: Vec<u8>,
+    /// Which of them grow or wither by themselves.
+    lives: Vec<bool>,
     /// What of the world file's states somebody lives in: spawners, nests, hearts and shriekers.
     lairs: Vec<Option<&'static str>>,
     /// States the world file has nothing for, with what stands in for them.
@@ -95,11 +98,15 @@ pub struct Source {
     data: Arc<GeneratorData>,
 }
 impl Source {
-    /// Takes seconds on a console.
-    pub fn read(root: &Path) -> Result<Self, String> {
-        let registry = tables::registry(root)?;
+    /// Takes seconds on a console. `registry`: the one that is there already, if it is.
+    pub fn read(root: &Path, registry: Option<&'static BlockRegistry>) -> Result<Self, String> {
+        let registry = registry.map_or_else(|| tables::registry(root), Ok)?;
         let data = GeneratorData::load(&root.join("worldgen"), registry).map_err(|e| e.to_string())?;
         Ok(Self { registry, data })
+    }
+    /// What grows in the finished world by the game's own recipes: trees, large mushrooms, a meadow's flowers.
+    pub fn features(&self) -> Option<Arc<LiveFeatures>> {
+        LiveFeatures::new(&self.data).ok().flatten().map(Arc::new)
     }
     pub fn biomes(&self) -> impl Iterator<Item = &str> {
         self.data.biome_names().iter().map(|n| &**n)
@@ -112,18 +119,22 @@ impl Land {
         let Source { registry, data } = source;
         let generator = OverworldGenerator::for_dimension(data.clone(), seed, "minecraft:normal", "minecraft:overworld").map_err(|e| e.to_string())?;
         let mut missing = Vec::new();
+        let empty = |block: &str| matches!(block, "air" | "cave_air" | "void_air" | "structure_void" | "light" | "barrier");
         // Every block's states in the world file, for one the generator has in a state the file has not.
         let mut kin: HashMap<&str, Vec<(u16, Vec<&str>)>> = HashMap::new();
-        for (i, n) in blocks.names().enumerate().skip(1) {
+        for (i, n) in blocks.names().enumerate().skip(1).filter(|_| !blocks.whole) {
             let (block, properties) = split(n);
             kin.entry(block).or_default().push((i as u16, properties.split(',').collect()));
         }
         let states = (0..registry.len()).map(|i| {
-            let name = state_name(registry, i);
-            let block = name.split('[').next().unwrap_or("");
-            if matches!(block, "air" | "cave_air" | "void_air" | "structure_void" | "light" | "barrier") {
+            let block = registry.state(BlockStateId(i as u32)).map_or("", |s| s.name.strip_prefix("minecraft:").unwrap_or(&s.name));
+            if empty(block) {
                 return 0;
             }
+            if blocks.whole {
+                return i as u16;
+            }
+            let name = state_name(registry, i);
             let like = || {
                 let own: Vec<&str> = split(&name).1.split(',').collect();
                 kin.get(block)?.iter().max_by_key(|k| k.1.iter().filter(|p| own.contains(p)).count()).map(|k| k.0)
@@ -143,7 +154,7 @@ impl Land {
             "sculk_shrieker" => Some("shrieker"),
             _ => None,
         }).collect();
-        Ok(Self { states, tints, biomes, lairs, generator, missing })
+        Ok(Self { states, tints, biomes, lives: blocks.lives.clone(), lairs, generator, missing })
     }
     /// Where a new player starts: a column of the ground Minecraft would choose.
     pub fn spawn(&self) -> Result<[i32; 2], String> {
@@ -227,7 +238,9 @@ impl Maker {
             let what = bare(name);
             matches!(what, "swamp_hut" | "monument" | "pillager_outpost" | "trial_chambers" | "ancient_city" | "shipwreck" | "shipwreck_beached" | "ocean_ruin_cold" | "ocean_ruin_warm").then(|| Built { what: what.into(), lo, hi })
         }).collect();
-        Column { x: at.x, z: at.z, sections, tints, loot, biomes: Some(biomes), dwellers, built }
+        let mut c = Column { x: at.x, z: at.z, sections, tints, loot, biomes: Some(biomes), dwellers, built, lively: 0 };
+        c.enliven(&self.land.lives);
+        c
     }
 }
 

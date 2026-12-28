@@ -49,7 +49,7 @@ impl Finisher {
         self.sky(high * S);
         self.flood(0, high * S);
 
-        let mut c = Column { x: middle.x, z: middle.z, sections: Vec::with_capacity(middle.sections.len()), tints: greens(&nine), loot: middle.loot.clone(), biomes: middle.biomes.clone(), dwellers: middle.dwellers.clone(), built: middle.built.clone() };
+        let mut c = Column { x: middle.x, z: middle.z, sections: Vec::with_capacity(middle.sections.len()), tints: greens(&nine), loot: middle.loot.clone(), biomes: middle.biomes.clone(), dwellers: middle.dwellers.clone(), built: middle.built.clone(), lively: middle.lively };
         for (sy, s) in middle.sections.iter().enumerate() {
             if sy >= high {
                 c.sections.push(None);

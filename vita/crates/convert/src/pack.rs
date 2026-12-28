@@ -7,6 +7,7 @@ use horizon_vita_core::blocks::{Kind, kind};
 use horizon_vita_core::anim::key;
 use horizon_vita_core::looks::WARDROBE;
 use horizon_vita_core::mobs::Species;
+use horizon_vita_core::specks::Bit;
 use horizon_vita_core::pack::{Biome, Channel, Cube, Face, Model, Motion, PICTURES, Pack, Part, Patch, Still, View, Where};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -36,25 +37,44 @@ impl Image {
 
 const WIDE: usize = 2048;
 const HIGH: usize = 1024;
-/// The sheet, filled shelf by shelf.
-struct Sheet {
-    px: Vec<u8>,
-    at: [usize; 3],
-}
+/// All the pictures that go on the sheet. They are laid out together at the end, the highest first.
+#[derive(Default)]
+struct Sheet(Vec<Image>);
 impl Sheet {
+    /// Until they are laid out a picture's place is its number.
     fn put(&mut self, i: &Image) -> Result<Patch, String> {
-        let [mut x, mut y, mut tall] = self.at;
-        if x + i.w > WIDE {
-            (x, y, tall) = (0, y + tall, 0);
+        self.0.push(Image { w: i.w, h: i.h, px: i.px.clone() });
+        let n = u16::try_from(self.0.len() - 1).map_err(|_| "too many pictures")?;
+        Ok(Patch(n, 0, i.w as u16, i.h as u16))
+    }
+    /// The pixels, and where each picture is.
+    fn lay(self) -> Result<(Vec<u8>, Vec<[u16; 2]>), String> {
+        let mut order: Vec<usize> = (0..self.0.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse((self.0[i].h, self.0[i].w)));
+        let (mut px, mut at) = (vec![0; WIDE * HIGH * 4], vec![[0; 2]; self.0.len()]);
+        // How far each shelf is filled, where it starts and how high it is.
+        let mut shelves: Vec<[usize; 3]> = Vec::new();
+        for n in order {
+            let i = &self.0[n];
+            let k = match shelves.iter().position(|s| s[0] + i.w <= WIDE) {
+                Some(k) => k,
+                None => {
+                    let y = shelves.last().map_or(0, |s| s[1] + s[2]);
+                    if y + i.h > HIGH {
+                        return Err("the pictures do not fit the sheet".into());
+                    }
+                    shelves.push([0, y, i.h]);
+                    shelves.len() - 1
+                }
+            };
+            let [x, y, _] = shelves[k];
+            for (k, p) in i.px.iter().enumerate() {
+                px[((y + k / i.w) * WIDE + x + k % i.w) * 4..][..4].copy_from_slice(p);
+            }
+            shelves[k][0] += i.w;
+            at[n] = [x as u16, y as u16];
         }
-        if y + i.h > HIGH {
-            return Err("the pictures do not fit the sheet".into());
-        }
-        for (n, p) in i.px.iter().enumerate() {
-            self.px[((y + n / i.w) * WIDE + x + n % i.w) * 4..][..4].copy_from_slice(p);
-        }
-        self.at = [x + i.w, y, tall.max(i.h)];
-        Ok(Patch(x as u16, y as u16, i.w as u16, i.h as u16))
+        Ok((px, at))
     }
 }
 
@@ -75,7 +95,7 @@ pub fn build(jar: &Path, prepared: &Path) -> Result<Pack, String> {
         let (w, h, px) = picture(&bytes).ok_or_else(|| format!("{path}: not a picture"))?;
         Ok(Image { w, h, px })
     };
-    let mut sheet = Sheet { px: vec![0; WIDE * HIGH * 4], at: [0; 3] };
+    let mut sheet = Sheet::default();
     let mut pack = Pack { size: [WIDE as u32, HIGH as u32], ..Default::default() };
 
     let table = |name: &str| -> Result<Value, String> {
@@ -145,6 +165,13 @@ pub fn build(jar: &Path, prepared: &Path) -> Result<Pack, String> {
         read("entity/experience/experience_orb")?,
         read("environment/rain")?,
         read("environment/snow")?,
+        read("gui/container/villager")?.cut(0, 0, 276, 166),
+        read("gui/sprites/container/villager/trade_arrow")?,
+        read("gui/sprites/container/villager/trade_arrow_out_of_stock")?,
+        read("gui/sprites/container/villager/experience_bar_background")?,
+        read("gui/sprites/container/villager/experience_bar_current")?,
+        screen("dispenser")?,
+        read("gui/container/hopper")?.cut(0, 0, 176, 133),
     ];
     for p in &pictures {
         pack.pictures.push(sheet.put(p)?);
@@ -182,11 +209,30 @@ pub fn build(jar: &Path, prepared: &Path) -> Result<Pack, String> {
             pack.views.push((name.clone(), seen));
         }
     }
+    // Several kinds share the same puffs.
+    let mut laid: HashMap<String, Patch> = HashMap::new();
+    for bit in Bit::ALL {
+        let mut all = Vec::new();
+        for t in data.json(&format!("assets/minecraft/particles/{}.json", bit.name()))["textures"].as_array().cloned().unwrap_or_default() {
+            let name = crate::facts::bare(t.as_str().unwrap_or("")).to_string();
+            if !laid.contains_key(&name) {
+                let mut i = read(&format!("particle/{name}"))?;
+                // Those that move are strips of pictures; the first will do.
+                if i.h > i.w && i.h % i.w == 0 {
+                    i = i.cut(0, 0, i.w, i.w);
+                }
+                laid.insert(name.clone(), sheet.put(&i)?);
+            }
+            all.push(laid[&name]);
+        }
+        pack.bits.push(all);
+    }
     pack.facts = facts(&data, &blocks)?;
     let known: Vec<String> = blocks.iter().cloned().chain(pack.items.iter().map(|i| i.0.clone())).collect();
     let book = cookbook(&data, &known);
     (pack.sets, pack.recipes, pack.cooking) = (book.sets, book.recipes, book.cooking);
     pack.chests = chests(&data);
+    (pack.bargains, pack.counts) = crate::facts::bargains(&data, &zip);
     pack.spoils = Species::ALL.iter().map(|s| spoils(&data, s.name())).collect();
     pack.biomes = biomes(&data, &zip);
 
@@ -200,7 +246,13 @@ pub fn build(jar: &Path, prepared: &Path) -> Result<Pack, String> {
         if c == 32 { 4 } else { last.map_or(0, |x| x as u8 + 2) }
     }).collect();
     pack.font = font.px.into_iter().flatten().collect();
-    pack.sheet = sheet.px;
+    let at;
+    (pack.sheet, at) = sheet.lay()?;
+    let singles = pack.pictures.iter_mut().chain(&mut pack.cracks).chain(pack.bits.iter_mut().flatten());
+    let named = pack.items.iter_mut().chain(&mut pack.flat).map(|i| &mut i.1).chain(pack.skins.iter_mut().map(|s| &mut s.1));
+    for p in singles.chain(named) {
+        [p.0, p.1] = at[p.0 as usize];
+    }
     Ok(pack)
 }
 

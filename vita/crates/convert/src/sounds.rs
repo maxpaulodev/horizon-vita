@@ -10,13 +10,15 @@ use std::path::{Path, PathBuf};
 /// Samples a second in the file: as much as the console's speaker gives back.
 const RATE: u32 = 24000;
 /// What is taken along besides what every block is walked on, dug and placed with: names that begin so.
-const WANTED: [&str; 64] = [
+const WANTED: [&str; 87] = [
     "ambient.cave", "ambient.underwater.enter", "ambient.underwater.exit", "enchant.thorns", "item.", "ui.", "weather.rain",
     // Blocks that do something.
     "block.anvil.", "block.bamboo_wood_", "block.barrel.", "block.beehive.", "block.bell.", "block.blastfurnace.", "block.brewing_stand.", "block.bubble_column.", "block.campfire.", "block.cherry_wood_", "block.chest.", "block.composter.",
     "block.copper_door.", "block.copper_trapdoor.", "block.dispenser.", "block.enchantment_table.", "block.fence_gate.", "block.fire.", "block.furnace.", "block.iron_door.", "block.iron_trapdoor.", "block.lava.", "block.lever.", "block.metal_pressure_plate.",
     "block.nether_wood_", "block.note_block.", "block.piston.", "block.pumpkin.", "block.redstone_torch.", "block.smoker.", "block.stone_button.", "block.stone_pressure_plate.", "block.sweet_berry_bush.", "block.tripwire.", "block.water.", "block.wooden_",
-    "block.creaking_heart.", "block.sculk_shrieker.", "block.trial_spawner.", "block.sculk.charge",
+    "block.creaking_heart.", "block.sculk_shrieker.", "block.trial_spawner.", "block.sculk.",
+    "block.big_dripleaf.", "block.brittle_ice.", "block.cake.", "block.candle.", "block.comparator.", "block.copper_bulb.", "block.deadbush.", "block.dried_ghast.", "block.dry_grass.", "block.ender_chest.", "block.eyeblossom.", "block.firefly_bush.",
+    "block.pointed_dripstone.", "block.portal.ambient", "block.potent_sulfur.", "block.respawn_anchor.", "block.sculk_sensor.", "block.shelf.", "block.shulker_box.", "block.sniffer_egg.", "block.sponge.", "block.wet_sponge.", "block.sculk_catalyst.",
     // Who and what moves about besides the mobs, which are all taken.
     "entity.arrow.", "entity.boat.", "entity.evoker_fangs.", "entity.experience_", "entity.fish", "entity.generic.", "entity.item.", "entity.lightning_bolt.", "entity.player.", "entity.snowball.", "entity.splash_potion.", "entity.tnt.",
     "entity.painting.", "entity.item_frame.", "item.trident.hit", "entity.puffer_fish.", "block.cave_vines.",

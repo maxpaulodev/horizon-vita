@@ -936,7 +936,7 @@ impl Errand {
                 if self.there {
                     // `RaidGardenGoal.tick`: it bites off one age.
                     cx.events.push(Event::Put { at: [p[0], p[1] + 1, p[2]], name: "carrots[age=6]".into(), loud: false });
-                    cx.events.push(Event::Dust { dust: Dust::Crumbs, at: [p[0] as f64 + 0.5, p[1] as f64 + 1.3, p[2] as f64 + 0.5], spread: 0.3, count: 6 });
+                    cx.events.push(Event::Scraps { of: "carrots", at: [p[0] as f64 + 0.5, p[1] as f64 + 1.3, p[2] as f64 + 0.5], spread: 0.3, count: 20 });
                     m.count[3] = 40;
                     self.busy = 1;
                 }
@@ -966,7 +966,7 @@ impl Errand {
                     cx.events.push(Event::Drop { name: what, count: n as u8, at: p.map(|v| v as f64 + 0.5) });
                 }
                 m.say(if bush { "block.sweet_berry_bush.pick_berries" } else { "block.cave_vines.pick_berries" }, cx.events);
-                cx.events.push(Event::Put { at: p, name, loud: false });
+                cx.events.push(Event::Put { at: p, name: name.to_string(), loud: false });
             }
             Task::Eggs => {
                 // `RemoveBlockGoal`: it jumps on them until they are gone.
@@ -1981,7 +1981,7 @@ impl Goal for Treasure {
         m.stop();
         m.mark = cx.w.treasure(m.at.map(|v| v.floor() as i32));
         self.0 = m.mark.is_none();
-        cx.events.push(Event::Dust { dust: Dust::Happy, at: m.at, spread: 0.6, count: 7 });
+        cx.events.push(Event::Dust { dust: Bit::Happy, at: m.at, spread: 0.6, count: 7 });
     }
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
         if m.mark.is_none() || Self::there(m) || self.0 {
@@ -2310,7 +2310,7 @@ impl Goal for HelpCrops {
             let at = [p[0], p[1] - d, p[2]];
             if let Some(name) = ways::older(cx, at) {
                 cx.events.push(Event::Put { at, name, loud: false });
-                cx.events.push(Event::Dust { dust: Dust::Happy, at: at.map(|v| v as f64 + 0.5), spread: 0.5, count: 15 });
+                cx.events.push(Event::Dust { dust: Bit::Happy, at: at.map(|v| v as f64 + 0.5), spread: 0.5, count: 15 });
                 m.count[0] += 1;
             }
         }
@@ -2836,7 +2836,7 @@ impl Goal for LeaveBlock {
             let name = cx.w.blocks().names[m.carries as usize].clone();
             m.carries = 0;
             m.set(flag::KEEP, false);
-            cx.events.push(Event::Put { at: p, name, loud: true });
+            cx.events.push(Event::Put { at: p, name: name.to_string(), loud: true });
         }
     }
 }
@@ -2903,8 +2903,8 @@ impl Goal for Burrow {
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         if let Some(p) = self.0 {
             let name = format!("infested_{}", cx.block(p));
-            cx.events.push(Event::Put { at: p, name, loud: false });
-            cx.events.push(Event::Dust { dust: Dust::Smoke, at: m.at, spread: 0.3, count: 8 });
+            cx.events.push(Event::Put { at: p, name: name.to_string(), loud: false });
+            cx.events.push(Event::Dust { dust: Bit::Poof, at: m.at, spread: 0.3, count: 8 });
             (m.health, m.dying) = (0.0, 100);
         }
     }

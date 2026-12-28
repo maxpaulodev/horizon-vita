@@ -521,7 +521,7 @@ impl Mob {
             self.up = 0.0;
         }
         // What it stands on and in.
-        let feel = |dy: f64| w.info(self.at[0].floor() as i32, (self.at[1] + dy).floor() as i32, self.at[2].floor() as i32).map(|i| (i.feel, i.block.as_str()));
+        let feel = |dy: f64| w.info(self.at[0].floor() as i32, (self.at[1] + dy).floor() as i32, self.at[2].floor() as i32).map(|i| (i.feel, i.block));
         let (under, inside) = (feel(-0.500_001).unwrap_or_default(), feel(0.01).unwrap_or_default());
         let slip = if self.on_ground { under.0.friction } else { 1.0 };
         let swims = self.wet && !ground;

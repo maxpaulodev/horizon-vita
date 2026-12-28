@@ -6,11 +6,25 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// Items from here on are no blocks.
-pub const THINGS: u16 = 0x8000;
+pub const THINGS: u16 = 0xa000;
 
 /// What there is without the game's own list; the pictures of these are drawn by `art`.
 pub const OWN: [&str; 11] = ["iron_sword", "iron_pickaxe", "iron_axe", "iron_shovel", "shears", "wheat", "carrot", "wheat_seeds", "cooked_beef", "apple", "water_bucket"];
 
+/// `ComposterBlock.bootStrap`: how often a thing adds a layer to a composter; 0 for one that never does.
+pub fn compost(name: &str) -> f32 {
+    let ends = |l: &[&str]| l.iter().any(|e| name.ends_with(e));
+    match name {
+        "cake" | "pumpkin_pie" => 1.0,
+        "baked_potato" | "bread" | "brown_mushroom_block" | "cookie" | "flowering_azalea" | "hay_block" | "nether_wart_block" | "pitcher_plant" | "red_mushroom_block" | "straw_bed" | "torchflower" | "warped_wart_block" => 0.85,
+        "allium" | "apple" | "azalea" | "azure_bluet" | "beetroot" | "big_dripleaf" | "blue_orchid" | "brown_mushroom" | "carrot" | "carved_pumpkin" | "closed_eyeblossom" | "cocoa_beans" | "cornflower" | "crimson_fungus" | "crimson_roots" | "dandelion" | "fern" | "large_fern" | "lilac" | "lily_of_the_valley" | "lily_pad" | "melon" | "moss_block" | "mushroom_stem" | "nether_wart" | "open_eyeblossom" | "oxeye_daisy" | "pale_moss_block" | "peony" | "poppy" | "potato" | "pumpkin" | "red_mushroom" | "rose_bush" | "sea_pickle" | "shelf_mushroom" | "shroomlight" | "spore_blossom" | "sunflower" | "warped_fungus" | "warped_roots" | "wheat" | "wither_rose" => 0.65,
+        _ if name.ends_with("_tulip") => 0.65,
+        "cactus" | "dried_kelp_block" | "flowering_azalea_leaves" | "glow_lichen" | "melon_slice" | "nether_sprouts" | "sugar_cane" | "tall_grass" | "twisting_vines" | "vine" | "weeping_vines" => 0.5,
+        "beetroot_seeds" | "bush" | "cactus_flower" | "dried_kelp" | "firefly_bush" | "glow_berries" | "hanging_roots" | "kelp" | "leaf_litter" | "mangrove_propagule" | "mangrove_roots" | "melon_seeds" | "moss_carpet" | "pale_hanging_moss" | "pale_moss_carpet" | "pink_petals" | "pitcher_pod" | "pumpkin_seeds" | "red_shrub" | "seagrass" | "short_dry_grass" | "short_grass" | "small_dripleaf" | "sweet_berries" | "tall_dry_grass" | "torchflower_seeds" | "wheat_seeds" | "wildflowers" => 0.3,
+        _ if ends(&["_leaves", "_sapling"]) => 0.3,
+        _ => 0.0,
+    }
+}
 /// Where a piece of armour goes: head, chest, legs, feet.
 pub const ARMOR: usize = 4;
 
@@ -214,7 +228,7 @@ impl Stack {
 pub fn name(blocks: &Blocks, item: u16) -> String {
     match Thing::of(item) {
         Some(t) => t.name().into(),
-        None => blocks.info.get(item as usize).map_or(String::new(), |i| i.block.clone()),
+        None => blocks.info.get(item as usize).map_or(String::new(), |i| i.block.to_string()),
     }
 }
 /// The item called that. Those of version 0.3 and before had names of this project's own.

@@ -85,6 +85,8 @@ unsafe extern "C" {
     pub fn glTexParameteri(target: u32, what: u32, v: i32);
     fn glTexImage2D(target: u32, level: i32, inner: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, data: *const c_void);
     #[cfg(target_os = "vita")]
+    #[cfg(target_os = "vita")]
+    fn vglGetTexDataPointer(target: u32) -> *mut c_void;
     fn glTexSubImage2D(target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, data: *const c_void);
     #[cfg(not(target_os = "vita"))]
     pub fn glFinish();
@@ -150,6 +152,31 @@ pub fn texture(levels: &[Vec<u8>], [wide, high]: [usize; 2], min: i32) -> u32 {
         }
     }
     id
+}
+
+/// Puts a square of pixels into one level of a texture whose first is `wide` across.
+pub fn patch(id: u32, wide: usize, level: usize, [x, y]: [usize; 2], side: usize, px: &[u8]) {
+    unsafe {
+        glBindTexture(TEXTURE_2D, id);
+        #[cfg(not(target_os = "vita"))]
+        {
+            let _ = wide;
+            glTexSubImage2D(TEXTURE_2D, level as i32, x as i32, y as i32, side as i32, side as i32, RGBA, UNSIGNED_BYTE, px.as_ptr().cast());
+        }
+        // vitaGL would copy the whole texture first, since the GPU may be at it. Its pixels lie row by row, the levels
+        // one behind the other; at worst a frame shows half of the old picture and half of the new.
+        #[cfg(target_os = "vita")]
+        {
+            let data = vglGetTexDataPointer(TEXTURE_2D).cast::<u8>();
+            if data.is_null() {
+                return;
+            }
+            let start: usize = (0..level).map(|l| (wide >> l) * (wide >> l) * 4).sum();
+            for row in 0..side {
+                std::ptr::copy_nonoverlapping(px.as_ptr().add(row * side * 4), data.add(start + ((y + row) * (wide >> level) + x) * 4), side * 4);
+            }
+        }
+    }
 }
 
 pub fn buffer<T: Copy>(target: u32, data: &[T], usage: u32) -> u32 {

@@ -1,6 +1,7 @@
 //! Prepares `world.hvw` and `game.hvp` for the Vita.
 mod atlas;
 mod classfile;
+mod coded;
 mod demo;
 mod facts;
 mod java;

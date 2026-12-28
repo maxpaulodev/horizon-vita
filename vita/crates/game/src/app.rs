@@ -8,7 +8,7 @@ use crate::render::{Renderer, Scene, Stats};
 use crate::store::Store;
 use crate::stream::Stream;
 use crate::windows::{Catalog, Hands};
-use horizon_vita_core::art::{self, Picture};
+use horizon_vita_core::art::{self, Patch, Picture};
 use horizon_vita_core::blocks::{Blocks, World};
 use horizon_vita_core::clock;
 use horizon_vita_core::format::{self, Header, State};
@@ -21,6 +21,7 @@ use horizon_vita_core::models::{self, Frame};
 use horizon_vita_core::pack::{self, Pack, View, Where};
 use horizon_vita_core::player::{Input, TICK};
 use horizon_vita_core::recipes::Recipes;
+use horizon_vita_core::rules::Rules;
 use horizon_vita_core::sim::{Act, Sim, Speck, Falls, Weather, falls};
 use horizon_vita_core::sound::{Heard, Mixer, Sound};
 use horizon_vita_core::window::{self, Window};
@@ -37,6 +38,8 @@ const SETTINGS: &str = "settings.txt";
 pub enum Screen {
     Play,
     Menu(usize),
+    /// How things are drawn, a page of the menu.
+    Graphics(usize),
     /// Everything there is, in creative mode.
     Catalog(Catalog),
     /// The simulation's open window.
@@ -61,8 +64,21 @@ pub enum Entry {
     Numbers,
     Help,
     Bench,
+    Graphics,
+    /// Fire, water and what else moves by itself.
+    Moving,
+    Particles,
+    Bobbing,
+    Plants,
+    Back,
 }
-pub const MENU: [Entry; 13] = [Entry::Resume, Entry::Mode, Entry::Fresh, Entry::Distance, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Bright, Entry::Volume, Entry::Music, Entry::Numbers, Entry::Help, Entry::Bench];
+pub const MENU: [Entry; 11] = [Entry::Resume, Entry::Mode, Entry::Fresh, Entry::Graphics, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Volume, Entry::Music, Entry::Help, Entry::Bench];
+pub const GRAPHICS: [Entry; 8] = [Entry::Distance, Entry::Bright, Entry::Moving, Entry::Particles, Entry::Plants, Entry::Bobbing, Entry::Numbers, Entry::Back];
+
+/// The menu's first page with the pointer on an entry.
+fn menu_at(e: Entry) -> Screen {
+    Screen::Menu(MENU.iter().position(|m| *m == e).unwrap_or(0))
+}
 
 pub struct App {
     pub header: Arc<Header>,
@@ -78,6 +94,13 @@ pub struct App {
     pub blind: bool,
     pub radius: i32,
     pub numbers: bool,
+    /// Whether textures move, and whether steps move the view.
+    pub moving: bool,
+    pub bobbing: bool,
+    /// How far plants are drawn, `render::PLANTS`.
+    pub plants: u8,
+    /// Ticks the moving textures have gone on for.
+    beat: u32,
     pub screen: Screen,
     pub hint: f32,
     /// How long the held item's name still shows.
@@ -183,15 +206,28 @@ impl App {
         let blocks = Arc::new(Blocks::new(&header.states));
         let optics = header.states.iter().map(|s| (s.opacity, s.glow)).collect();
         let names = header.states.iter().map(|s| State { name: s.name.clone(), ..Default::default() }).collect();
-        let models = Arc::new(Models::new(header.states, header.atlas_size as usize, header.greens.clone()));
+        let models = Arc::new(Models::new(header.states, header.atlas_size as usize, header.greens.clone()).moving(header.moves.iter().map(|m| m.tile)));
         let header = Arc::new(Header { atlas: Vec::new(), states: names, ..header });
         // Without a place to save one can still play.
         let store = Store::open(&platform::folder(), &header, blocks.clone()).map_err(|e| platform::log(&format!("no saving: {e}"))).ok();
         let tables = std::path::Path::new(&platform::folder()).join("land");
-        let land = header.seed.filter(|_| horizon_vita_land::fits(&header) && horizon_vita_land::tables::there(&tables)).map(|seed| Recipe { tables, seed, blocks: blocks.clone(), optics });
+        let rules = match Rules::read(&tables) {
+            Ok(r) if blocks.whole && r.registry.len() <= blocks.names.len() => Some(Arc::new(r)),
+            Ok(_) => None,
+            Err(e) => {
+                platform::log(&format!("no rules of blocks: {e}"));
+                None
+            }
+        };
+        platform::log("start: rules");
+        if header.seed.is_some() && rules.is_none() {
+            notice = Some(("world.hvw and the folder land are of an older version: copy the new ones", 30.0));
+        }
+        let land = header.seed.filter(|_| horizon_vita_land::fits(&header) && horizon_vita_land::tables::there(&tables)).map(|seed| Recipe { tables, seed, blocks: blocks.clone(), optics, rules: rules.clone() });
         let stream = Stream::new(&path, header.clone(), models.clone(), blocks.clone(), store, land).map_err(|e| e.to_string())?;
         let mut sim = Sim::new(header.spawn.map(f64::from), header.yaw);
         sim.seed = header.seed.unwrap_or(0);
+        sim.rules = rules;
         if stream.saved_games().iter().any(|t| sim.load(&blocks, t).is_some()) {
             platform::log("start: saved game");
         } else {
@@ -230,6 +266,10 @@ impl App {
             sway: Sway::default(),
             volume: 7,
             bright: 5,
+            moving: true,
+            bobbing: true,
+            plants: 2,
+            beat: 0,
             speaker,
             music: 5,
             since_save: 0.0,
@@ -252,12 +292,16 @@ impl App {
                 "music" => self.music = v.clamp(0, 10) as u8,
                 "bright" => self.bright = v.clamp(0, 10) as u8,
                 "numbers" => self.numbers = v != 0,
+                "moving" => self.moving = v != 0,
+                "bobbing" => self.bobbing = v != 0,
+                "plants" => self.plants = v.clamp(0, 2) as u8,
+                "particles" => self.sim.dust = v.clamp(0, 2) as u8,
                 _ => {}
             }
         }
     }
     fn save_settings(&self) {
-        let text = format!("radius {}\nvolume {}\nmusic {}\nbright {}\nnumbers {}\n", self.radius, self.volume, self.music, self.bright, self.numbers as u8);
+        let text = format!("radius {}\nvolume {}\nmusic {}\nbright {}\nnumbers {}\nmoving {}\nbobbing {}\nplants {}\nparticles {}\n", self.radius, self.volume, self.music, self.bright, self.numbers as u8, self.moving as u8, self.bobbing as u8, self.plants, self.sim.dust);
         if let Err(e) = std::fs::write(format!("{}/{SETTINGS}", platform::folder()), text) {
             platform::log(&format!("settings not saved: {e}"));
         }
@@ -320,10 +364,15 @@ impl App {
         if weather.rain > 0.0 {
             self.shower(eye, part, daylight);
         }
-        let still = self.bench.is_some() || self.sim.player.flying;
+        let still = self.bench.is_some() || self.sim.player.flying || !self.bobbing;
         let sway = if still { math::moved([0.0; 3]) } else { self.sway.view(part) };
         let p = &self.sim.player;
-        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, bright: self.bright as f32 / 10.0 * seen, time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
+        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, bright: self.bright as f32 / 10.0 * seen, plants: crate::render::PLANTS[self.plants as usize], time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
+        let beat = self.beat;
+        self.beat = self.sim.ticks as u32;
+        if self.moving && self.beat != beat {
+            self.render.stir(self.beat);
+        }
         let stats = self.render.draw(&scene);
         for (at, sections) in self.render.wanted.drain(..) {
             self.stream.fetch(at, sections);
@@ -376,19 +425,22 @@ impl App {
         }
         match self.screen.clone() {
             Screen::Play => self.play_buttons(pad, &was),
-            Screen::Menu(at) => {
-                if hit(|p| p.start) || hit(|p| p.circle) {
+            Screen::Menu(at) | Screen::Graphics(at) => {
+                let (page, all): (fn(usize) -> Screen, &[Entry]) = if matches!(self.screen, Screen::Menu(_)) { (Screen::Menu, &MENU) } else { (Screen::Graphics, &GRAPHICS) };
+                if hit(|p| p.start) {
                     self.screen = Screen::Play;
+                } else if hit(|p| p.circle) {
+                    self.screen = if all.len() == MENU.len() { Screen::Play } else { menu_at(Entry::Graphics) };
                 } else if hit(|p| p.down) {
                     self.sure = false;
-                    self.screen = Screen::Menu((at + 1) % MENU.len());
+                    self.screen = page((at + 1) % all.len());
                 } else if hit(|p| p.up) {
                     self.sure = false;
-                    self.screen = Screen::Menu((at + MENU.len() - 1) % MENU.len());
+                    self.screen = page((at + all.len() - 1) % all.len());
                 } else if hit(|p| p.cross) || hit(|p| p.right) {
-                    self.choose(MENU[at], 1, hit(|p| p.cross));
+                    self.choose(all[at], 1, hit(|p| p.cross));
                 } else if hit(|p| p.left) {
-                    self.choose(MENU[at], -1, false);
+                    self.choose(all[at], -1, false);
                 }
             }
             Screen::Catalog(mut c) => {
@@ -520,12 +572,23 @@ impl App {
             Entry::Volume => self.volume = if press && self.volume == 10 { 0 } else { (self.volume as i32 + step).clamp(0, 10) as u8 },
             Entry::Music => self.music = if press && self.music == 10 { 0 } else { (self.music as i32 + step).clamp(0, 10) as u8 },
             Entry::Numbers => self.numbers = !self.numbers,
+            Entry::Graphics if press => self.screen = Screen::Graphics(0),
+            Entry::Back if press => self.screen = menu_at(Entry::Graphics),
+            Entry::Moving => self.moving = !self.moving,
+            Entry::Bobbing => self.bobbing = !self.bobbing,
+            Entry::Plants => self.plants = (self.plants as i32 + step).rem_euclid(3) as u8,
+            Entry::Particles => {
+                s.dust = (s.dust as i32 + step).rem_euclid(3) as u8;
+                if s.dust == 0 {
+                    s.particles.clear();
+                }
+            }
             Entry::Help if press => self.screen = Screen::Help,
             Entry::Bench if press => self.start_bench(),
             _ => {}
         }
         self.click();
-        if matches!(e, Entry::Distance | Entry::Bright | Entry::Volume | Entry::Music | Entry::Numbers) {
+        if matches!(e, Entry::Distance | Entry::Bright | Entry::Volume | Entry::Music | Entry::Numbers | Entry::Moving | Entry::Bobbing | Entry::Plants | Entry::Particles) {
             self.save_settings();
         }
     }
@@ -541,7 +604,7 @@ impl App {
             p.pitch = (p.pitch + turn[1] * 0.75).clamp(-1.55, 1.55);
         }
         // The menu stops the world; the bag does not.
-        if matches!(self.screen, Screen::Menu(_) | Screen::Help | Screen::Report) {
+        if matches!(self.screen, Screen::Menu(_) | Screen::Graphics(_) | Screen::Help | Screen::Report) {
             return;
         }
         self.lag += dt;
@@ -787,6 +850,13 @@ impl App {
             }
             models::block(&mut mv.atlas, &look.states[f.id as usize].quads, uv, tints(f.at), &Frame::EYE.at(at, [0.0; 3], size), l);
         }
+        for (id, corner) in sim.under_way(part, &self.stream) {
+            let mid = corner.map(|v| v + 0.5);
+            let at = from_eye(mid, mid);
+            if shows(at, 1.5) {
+                models::block(&mut mv.atlas, &look.states[id as usize].quads, uv, tints(mid), &Frame::EYE.at(at, [0.0; 3], 1.0), light(mid));
+            }
+        }
         for f in sim.fangs.iter().filter(|f| f.wait < 0) {
             let at = from_eye(f.at, f.at);
             if shows(at, 1.0) {
@@ -836,25 +906,32 @@ impl App {
             if !shows(at, 0.5) {
                 continue;
             }
-            let age = (p.age as f32 + part) / p.life as f32;
-            let size = p.size * if matches!(p.kind, Speck::Crumb(..)) { 1.0 } else { 1.0 - age * 0.6 };
-            let c = models::facing(at, sim.player.yaw, sim.player.pitch, size);
-            let l = light(p.at);
+            let c = p.shade(part);
+            let turn = p.roll[0] + (p.roll[1] - p.roll[0]) * part;
+            let half = p.half(part);
+            let corners = if p.ring() { models::laid(at, half) } else { models::facing_turned(at, sim.player.yaw, sim.player.pitch, half * 2.0, turn) };
+            let l = p.lit(light(p.at), part);
+            let color = |t: Vec3| std::array::from_fn(|i| if i < 3 { (c[i] * l[i] * t[i] * 255.0).clamp(0.0, 255.0) as u8 } else { (c[3] * 255.0).clamp(0.0, 255.0) as u8 });
             match p.kind {
                 Speck::Crumb(id, from) => {
                     let Some(q) = look.states[id as usize].quads.last() else { continue };
-                    let t = tints(p.at)[q.hue()];
-                    let color = models::tinted(std::array::from_fn(|i| l[i] * t[i]), 0.85, 255);
+                    let color = color(tints(p.at)[q.hue()]);
                     let to = [(0, 0), (0, 32), (32, 32), (32, 0)];
-                    mv.atlas.extend((0..4).map(|i| models::Vertex { pos: c[i], uv: uv(q.tile, [from[0] + to[i].0, from[1] + to[i].1]), color }));
+                    mv.atlas.extend((0..4).map(|i| models::Vertex { pos: corners[i], uv: uv(q.tile, [from[0] + to[i].0, from[1] + to[i].1]), color }));
                 }
-                Speck::Smoke => models::card(&mut mv.art, c, art::picture(Picture::Smoke), models::tinted(l, 0.55, 255)),
-                Speck::Flame => models::card(&mut mv.art, c, art::picture(Picture::Flame), if pack::pack().is_some() { [255; 4] } else { [255, (190.0 - age * 120.0) as u8, 50, 255] }),
-                Speck::Spark => models::card(&mut mv.art, c, art::picture(Picture::White), [255, 244, 190, 255]),
-                Speck::Splash => models::card(&mut mv.art, c, art::picture(Picture::White), [(90.0 * l[0]) as u8, (120.0 * l[1]) as u8, (200.0 * l[2]) as u8, 255]),
-                Speck::Growth => models::card(&mut mv.art, c, art::picture(Picture::White), [120, 230, 110, 255]),
-                Speck::Ash(k) => models::card(&mut mv.art, c, art::picture(Picture::White), [k[0], k[1], k[2], 255]),
-                Speck::Heart => models::card(&mut mv.art, c, art::picture(Picture::Love), [255; 4]),
+                Speck::Scrap(item, from) => {
+                    let Some(t) = Thing::of(horizon_vita_core::items::THINGS + item) else { continue };
+                    let i = art::icon(t);
+                    // A quarter of the picture, wherever it is.
+                    let side = |full: u16, at: u8| (full / 4, (full as u32 * at as u32 / 64) as u16);
+                    let ((w, x), (h, y)) = (side(i.2, from[0]), side(i.3, from[1]));
+                    models::card(&mut mv.art, corners, Patch(i.0 + x, i.1 + y, w, h), color([1.0; 3]));
+                }
+                Speck::Bit(b) => {
+                    // What can be seen through comes after the rest.
+                    let into = if c[3] < 0.98 { &mut mv.glass } else { &mut mv.art };
+                    models::card(into, corners, art::bit(b, p), color([1.0; 3]));
+                }
             }
         }
         if self.bench.is_some() || sim.dead() {
@@ -869,7 +946,7 @@ impl App {
             let cracked = sim.mining.filter(|m| m.at == h.at && sim.survival && m.progress > 0.02);
             if let (Some(m), Some(id)) = (cracked, w.block(h.at[0], h.at[1], h.at[2])) {
                 let p = art::crack(m.progress);
-                for q in &look.states[id as usize].quads {
+                for q in look.states[id as usize].quads.iter() {
                     let pos: [Vec3; 4] = q.pos.map(|c| std::array::from_fn(|i| corner[i] + 0.5 + (c[i] as f32 / 32.0 - 0.5) * 1.004));
                     mv.glass.extend((0..4).map(|i| models::Vertex { pos: pos[i], uv: p.uv(q.uv[i][0] as f32 / 128.0, q.uv[i][1] as f32 / 128.0), color: [255; 4] }));
                 }
@@ -880,7 +957,8 @@ impl App {
         let swing = if sim.swing > 0 { 1.0 - (sim.swing as f32 - part) / 6.0 } else { 0.0 }.clamp(0.0, 1.0);
         let lowered = self.sway.lowered(part);
         let (pitch, yaw) = (sim.player.pitch.to_degrees(), sim.player.yaw.to_degrees());
-        let hand = math::mul(&self.sway.view(part), &self.sway.hand(part, pitch, yaw));
+        let view = if self.bobbing { self.sway.view(part) } else { math::moved([0.0; 3]) };
+        let hand = math::mul(&view, &self.sway.hand(part, pitch, yaw));
         let held = self.sway.item;
         if held == 0 {
             models::arm(&mut mv.hand_art, &math::mul(&hand, &hand::arm(swing, lowered)), l);

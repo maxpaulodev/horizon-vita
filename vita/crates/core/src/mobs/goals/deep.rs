@@ -160,7 +160,7 @@ impl Goal for Lurk {
                         let l = distance2(from, f.eye).sqrt().max(1e-3);
                         for i in 1..(l as i32 + 7) {
                             let t = i as f64 / l;
-                            cx.events.push(Event::Dust { dust: Dust::Boom, at: std::array::from_fn(|k| from[k] + (f.eye[k] - from[k]) * t), spread: 0.0, count: 1 });
+                            cx.events.push(Event::Dust { dust: Bit::SonicBoom, at: std::array::from_fn(|k| from[k] + (f.eye[k] - from[k]) * t), spread: 0.0, count: 1 });
                         }
                         cx.events.push(Event::Boom { who: f.who, by: m.id, way: std::array::from_fn(|i| ((f.eye[i] - from[i]) / l) as f32) });
                     }

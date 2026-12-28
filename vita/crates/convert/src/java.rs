@@ -13,6 +13,7 @@ use horizon_vita_core::edit::light;
 use horizon_vita_core::format::{self, *};
 use horizon_vita_core::mesh::box_quads;
 use horizon_world::region::RegionFile;
+use horizon_world::registry::{BlockRegistry, BlockStateId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -90,6 +91,49 @@ pub struct Blocks {
     groups: HashMap<String, u16>,
     definitions: HashMap<String, Option<BlockStateDefinition>>,
     pub unknown: Vec<String>,
+    /// What the game has for mobs and a few blocks that no block model says (`entity-models.json` of a preparation).
+    pub shapes: Option<serde_json::Value>,
+}
+
+/// What the game itself says of a state (`gameplay-facts.json` and the collision shapes of a preparation).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct Truth {
+    emission: u8,
+    dampening: u8,
+    replaceable: bool,
+    random_ticks: bool,
+    item: Option<String>,
+    #[serde(rename = "outline")]
+    looked_at: Vec<[f64; 6]>,
+    #[serde(skip)]
+    outline: Vec<[i16; 6]>,
+    #[serde(skip)]
+    boxes: Vec<[i16; 6]>,
+}
+/// The truth of every state, in the registry's order.
+pub fn truth(prepared: &Path, registry: &BlockRegistry) -> Result<Vec<Truth>, String> {
+    #[derive(serde::Deserialize)]
+    struct All {
+        states: Vec<Truth>,
+    }
+    let bytes = std::fs::read(prepared.join("gameplay-facts.json")).map_err(|e| format!("gameplay-facts.json: {e}"))?;
+    let mut all = serde_json::from_slice::<All>(&bytes).map_err(|e| format!("gameplay-facts.json: {e}"))?.states;
+    let rules = horizon_world::level::Behaviours::load(registry, prepared).map_err(|e| e.to_string())?;
+    let units = |b: [f64; 6]| b.map(|v| (v * UNITS as f64).round().clamp(-32.0, 64.0) as i16);
+    for (i, t) in all.iter_mut().enumerate() {
+        t.item = t.item.take().map(|n| bare(&n).to_string());
+        t.outline = t.looked_at.drain(..).map(units).collect();
+        // Shapes that hang on where the block is or on who asks: as they are when nobody does.
+        t.boxes = match rules.collision_shape(BlockStateId(i as u32)) {
+            Some(s) => s.boxes().iter().map(|b| (b.min_position(), b.max_position())).map(|(a, b)| units([a.x, a.y, a.z, b.x, b.y, b.z])).collect(),
+            None => t.outline.clone(),
+        };
+        // One takes no steps higher than a block for a wall of many parts.
+        if t.boxes.len() > 12 {
+            t.boxes = vec![t.boxes.iter().skip(1).fold(t.boxes[0], |a: [i16; 6], b| std::array::from_fn(|i| if i < 3 { a[i].min(b[i]) } else { a[i].max(b[i]) }))];
+        }
+    }
+    Ok(all)
 }
 
 const WATER: u16 = u16::MAX;
@@ -123,6 +167,7 @@ impl Blocks {
             groups: HashMap::new(),
             definitions: HashMap::new(),
             unknown: Vec::new(),
+            shapes: None,
         })
     }
 
@@ -138,12 +183,34 @@ impl Blocks {
             state.opacity = if state.is(OPAQUE) { 15 } else if state.is(FLUID) || name.ends_with("leaves") { 1 } else { 0 };
             state.glow = glow(&name, &key.1);
             let properties: Vec<String> = key.1.iter().map(|(k, v)| format!("{k}={v}")).collect();
-            state.name = if properties.is_empty() { name } else { format!("{name}[{}]", properties.join(",")) };
+            state.name = if properties.is_empty() { name } else { format!("{name}[{}]", properties.join(",")) }.into();
             self.states.push(state);
             u16::try_from(self.states.len() - 1).map_err(|_| "over 65535 block states")?
         };
         self.ids.insert(key, id);
         Ok(id)
+    }
+
+    /// Takes every state of the game, numbered as the game does, with what it says of each itself.
+    pub fn all(&mut self, registry: &BlockRegistry, truth: &[Truth]) -> Result<(), String> {
+        self.states.clear();
+        for (i, t) in truth.iter().enumerate() {
+            let name = horizon_vita_land::state_name(registry, i);
+            let (block, properties) = split(&name);
+            let properties: Properties = properties.split(',').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let mut s = if matches!(block, "air" | "cave_air" | "void_air" | "light" | "barrier" | "structure_void" | "moving_piston") { State::default() } else { self.state(block, &properties) };
+            (s.opacity, s.glow, s.boxes) = (t.dampening, t.emission, t.boxes.clone().into());
+            if t.outline != t.boxes {
+                s.outline = t.outline.clone().into();
+            }
+            let usual = registry.default_state(&format!("minecraft:{block}")).is_some_and(|d| d.0 as usize == i);
+            for (on, flag) in [(usual, USUAL), (t.replaceable, YIELDS), (t.item.as_deref() == Some(block), GIVEN), (t.random_ticks, LIVES)] {
+                s.flags |= if on { flag } else { 0 };
+            }
+            s.name = name.into();
+            self.states.push(s);
+        }
+        Ok(())
     }
 
     /// Adds what a player builds with and what water and lava need to run, whether or not the land holds any.
@@ -189,7 +256,7 @@ impl Blocks {
                 }));
             }
             if !quads.is_empty() {
-                self.states.push(State { name: format!("{ITEM}{name}"), quads, ..Default::default() });
+                self.states.push(State { name: format!("{ITEM}{name}").into(), quads: lay(quads), ..Default::default() });
             }
         }
         Ok(())
@@ -211,8 +278,8 @@ impl Blocks {
             return all[0];
         }
         let key = format!("{sprite}{tint:?}");
-        let jar = &self.jar;
-        self.atlas.tile(&key, || {
+        let (jar, known) = (&self.jar, self.atlas.tiles.len());
+        let tile = self.atlas.tile(&key, || {
             let (space, path) = sprite.split_once(':').unwrap_or(("minecraft", sprite));
             let bytes = jar.read(&format!("assets/{space}/textures/{path}.png")).unwrap_or_default();
             let mut t = first_frame(&bytes).unwrap_or_else(|| std::array::from_fn(|i| if (i % 16 / 8 + i / 128) % 2 == 0 { [248, 0, 248, 255] } else { [0, 0, 0, 255] }));
@@ -220,7 +287,16 @@ impl Blocks {
                 t.iter_mut().for_each(|p| (0..3).for_each(|i| p[i] = (p[i] as u32 * c[i] as u32 / 255) as u8));
             }
             if path.ends_with("leaves") { fast_leaves(t) } else { t }
-        })
+        });
+        if self.atlas.tiles.len() > known
+            && let Some((mut frames, steps, blend)) = pictures(jar, sprite)
+        {
+            if let Some(c) = tint {
+                frames.iter_mut().flatten().for_each(|p| (0..3).for_each(|i| p[i] = (p[i] as u32 * c[i] as u32 / 255) as u8));
+            }
+            self.atlas.stir(tile, &frames, steps, blend);
+        }
+        tile
     }
 
     fn state(&mut self, name: &str, properties: &Properties) -> State {
@@ -228,19 +304,27 @@ impl Blocks {
         let group = *self.groups.entry(name.into()).or_insert(next);
         let wet = matches!(name, "water" | "bubble_column" | "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass") || (properties.get("waterlogged").is_some_and(|v| v == "true"));
         let fluid = |b: &mut Self, sprite: &str, tint| {
-            let t = b.texture(sprite, None);
-            box_quads([0, 0, 0, 32, 32, 32], [t; 6], [tint; 6])
+            // The sides show it running down.
+            let (t, side) = (b.texture(&format!("{sprite}_still"), None), b.texture(&format!("{sprite}_flow"), None));
+            box_quads([0, 0, 0, 32, 32, 32], [t, t, side, side, side, side], [tint; 6])
         };
         if name == "lava" {
             let level = properties.get("level").and_then(|l| l.parse().ok()).unwrap_or(0);
-            let mut quads = fluid(self, "minecraft:block/lava_still", 0);
+            let mut quads = fluid(self, "minecraft:block/lava", 0);
             quads.iter_mut().for_each(|q| q.shade = 0);
-            return State { flags: FLUID | CULL_SAME, group: LAVA, fluid_height: surface(level), quads, boxes: vec![], ..Default::default() };
+            return State { flags: FLUID | CULL_SAME, group: LAVA, fluid_height: surface(level), quads: lay(quads), ..Default::default() };
         }
         let (mut quads, mut boxes) = self.model(name, properties);
         if name == "mangrove_roots" {
             // Sixteen faces to a block, in a swamp full of them, are more than the console bears: the outer six do.
             quads.retain(|q| q.cull < 6 && q.dir == q.cull);
+        }
+        if let Some(shapes) = self.shapes.take() {
+            let (jar, atlas) = (&self.jar, &mut self.atlas);
+            quads.extend(crate::coded::quads(&shapes, name, properties, &mut |skin, at, hue| {
+                atlas.tile(&format!("{skin}{at:?}{hue:?}"), || crate::coded::cut(&jar.read(&format!("assets/minecraft/textures/entity/{skin}.png")).unwrap_or_default(), at, hue))
+            }));
+            self.shapes = Some(shapes);
         }
         if quads.is_empty() && name.contains("chest") {
             quads = self.chest(name, properties.get("facing").map_or("north", |f| f), properties.get("type").map_or("single", |t| t));
@@ -257,9 +341,10 @@ impl Blocks {
         }
         if wet {
             let level = if name == "water" { properties.get("level").and_then(|l| l.parse().ok()).unwrap_or(0) } else { 0 };
-            let mut all = fluid(self, "minecraft:block/water_still", 3);
+            let mut all = fluid(self, "minecraft:block/water", 3);
             all.append(&mut quads);
-            return State { flags: FLUID | TRANSLUCENT | CULL_SAME, group: WATER, fluid_height: surface(level), quads: all, boxes, ..Default::default() };
+            let soaked = if matches!(name, "water" | "bubble_column") { 0 } else { SOAKED };
+            return State { flags: FLUID | TRANSLUCENT | CULL_SAME | soaked, group: WATER, fluid_height: surface(level), quads: lay(all), boxes: boxes.into(), ..Default::default() };
         }
         let alpha = |a: Alpha| quads.iter().any(|q| self.atlas.alpha(q.tile) == a);
         let mut flags = 0;
@@ -273,10 +358,10 @@ impl Blocks {
         } else if full {
             flags |= CULL_SAME;
         }
-        if matches!(name, "vine" | "glow_lichen" | "sculk_vein" | "leaf_litter" | "pink_petals" | "wildflowers" | "mangrove_propagule" | "pale_hanging_moss" | "cave_vines" | "cave_vines_plant") {
+        if matches!(name, "vine" | "glow_lichen" | "sculk_vein" | "resin_clump" | "leaf_litter" | "pink_petals" | "wildflowers" | "mangrove_propagule" | "pale_hanging_moss" | "cave_vines" | "cave_vines_plant") {
             flags |= SMALL;
         }
-        State { flags, group, quads, boxes, ..Default::default() }
+        State { flags, group, quads: lay(quads), boxes: boxes.into(), ..Default::default() }
     }
 
     /// The quads and collision boxes of a state's models, taking the first of any random choice.
@@ -328,6 +413,11 @@ impl Blocks {
         let skin = match name {
             "trapped_chest" => "trapped",
             "ender_chest" => "ender",
+            _ if name.contains("copper") => ["exposed", "weathered", "oxidized"].iter().find(|w| name.contains(*w)).map_or("copper", |w| match *w {
+                "exposed" => "copper_exposed",
+                "weathered" => "copper_weathered",
+                _ => "copper_oxidized",
+            }),
             _ => "normal",
         };
         // Where a half begins and ends from left to right, in pixels; the two of a pair have a skin each.
@@ -377,7 +467,18 @@ impl Blocks {
     fn quad(&mut self, name: &str, properties: &Properties, q: &ModelQuad) -> Quad {
         let direction = |d: Direction| Direction::ALL.iter().position(|&a| a == d).unwrap() as u8;
         let (tint, fixed) = if q.material.sprite.ends_with("block/grass_block_side") { (TURF, None) } else if q.tint_index < 0 { (0, None) } else { tint(name, properties) };
-        let pos = q.positions.map(|p| p.map(|v| (v * UNITS as f32).round().clamp(-512.0, 512.0) as i16));
+        let mut pos = q.positions.map(|p| p.map(|v| (v * UNITS as f32).round().clamp(-512.0, 512.0) as i16));
+        // What lies a hair's breadth off a side, as lichen does, must not end up in it.
+        for i in 0..3 {
+            let at = q.positions[0][i] * UNITS as f32;
+            let flat = q.positions.iter().all(|p| (p[i] * UNITS as f32 - at).abs() < 1e-3);
+            for (side, off) in [(0.0, 1), (UNITS as f32, -1)] {
+                let d = (at - side) * off as f32;
+                if flat && d > 1e-3 && d < 0.5 {
+                    pos.iter_mut().for_each(|p| p[i] += off);
+                }
+            }
+        }
         // Faces that lie along no axis take no direction, so that they are never culled by it.
         let d = direction(q.facing);
         let axis = [1, 1, 2, 2, 0, 0][d as usize];
@@ -617,8 +718,31 @@ pub fn picture(bytes: &[u8]) -> Option<(usize, usize, Vec<[u8; 4]>)> {
     Some((info.width as usize, info.height as usize, out))
 }
 /// The first square of a texture, whatever its size, as 16×16.
+/// All pictures of a texture that moves, their order and how long each is seen, and whether they melt together.
+type Pictures = (Vec<Texture>, Vec<(u16, u16)>, bool);
+fn pictures(jar: &Zip, sprite: &str) -> Option<Pictures> {
+    let (space, path) = sprite.split_once(':').unwrap_or(("minecraft", sprite));
+    let read = |end: &str| jar.read(&format!("assets/{space}/textures/{path}.png{end}")).ok();
+    let how: serde_json::Value = serde_json::from_slice(&read(".mcmeta")?).ok()?;
+    let how = how.get("animation")?;
+    let (w, h, px) = picture(&read("")?)?;
+    let frames: Vec<Texture> = (0..h / w).map(|f| cut(w, &px[f * w * w..][..w * w])).collect();
+    let usual = how["frametime"].as_u64().unwrap_or(1) as u16;
+    let steps = match how["frames"].as_array() {
+        Some(all) => all.iter().filter_map(|s| Some((s.as_u64().or_else(|| s["index"].as_u64())? as u16, s["time"].as_u64().map_or(usual, |t| t as u16)))).filter(|s| (s.0 as usize) < frames.len()).collect(),
+        None => (0..frames.len() as u16).map(|i| (i, usual)).collect(),
+    };
+    Some((frames, steps, how["interpolate"].as_bool().unwrap_or(false)))
+}
+/// Sixteen pixels a side of a square picture: of those of running liquids, which are twice as large, a quarter.
+fn cut(side: usize, px: &[[u8; 4]]) -> Texture {
+    std::array::from_fn(|i| px[i / 16 * side + i % 16])
+}
 fn first_frame(bytes: &[u8]) -> Option<Texture> {
     let (w, h, px) = picture(bytes)?;
+    if w == 32 && h > w {
+        return Some(cut(w, &px));
+    }
     let side = w.min(h);
     Some(std::array::from_fn(|i| px[i / 16 * side / 16 * w + i % 16 * side / 16]))
 }
@@ -744,6 +868,7 @@ pub fn build(o: &Options) -> Result<(Header, Vec<Column>), String> {
         atlas,
         states: blocks.states,
         greens: blocks.greens,
+        moves: std::mem::take(&mut blocks.atlas.moving),
         ..Default::default()
     };
     Ok((header, columns))
@@ -946,8 +1071,8 @@ pub mod tests {
         assert_eq!(columns.len(), 1);
         let c = columns[0].sections[8].as_ref().unwrap();
         let state = |y: usize| &h.states[c.blocks[index(3, y, 9)] as usize];
-        assert!(state(0).is(OPAQUE) && state(0).boxes == [[0, 0, 0, 32, 32, 32]]);
-        assert_eq!(state(1).boxes, [[0, 16, 0, 32, 32, 32]]);
+        assert!(state(0).is(OPAQUE) && *state(0).boxes == [[0, 0, 0, 32, 32, 32]]);
+        assert_eq!(state(1).boxes[..], [[0, 16, 0, 32, 32, 32]]);
         assert!(state(2).is(FLUID | TRANSLUCENT) && state(2).fluid_height == 28);
         assert_eq!(c.blocks[index(3, 3, 9)], 0);
         assert_eq!((c.light[0], c.light[1]), (0xf3, 0xf5));

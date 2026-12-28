@@ -17,14 +17,19 @@ use crate::sound::{Cry, Heard, Sound};
 use crate::window::{Store, Window};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod bits;
 mod fluids;
 mod grow;
 mod hands;
 mod hum;
 mod needs;
+mod rule;
+mod stores;
+mod trade;
 mod weather;
 mod wild;
 mod worth;
+pub use stores::ENDER;
 pub use weather::{Falls, Weather, falls};
 pub use wild::{Fang, Hive};
 pub use worth::{Levels, Orb};
@@ -78,35 +83,11 @@ pub struct Arrow {
     pub by: Option<u32>,
     pub damage: f32,
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Speck {
-    /// A crumb of a block: its state, and where on its texture.
-    Crumb(u16, [u8; 2]),
-    Smoke,
-    Flame,
-    Heart,
-    /// A telling blow, and bone meal at work.
-    Spark,
-    Growth,
-    Splash,
-    /// A puff of a colour.
-    Ash([u8; 3]),
-}
-#[derive(Clone, Copy, Debug)]
-pub struct Particle {
-    pub kind: Speck,
-    pub at: [f64; 3],
-    pub last: [f64; 3],
-    pub velocity: Vec3,
-    pub age: i32,
-    pub life: i32,
-    pub size: f32,
-}
+pub use crate::specks::{Bit, Particle, Puff, Speck};
 
 pub const HEALTH: f32 = 20.0;
 pub const AIR: i32 = 300;
 const REACH: f64 = 4.5;
-const PARTICLES: usize = 220;
 /// How many of the liquids that lie ready to run are looked at in a tick.
 const RUNS: usize = 6;
 
@@ -141,6 +122,8 @@ pub struct Sim {
     pub falling: Vec<Falling>,
     pub arrows: Vec<Arrow>,
     pub particles: Vec<Particle>,
+    /// How many of them: none, fewer, all.
+    pub dust: u8,
     pub mining: Option<Mining>,
     /// The block pointed at, and the mob if one is nearer.
     pub hit: Option<Hit>,
@@ -157,10 +140,16 @@ pub struct Sim {
     pub stores: BTreeMap<[i32; 3], Store>,
     pub window: Option<Window>,
     pub book: Recipes,
+    /// The hoppers that have been put down.
+    pub hoppers: BTreeSet<[i32; 3]>,
     pub sounds: Vec<Heard>,
     pub random: Random,
     /// Chance for what is only heard, and how eerie it has become.
     hums: Random,
+    /// Where a villager has just learned something.
+    sprung: Vec<[f64; 3]>,
+    /// What each block does by itself where the player can see it.
+    stirs: hum::Stirs,
     mood: f32,
     wait: i32,
     /// Ticks since the last blow, and what was held then.
@@ -211,6 +200,11 @@ pub struct Sim {
     awake: i32,
     /// How often the deep has been woken.
     warned: i32,
+    /// The game's own rules for blocks, where they are there, and what they have under way.
+    pub rules: rule::Shared,
+    course: rule::Course,
+    /// The player's own hand is breaking the block, with the tool in it.
+    by_hand: bool,
 }
 
 impl Sim {
@@ -241,6 +235,7 @@ impl Sim {
             falling: Vec::new(),
             arrows: Vec::new(),
             particles: Vec::new(),
+            dust: 2,
             mining: None,
             hit: None,
             target: None,
@@ -252,9 +247,12 @@ impl Sim {
             stores: BTreeMap::new(),
             window: None,
             book: Recipes::default(),
+            hoppers: BTreeSet::new(),
             sounds: Vec::new(),
             random: Random::new(20261226),
             hums: Random::new(26),
+            sprung: Vec::new(),
+            stirs: hum::Stirs::default(),
             mood: 0.0,
             wait: 0,
             rested: 100,
@@ -288,6 +286,9 @@ impl Sim {
             luck: 0,
             awake: 0,
             warned: 0,
+            rules: None,
+            course: rule::Course::new(0),
+            by_hand: false,
         }
     }
     pub fn dead(&self) -> bool {
@@ -314,6 +315,7 @@ impl Sim {
         new.stores = std::mem::take(&mut self.stores);
         (new.survival, new.wild, new.clock_runs) = (true, self.wild, self.clock_runs);
         (new.random, new.seed, new.hives) = (self.random.clone(), self.seed, std::mem::take(&mut self.hives));
+        (new.rules, new.course) = (self.rules.take(), std::mem::replace(&mut self.course, rule::Course::new(0)));
         *self = new;
     }
     pub fn respawn(&mut self) {
@@ -362,8 +364,14 @@ impl Sim {
         self.things(land);
         self.weather(land);
         self.nature(land);
+        self.trade();
+        self.pass_on(land);
         self.hum(land.world(), under);
-        self.grow(land);
+        if self.ruled() {
+            self.rule(land);
+        } else {
+            self.grow(land);
+        }
         self.cook(land);
     }
 
@@ -420,11 +428,25 @@ impl Sim {
         if info.fluid && !info.wet || (info.hardness < 0.0 && self.survival) {
             return;
         }
+        if self.ruled() {
+            let block = info.block;
+            let (survival, by_hand) = (self.survival, self.by_hand);
+            let at = crate::rules::at(p);
+            let gone = self.act(land, |r, l, t| if by_hand { r.blocks.player_destroy_block(l, t, at, !survival, loot, None) } else { r.blocks.destroy_block(l, t, at, loot) });
+            if gone == Some(true)
+                && loot
+                && let Some((least, most)) = worth::of_block(block)
+            {
+                let points = least + self.random.int(most - least + 1);
+                self.reward(points, middle(p));
+            }
+            return;
+        }
         // The water something stood in stays behind.
         let rest = if info.wet { land.blocks().water[8] } else { 0 };
         let log = info.block.ends_with("_log") || info.block.ends_with("_wood");
         let at = middle(p);
-        self.crumbs(land.blocks(), id, at, 14, 0.12);
+        self.crumble(land.blocks(), id, p);
         self.sound(Sound::Block(Deed::Break, id), at);
         self.change(land, p, rest);
         if log {
@@ -440,7 +462,7 @@ impl Sim {
     }
     /// What a broken block leaves.
     fn spoils(&mut self, blocks: &Blocks, id: u16, at: [f64; 3]) {
-        let shears = self.inventory.hand().name() == "shears";
+        let shears = self.inventory.hand().name() == "shears" && (self.by_hand || !self.ruled());
         match blocks.loot(id, shears, &mut self.random) {
             Some(list) => {
                 for (name, count) in list {
@@ -473,25 +495,13 @@ impl Sim {
         self.drops.push(Drop { stack, at, last: at, velocity, age: 0 });
     }
 
-    fn crumbs(&mut self, blocks: &Blocks, id: u16, at: [f64; 3], count: usize, speed: f32) {
-        let o = blocks.get(id).outline;
-        for _ in 0..count {
-            let spread: [f32; 3] = std::array::from_fn(|i| (self.random.float() - 0.5) * (o[i + 3] - o[i]) * if count > 4 { 0.9 } else { 0.2 });
-            let velocity = [spread[0] * speed * 2.5, spread[1] * speed * 2.0 + speed, spread[2] * speed * 2.5];
-            let uv = [(self.random.int(12) * 8) as u8, (self.random.int(12) * 8) as u8];
-            let life = 10 + self.random.int(14);
-            self.speck(Speck::Crumb(id, uv), std::array::from_fn(|i| at[i] + spread[i] as f64), velocity, life, 0.11);
-        }
-    }
-    fn speck(&mut self, kind: Speck, at: [f64; 3], velocity: Vec3, life: i32, size: f32) {
-        if self.particles.len() < PARTICLES {
-            self.particles.push(Particle { kind, at, last: at, velocity, age: 0, life, size });
-        }
-    }
-
     /// Sets a block and has it and its neighbours looked at soon.
-    fn change(&mut self, land: &mut dyn Land, p: [i32; 3], id: u16) {
+    pub fn change(&mut self, land: &mut dyn Land, p: [i32; 3], id: u16) {
         if self.still {
+            return;
+        }
+        if self.ruled() {
+            self.set(land, p, id);
             return;
         }
         let old = land.block(p[0], p[1], p[2]).unwrap_or(0);
@@ -541,7 +551,7 @@ impl Sim {
                 self.change(land, p, id);
             }
         }
-        for _ in 0..RUNS {
+        for _ in 0..if self.ruled() { 0 } else { RUNS } {
             let Some(p) = self.runs.pop_front() else { break };
             self.later.insert((self.ticks + 1, p));
         }
@@ -596,6 +606,14 @@ impl Sim {
                 return true;
             }
             let p = [f.at[0].floor() as i32, (f.at[1] + 0.01).floor() as i32, f.at[2].floor() as i32];
+            if self.ruled() {
+                let id = horizon_world::registry::BlockStateId(f.id as u32);
+                if self.act(land, |r, l, t| r.blocks.falling_block_landed(l, t, crate::rules::at(p), id, false, false)) == Some(horizon_world::level::Landing::Broken) {
+                    let item = land.blocks().item(land.blocks().get(f.id).block).unwrap_or(f.id);
+                    self.drop(Stack::new(item, 1), f.at);
+                }
+                return false;
+            }
             if land.info(p[0], p[1], p[2]).is_some_and(|i| i.gives_way || (i.boxes.is_empty() && !i.fluid)) {
                 self.change(land, p, f.id);
             } else {
@@ -642,13 +660,18 @@ impl Sim {
         // From the outside in and the top down, so that light has the least to do.
         let mut broken: Vec<[i32; 3]> = broken.into_iter().filter(|b| land.block(b[0], b[1], b[2]).is_some_and(|b| b != 0)).collect();
         broken.sort_unstable_by_key(|b| (-b[1], b[0], b[2]));
-        self.blast.extend(broken.into_iter().map(|p| (p, power > 3.5)));
-        for _ in 0..40 {
-            let v: Vec3 = std::array::from_fn(|_| self.random.triangle() * 0.35);
-            let p = std::array::from_fn(|i| from[i] + v[i] as f64 * 4.0);
-            let life = 14 + self.random.int(16);
-            self.speck(Speck::Smoke, p, v, life, 0.9);
+        self.flash(from, power);
+        // `ClientLevel.trackExplosionEffects`: puffs that fly off from the blocks that were blown away.
+        for i in 0..broken.len().min(40) {
+            let b = broken[self.random.int(broken.len() as i32) as usize];
+            let p: [f64; 3] = b.map(|c| c as f64 + self.random.double());
+            let far = distance2(p, from).sqrt().max(0.1);
+            let speed = (0.5 / (far / power as f64 + 0.1)) as f32 * (self.random.float() * self.random.float() + 0.3);
+            let away: Vec3 = std::array::from_fn(|i| ((p[i] - from[i]) / far) as f32 * speed);
+            let half = std::array::from_fn(|i| (p[i] + from[i]) / 2.0);
+            if i % 2 == 0 { self.puff(Bit::Poof, half, away) } else { self.puff(Bit::Smoke, p, away) }
         }
+        self.blast.extend(broken.into_iter().map(|p| (p, power > 3.5)));
         let reach = power as f64 * 2.0;
         let blow = |to: [f64; 3], w: &dyn World| -> Option<f32> {
             let d = distance2(from, to).sqrt() / reach;
@@ -706,24 +729,7 @@ impl Sim {
         self.shots(land);
         let w = land.world();
         self.orbs(w);
-        self.particles.retain_mut(|p| {
-            p.age += 1;
-            p.last = p.at;
-            if let Speck::Crumb(..) = p.kind {
-                p.velocity[1] -= 0.04;
-                let next: [f64; 3] = std::array::from_fn(|i| p.at[i] + p.velocity[i] as f64);
-                let b = next.map(|v| v.floor() as i32);
-                if w.info(b[0], b[1], b[2]).is_some_and(|i| i.boxes.is_empty()) {
-                    p.at = next;
-                } else {
-                    p.velocity = [p.velocity[0] * 0.5, 0.0, p.velocity[2] * 0.5];
-                }
-            } else {
-                (0..3).for_each(|i| p.at[i] += p.velocity[i] as f64);
-                p.velocity = p.velocity.map(|v| v * 0.92);
-            }
-            p.age < p.life
-        });
+        self.drift(w);
     }
 
     /// Everything but the blocks, a line each. The last line tells a whole file from one cut short.
@@ -739,6 +745,9 @@ impl Sim {
         }
         for (i, s) in self.inventory.armor.iter().enumerate().filter(|s| !s.1.empty()) {
             o += &line("armor", i, s);
+        }
+        for p in &self.hoppers {
+            o += &format!("hopper {} {} {}\n", p[0], p[1], p[2]);
         }
         for (p, s) in &self.stores {
             o += &format!("store {} {} {} {} {} {} {} {} {} {}\n", p[0], p[1], p[2], s.furnace as u8, s.items.len(), s.burn, s.burns, s.cook, s.cooks, s.worth);
@@ -766,6 +775,7 @@ impl Sim {
         for f in &self.falling {
             o += &format!("drop {} {} {} 1 {}\n", f.at[0], f.at[1], f.at[2], items::name(blocks, f.id));
         }
+        o += &self.course_lines();
         o + "end\n"
     }
     /// Takes up a saved game. `None` for a file that is damaged; unknown lines are passed over.
@@ -813,6 +823,7 @@ impl Sim {
                         *s = Stack { worn: n(3).unwrap_or(0.0) as u16, ..Stack::new(item, n(1)?.clamp(1.0, 64.0) as u8) };
                     }
                 }
+                "hopper" => _ = new.hoppers.insert([n(0)? as i32, n(1)? as i32, n(2)? as i32]),
                 "store" => {
                     let p = [n(0)? as i32, n(1)? as i32, n(2)? as i32];
                     let mut s = Store::new(n(3)? != 0.0, (n(4)? as usize).min(54));
@@ -830,6 +841,7 @@ impl Sim {
                         new.take_mob(blocks, &words.join(" "));
                     }
                 }
+                "tick" => _ = new.course_line(n),
                 "peopled" => {
                     let bits = |i: usize| words.get(i).and_then(|w| u64::from_str_radix(w, 16).ok()).unwrap_or(0);
                     new.peopled.insert((n(0)? as i32, n(1)? as i32), [bits(2), bits(3), bits(4), bits(5)]);
@@ -848,6 +860,7 @@ impl Sim {
             }
         }
         new.book = std::mem::take(&mut self.book);
+        new.rules = self.rules.take();
         *self = new;
         Some(())
     }
@@ -859,7 +872,7 @@ fn trodden(w: &dyn World, at: [f64; 3]) -> Option<u16> {
     let low = (at[1] - 0.2).floor() as i32;
     let cover = |id: &u16| {
         let i = w.blocks().get(*id);
-        i.kind == Kind::Carpet || matches!(i.block.as_str(), "snow" | "powder_snow" | "leaf_litter" | "lily_pad" | "vine" | "glow_lichen" | "sculk_vein" | "wildflowers" | "pink_petals")
+        i.kind == Kind::Carpet || matches!(i.block, "snow" | "powder_snow" | "leaf_litter" | "lily_pad" | "vine" | "glow_lichen" | "sculk_vein" | "wildflowers" | "pink_petals")
     };
     let above = w.block(x, if low < y { y } else { low + 1 }, z).filter(cover);
     above.or_else(|| w.block(x, low, z).filter(|&id| !w.blocks().get(id).boxes.is_empty()))

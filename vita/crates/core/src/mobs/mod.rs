@@ -7,6 +7,7 @@ pub mod path;
 mod travel;
 mod ways;
 
+pub use crate::specks::Bit;
 use crate::blocks::World;
 use crate::items::Thing;
 use crate::math::Vec3;
@@ -123,24 +124,6 @@ pub enum Shot {
     Potion(Ill),
     Harm,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dust {
-    Smoke,
-    Heart,
-    Angry,
-    Portal,
-    Splash,
-    Ink,
-    GlowInk,
-    Slime,
-    Snow,
-    Spell,
-    Nectar,
-    Happy,
-    Boom,
-    /// Bits of what is eaten.
-    Crumbs,
-}
 
 /// What a mob does to the world around it, carried out after all have moved.
 #[derive(Clone, Debug, PartialEq)]
@@ -162,7 +145,11 @@ pub enum Event {
     Put { at: [i32; 3], name: String, loud: bool },
     /// More of them: what slimes split into, what an evoker calls.
     Birth { species: Species, at: [f64; 3], size: i32, look: u8, baby: bool, by: u32 },
-    Dust { dust: Dust, at: [f64; 3], spread: f32, count: u8 },
+    Dust { dust: Bit, at: [f64; 3], spread: f32, count: u8 },
+    /// Bits of an item, or of a block, fly about.
+    Scraps { of: &'static str, at: [f64; 3], spread: f32, count: u8 },
+    /// Bits of the ground one stands on do.
+    Ground { at: [f64; 3], spread: f32, count: u8 },
     /// Goes into the hive at this place.
     Hive { by: u32, at: [i32; 3] },
     /// Calls others of its kind to its foe.
@@ -386,6 +373,10 @@ pub struct Mob {
     /// A block it carries, and an item in its hand or mouth.
     pub carries: u16,
     pub held: Option<Thing>,
+    /// What a villager or trader has to offer, once somebody has asked.
+    pub deals: Option<Box<crate::deals::Deals>>,
+    /// The player is looking through it now.
+    pub busy: bool,
     pub mount: Option<u32>,
     pub rider: Option<u32>,
     /// Who called it: an evoker its vexes.
@@ -519,6 +510,8 @@ impl Mob {
             aim: at,
             carries: 0,
             held: None,
+            deals: None,
+            busy: false,
             mount: None,
             rider: None,
             owner: None,
@@ -900,14 +893,19 @@ impl Mob {
         self.wet = water(self.at[1] + (self.height() as f64 * 0.5).min(0.4));
         self.under = water(self.eye()[1] - 0.1);
         if self.wet && !was && self.velocity[1] < -0.3 {
-            cx.events.push(Event::Dust { dust: Dust::Splash, at: self.at, spread: self.width(), count: 6 });
+            cx.events.push(Event::Dust { dust: Bit::Splash, at: self.at, spread: self.width(), count: 6 });
             self.say("entity.generic.splash", cx.events);
         }
         self.weather(cx);
         self.temper(cx);
         self.velocity.iter_mut().filter(|v| v.abs() < 0.003).for_each(|v| *v = 0.0);
 
-        let fixed = ways::fixed(self);
+        if self.busy {
+            // `TradeWithPlayer`, `LookAtTradingPlayer`.
+            self.stop();
+            self.look_at(cx.player.eye, 30.0, 30.0);
+        }
+        let fixed = ways::fixed(self) || self.busy;
         // Goals are weighed every second tick, as the game's servers do; far from the player they can wait longer.
         let mut goals = std::mem::take(&mut self.goals);
         let often = if self.foe.is_none() && distance2(self.at, cx.player.at) > 48.0 * 48.0 { 8 } else { 2 };

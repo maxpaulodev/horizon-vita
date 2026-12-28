@@ -68,6 +68,11 @@ impl Area {
             return false;
         }
         self.with(x, y, z, |s, i| s.blocks[i] = id);
+        if blocks.lives[id as usize]
+            && let Some(c) = self.slot(x, z).and_then(|s| self.columns[s].as_mut())
+        {
+            Arc::make_mut(c).lively |= 1 << ((y - self.floor) as usize / S);
+        }
         let (a, b) = (blocks.get(old), blocks.get(id));
         if (a.opacity, a.glow) != (b.opacity, b.glow) {
             for shift in [4, 0] {

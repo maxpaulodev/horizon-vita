@@ -4,7 +4,9 @@ use crate::classfile::{Step, steps};
 use horizon_assets::zip::Zip;
 use horizon_vita_core::blocks::Tool;
 use horizon_vita_core::loot::{Count, Entry, Pool, When};
-use horizon_vita_core::pack::{Cook, Cooking, Fact, Written};
+use horizon_vita_core::deals::TRADER;
+use horizon_vita_core::looks::{TRADES, TYPES};
+use horizon_vita_core::pack::{Bargain, Cook, Cooking, Fact, Written};
 use horizon_vita_core::recipes::NONE;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -321,4 +323,46 @@ pub fn cookbook(data: &Data, known: &[String]) -> Cookbook {
     list.sort_by_key(|s| s.1);
     out.sets = list.into_iter().map(|s| s.0).collect();
     out
+}
+
+/// `trade_set`, `villager_trade`: what villagers and the wandering trader offer. Enchantments are not there yet: gear
+/// comes without, and what is nothing without one, or needs a map or a potion of its own, is left out.
+pub fn bargains(data: &Data, jar: &Zip) -> (Vec<Bargain>, Vec<(u8, u8, u8)>) {
+    let (mut all, mut counts) = (Vec::new(), Vec::new());
+    let mut sets: Vec<&str> = jar.names().filter_map(|n| n.strip_prefix("data/minecraft/trade_set/")?.strip_suffix(".json")).collect();
+    sets.sort_unstable();
+    for set in sets {
+        let Some((who, level)) = set.split_once('/') else { continue };
+        let (who, level) = match (TRADES.iter().position(|t| *t == who), level) {
+            (Some(w), l) => (w as u8, l.trim_start_matches("level_").parse().unwrap_or(0)),
+            // In the order he lays them out.
+            (None, "buying") => (TRADER, 1),
+            (None, "uncommon") => (TRADER, 2),
+            (None, "common") => (TRADER, 3),
+            _ => continue,
+        };
+        let j = data.json(&format!("data/minecraft/trade_set/{set}.json"));
+        counts.push((who, level, j["amount"].as_u64().unwrap_or(2) as u8));
+        let mut names = Vec::new();
+        data.tag("villager_trade", j["trades"].as_str().unwrap_or("").trim_start_matches('#'), &mut names);
+        for name in names {
+            let t = data.json(&format!("data/minecraft/villager_trade/{name}.json"));
+            let stack = |v: &Value| (bare(v["id"].as_str().unwrap_or("")).to_string(), v["count"].as_u64().unwrap_or(1).clamp(1, 64) as u8);
+            let (mut wants, mut gives) = (stack(&t["wants"]), stack(&t["gives"]));
+            if matches!(gives.0.as_str(), "enchanted_book" | "filled_map" | "tipped_arrow" | "potion") || gives.0.ends_with("_map") || t["given_item_modifier"]["type"] == "minecraft:set_potion" {
+                continue;
+            }
+            if wants.0 == "potion" {
+                wants.0 = "water_bottle".into();
+            }
+            if gives.0 == "suspicious_stew" {
+                gives.0 = "mushroom_stew".into();
+            }
+            let homes = t["merchant_predicate"]["predicate"]["minecraft:predicates"]["minecraft:villager/variant"].as_array().map_or(0, |a| a.iter().filter_map(|v| TYPES.iter().position(|t| Some(*t) == v.as_str().map(bare))).fold(0, |b, i| b | 1 << i));
+            let small = |k: &str, usual: u64| t[k].as_u64().unwrap_or(usual).min(255) as u8;
+            let also = t["additional_wants"].is_object().then(|| stack(&t["additional_wants"]));
+            all.push(Bargain { who, level, homes, wants, also, gives, uses: small("max_uses", 4), worth: small("xp", 1), discount: t["reputation_discount"].as_f64().unwrap_or(0.0) as f32 });
+        }
+    }
+    (all, counts)
 }

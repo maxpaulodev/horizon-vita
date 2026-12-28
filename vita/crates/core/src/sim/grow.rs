@@ -131,7 +131,7 @@ impl Sim {
             let d = 2 + self.random.int(4) as usize;
             let q = place::beside(p, d);
             let grown = (2..6).any(|d| { let q = place::beside(p, d); land.block(q[0], q[1], q[2]) == fruit });
-            let soil = land.info(q[0], q[1] - 1, q[2]).is_some_and(|i| i.kind == Kind::Farmland || matches!(i.block.as_str(), "dirt" | "grass_block"));
+            let soil = land.info(q[0], q[1] - 1, q[2]).is_some_and(|i| i.kind == Kind::Farmland || matches!(i.block, "dirt" | "grass_block"));
             if let (Some(f), false, true, Some(0)) = (fruit, grown, soil, land.block(q[0], q[1], q[2])) {
                 self.change(land, q, f);
             }
@@ -156,7 +156,7 @@ impl Sim {
             }
             Kind::Tall => {
                 let item = land.blocks().item(&i.block);
-                if let Some(item) = item.filter(|_| !matches!(i.block.as_str(), "tall_grass" | "large_fern")) {
+                if let Some(item) = item.filter(|_| !matches!(i.block, "tall_grass" | "large_fern")) {
                     self.drop(Stack::new(item, 1), middle(p));
                 }
                 item.is_some()
@@ -183,10 +183,10 @@ impl Sim {
     }
 
     /// Grows a tree from a sapling, where there is room for it.
-    fn sprout(&mut self, land: &mut dyn Land, p: [i32; 3], id: u16) {
+    pub(super) fn sprout(&mut self, land: &mut dyn Land, p: [i32; 3], id: u16) {
         let b = land.blocks();
-        let name = b.get(id).block.clone();
-        let wood = match name.as_str() {
+        let name = b.get(id).block;
+        let wood = match name {
             "azalea" | "flowering_azalea" => "oak",
             n => n.trim_end_matches("_sapling"),
         };
@@ -299,8 +299,8 @@ impl Sim {
             self.later.insert((self.ticks.next_multiple_of(32), p));
             return;
         }
-        let below = land.info(p[0], p[1] - 1, p[2]).map(|i| i.block.clone()).unwrap_or_default();
-        let mut fed = matches!(below.as_str(), "netherrack" | "magma_block" | "soul_sand" | "soul_soil");
+        let below = land.info(p[0], p[1] - 1, p[2]).map(|i| i.block).unwrap_or_default();
+        let mut fed = matches!(below, "netherrack" | "magma_block" | "soul_sand" | "soul_soil");
         for d in 0..6 {
             let q = place::beside(p, d);
             let Some(i) = land.info(q[0], q[1], q[2]) else { continue };

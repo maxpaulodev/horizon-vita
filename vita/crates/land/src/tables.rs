@@ -1,11 +1,16 @@
 //! The folder the generator works from: a part of what `horizon-prepare` makes of the player's own game, cut down to
 //! what a console has the memory and the patience to read.
 use horizon_vita_core::format::Tint;
+use horizon_vita_core::rules::FILES;
+use horizon_world::level::Behaviours;
 use horizon_world::registry::BlockRegistry;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 pub(crate) fn registry(root: &Path) -> Result<&'static BlockRegistry, String> {
+    if let Ok(bytes) = std::fs::read(root.join(FILES[0])) {
+        return Ok(Box::leak(Box::new(Behaviours::travelled_registry(&bytes).map_err(|e| format!("{}: {e}", FILES[0]))?)));
+    }
     let bytes = std::fs::read(root.join("facts.json")).map_err(|e| format!("facts.json: {e}"))?;
     let (registry, _) = BlockRegistry::from_facts_json_bytes(&bytes).map_err(|e| format!("facts.json: {e}"))?;
     // The generator borrows it for as long as the program runs.
@@ -23,7 +28,7 @@ pub fn tints(root: &Path) -> Result<Tints, String> {
 
 /// Whether a folder has tables for new land.
 pub fn there(root: &Path) -> bool {
-    root.join("facts.json").is_file() && root.join("tints.json").is_file()
+    (root.join(FILES[0]).is_file() || root.join("facts.json").is_file()) && root.join("tints.json").is_file()
 }
 
 /// Makes the folder for the console from a finished preparation (`horizon-prepare --prepare`).
@@ -33,10 +38,13 @@ pub fn make(prepared: &Path, out: &Path, tints: &Tints) -> Result<(), String> {
     let e = |what: &'static str| move |e: std::io::Error| format!("{what}: {e}");
     let bundle = prepared.join("worldgen");
     fs::create_dir_all(out.join("worldgen/blocks")).map_err(e("worldgen"))?;
-    // The states without what only a PC asks of them.
-    let facts: serde_json::Value = serde_json::from_slice(&fs::read(prepared.join("facts.json")).map_err(e("facts.json"))?).map_err(|e| e.to_string())?;
-    let rows: Vec<serde_json::Value> = facts["states"].as_array().ok_or("facts.json has no states")?.iter().map(|r| serde_json::json!([0, r[1], r[2], 0, r[4]])).collect();
-    fs::write(out.join("facts.json"), serde_json::json!({"states": rows, "defaults": facts["defaults"]}).to_string()).map_err(e("facts.json"))?;
+    // Every state of the game and the rules of its blocks, in the form the console reads.
+    let registry = registry(prepared)?;
+    let rules = Behaviours::load(registry, prepared).and_then(|b| b.to_travel(registry)).map_err(e("the rules of blocks"))?;
+    for (name, bytes) in FILES.iter().zip(rules) {
+        fs::write(out.join(name), bytes).map_err(e("the rules of blocks"))?;
+    }
+    let _ = fs::remove_file(out.join("facts.json"));
     // Every bundle but the block tables, which travel as one file, without the spaces between.
     for dir in ["", "biome_parameters", "blocks"] {
         fs::create_dir_all(out.join("worldgen").join(dir)).map_err(e("worldgen"))?;
@@ -48,7 +56,6 @@ pub fn make(prepared: &Path, out: &Path, tints: &Tints) -> Result<(), String> {
             }
         }
     }
-    let registry = registry(prepared)?;
     fs::write(out.join("worldgen/blocks/tables.bin"), horizon_world::worldgen::tables_to_travel(&bundle.join("blocks"), registry).map_err(e("tables.bin"))?).map_err(e("tables.bin"))?;
     // The buildings, in one file too: they are read one by one as they are needed.
     let stage = std::env::temp_dir().join(format!("horizon-vita-land-{}", std::process::id()));

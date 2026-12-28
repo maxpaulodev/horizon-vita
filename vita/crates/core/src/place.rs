@@ -144,7 +144,7 @@ pub fn place(w: &dyn World, item: u16, h: &Hit, yaw: f32, sneaks: bool) -> Optio
 }
 
 fn on_soil(i: &Info) -> bool {
-    matches!(i.block.as_str(), "dirt" | "grass_block" | "podzol" | "mycelium" | "coarse_dirt" | "rooted_dirt" | "moss_block" | "pale_moss_block" | "mud" | "muddy_mangrove_roots" | "farmland")
+    matches!(i.block, "dirt" | "grass_block" | "podzol" | "mycelium" | "coarse_dirt" | "rooted_dirt" | "moss_block" | "pale_moss_block" | "mud" | "muddy_mangrove_roots" | "farmland")
 }
 /// Whether a block can stay, not looking at the other half of those that have two.
 fn stands_apart(w: &dyn World, p: At, id: u16) -> bool {
@@ -166,8 +166,8 @@ fn stands_apart(w: &dyn World, p: At, id: u16) -> bool {
         Kind::Plant | Kind::Sapling | Kind::Berry => on(&on_soil),
         Kind::Crop | Kind::Stem => on(&|u| u.kind == Kind::Farmland),
         Kind::Farmland => at(w, beside(p, 1)).is_none_or(|a| !a.1.solid()),
-        Kind::Cane => on(&|u| u.kind == Kind::Cane) || on(&|u| on_soil(u) || matches!(u.block.as_str(), "sand" | "red_sand")) && (2..6).any(|d| at(w, beside(beside(p, 0), d)).is_some_and(|n| n.1.fluid && !n.1.lava)),
-        Kind::Cactus => on(&|u| u.kind == Kind::Cactus || matches!(u.block.as_str(), "sand" | "red_sand")) && !(2..6).any(|d| at(w, beside(p, d)).is_some_and(|n| n.1.solid() || n.1.lava)),
+        Kind::Cane => on(&|u| u.kind == Kind::Cane) || on(&|u| on_soil(u) || matches!(u.block, "sand" | "red_sand")) && (2..6).any(|d| at(w, beside(beside(p, 0), d)).is_some_and(|n| n.1.fluid && !n.1.lava)),
+        Kind::Cactus => on(&|u| u.kind == Kind::Cactus || matches!(u.block, "sand" | "red_sand")) && !(2..6).any(|d| at(w, beside(p, d)).is_some_and(|n| n.1.solid() || n.1.lava)),
         Kind::Carpet | Kind::Cake => on(&|u| !u.boxes.is_empty()),
         _ if i.block == "vine" => hung(w, p, id).is_some(),
         Kind::Fire => (0..6).any(|d| at(w, beside(p, d)).is_some_and(|n| burns(&n.1.block))) || on(&|u| u.solid()),
@@ -210,7 +210,7 @@ pub fn burns(block: &str) -> bool {
 pub fn join(w: &dyn World, p: At, id: u16) -> u16 {
     let b = w.blocks();
     let me = b.get(id);
-    let flat = |n: &Info| n.solid() && n.kind != Kind::Leaves && !matches!(n.block.as_str(), "pumpkin" | "carved_pumpkin" | "jack_o_lantern" | "melon" | "barrier");
+    let flat = |n: &Info| n.solid() && n.kind != Kind::Leaves && !matches!(n.block, "pumpkin" | "carved_pumpkin" | "jack_o_lantern" | "melon" | "barrier");
     let gate = |i: u16, d: usize| b.get(i).kind == Kind::Gate && facing(b, i).is_some_and(|f| f / 2 != d / 2);
     let reaches = |d: usize| {
         at(w, beside(p, d)).is_some_and(|(i, n)| match me.kind {
@@ -301,7 +301,7 @@ pub fn halves(w: &dyn World, p: At, id: u16) -> (At, Option<At>) {
 
 /// What using a tool on a block makes of it: paths, fields, stripped logs.
 pub fn worked(b: &Blocks, id: u16, tool: Tool) -> Option<u16> {
-    let n = b.get(id).block.as_str();
+    let n = b.get(id).block;
     match (tool, n) {
         (Tool::Hoe, "dirt" | "grass_block" | "dirt_path") => b.state("farmland[moisture=0]"),
         (Tool::Hoe, "coarse_dirt" | "rooted_dirt") => b.state("dirt"),
@@ -329,7 +329,7 @@ mod tests {
         for &(p, id) in &made {
             w.set(p[0], p[1], p[2], id);
         }
-        Some(made.into_iter().map(|(p, id)| (p, w.blocks.names[id as usize].clone())).collect())
+        Some(made.into_iter().map(|(p, id)| (p, w.blocks.names[id as usize].to_string())).collect())
     }
     const TOP: [f64; 3] = [0.5, 64.0, 0.5];
     #[test]
@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn two_chests_side_by_side_become_one_and_part_again() {
         let mut w = Field::new();
-        let name = |w: &Field, p: At| w.blocks.names[crate::blocks::World::block(w, p[0], p[1], p[2]).unwrap() as usize].clone();
+        let name = |w: &Field, p: At| w.blocks.names[crate::blocks::World::block(w, p[0], p[1], p[2]).unwrap() as usize].to_string();
         // Someone who looks south puts them down facing north: its right is the east.
         let (a, b, c) = ([0, 64, 0], [1, 64, 0], [2, 64, 0]);
         put(&mut w, "chest", hit([0, 63, 0], 1, TOP), 0.0).unwrap();
@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(name(&w, c), "chest[facing=north,type=single]");
         w.set(1, 64, 0, 0);
         let alone = join(&w, a, id(&w, a));
-        assert_eq!(w.blocks.names[alone as usize], "chest[facing=north,type=single]");
+        assert_eq!(&*w.blocks.names[alone as usize], "chest[facing=north,type=single]");
     }
     #[test]
     fn a_door_is_two_blocks_and_a_pair_opens_apart() {
@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(s[0].1, "oak_stairs[facing=east,half=bottom,shape=outer_left]");
         w.put([3, 64, 5], "oak_stairs[facing=south,half=bottom,shape=straight]");
         w.set(5, 64, 5, 0);
-        assert_eq!(w.blocks.names[join(&w, [4, 64, 5], w.id("oak_stairs[facing=east,half=bottom,shape=straight]")) as usize], "oak_stairs[facing=east,half=bottom,shape=inner_right]");
+        assert_eq!(&*w.blocks.names[join(&w, [4, 64, 5], w.id("oak_stairs[facing=east,half=bottom,shape=straight]")) as usize], "oak_stairs[facing=east,half=bottom,shape=inner_right]");
     }
     #[test]
     fn logs_lie_along_the_face_and_slabs_fill_up() {

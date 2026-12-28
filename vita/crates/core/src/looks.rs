@@ -29,7 +29,7 @@ pub fn wool(i: u8) -> Vec3 {
 }
 
 const PANDAS: [&str; 7] = ["normal", "lazy", "worried", "playful", "brown", "weak", "aggressive"];
-const TYPES: [&str; 7] = ["plains", "desert", "jungle", "savanna", "snow", "swamp", "taiga"];
+pub const TYPES: [&str; 7] = ["plains", "desert", "jungle", "savanna", "snow", "swamp", "taiga"];
 /// Villagers' trades; the first is none.
 pub const TRADES: [&str; 15] = ["none", "armorer", "butcher", "cartographer", "cleric", "farmer", "fisherman", "fletcher", "leatherworker", "librarian", "mason", "nitwit", "shepherd", "toolsmith", "weaponsmith"];
 /// Trades whose hat takes the place of whatever people of their region wear; a butcher's headband only of whole hats.
@@ -182,6 +182,11 @@ pub fn dress(m: &Mob, out: &mut Vec<Dress>) {
             out.push(Dress { model: on, skin: key(join!(name, "/type/", t)), color: white, bright: false, alpha: 255 });
             if trade != "none" {
                 out.push(Dress { model, skin: key(join!(name, "/profession/", trade)), color: white, bright: false, alpha: 255 });
+                // The badge at his belt tells how well he knows his trade.
+                if trade != "nitwit" && m.species == S::Villager {
+                    let badge = ["stone", "iron", "gold", "emerald", "diamond"][m.deals.as_ref().map_or(0, |d| d.level.clamp(1, 5) as usize - 1)];
+                    out.push(Dress { model, skin: key(join!("villager", "/profession_level/", badge)), color: white, bright: false, alpha: 255 });
+                }
             }
         }
         S::WanderingTrader => put!("wandering_trader#main", "wandering_trader/wandering_trader", white, false, 255),
@@ -368,7 +373,7 @@ pub const WARDROBE: &[(&str, &[&str])] = &[
     ("zombie_nautilus_coral#main", &["nautilus/zombie_nautilus_coral"]),
     ("bat#main", &["bat/bat"]),
     ("allay#main", &["allay/allay"]),
-    ("villager#main", &["villager/villager", "villager/type/plains", "villager/type/desert", "villager/type/jungle", "villager/type/savanna", "villager/type/snow", "villager/type/swamp", "villager/type/taiga", "villager/profession/armorer", "villager/profession/butcher", "villager/profession/cartographer", "villager/profession/cleric", "villager/profession/farmer", "villager/profession/fisherman", "villager/profession/fletcher", "villager/profession/leatherworker", "villager/profession/librarian", "villager/profession/mason", "villager/profession/nitwit", "villager/profession/shepherd", "villager/profession/toolsmith", "villager/profession/weaponsmith"]),
+    ("villager#main", &["villager/villager", "villager/profession_level/stone", "villager/profession_level/iron", "villager/profession_level/gold", "villager/profession_level/emerald", "villager/profession_level/diamond", "villager/type/plains", "villager/type/desert", "villager/type/jungle", "villager/type/savanna", "villager/type/snow", "villager/type/swamp", "villager/type/taiga", "villager/profession/armorer", "villager/profession/butcher", "villager/profession/cartographer", "villager/profession/cleric", "villager/profession/farmer", "villager/profession/fisherman", "villager/profession/fletcher", "villager/profession/leatherworker", "villager/profession/librarian", "villager/profession/mason", "villager/profession/nitwit", "villager/profession/shepherd", "villager/profession/toolsmith", "villager/profession/weaponsmith"]),
     ("villager_no_hat#main", &["villager/type/plains", "villager/type/desert", "villager/type/jungle", "villager/type/savanna", "villager/type/snow", "villager/type/swamp", "villager/type/taiga"]),
     ("villager_baby#main", &["villager/villager_baby", "villager/baby/plains", "villager/baby/desert", "villager/baby/jungle", "villager/baby/savanna", "villager/baby/snow", "villager/baby/swamp", "villager/baby/taiga"]),
     ("zombie_villager#main", &["zombie_villager/zombie_villager", "zombie_villager/type/plains", "zombie_villager/type/desert", "zombie_villager/type/jungle", "zombie_villager/type/savanna", "zombie_villager/type/snow", "zombie_villager/type/swamp", "zombie_villager/type/taiga", "zombie_villager/profession/armorer", "zombie_villager/profession/butcher", "zombie_villager/profession/cartographer", "zombie_villager/profession/cleric", "zombie_villager/profession/farmer", "zombie_villager/profession/fisherman", "zombie_villager/profession/fletcher", "zombie_villager/profession/leatherworker", "zombie_villager/profession/librarian", "zombie_villager/profession/mason", "zombie_villager/profession/nitwit", "zombie_villager/profession/shepherd", "zombie_villager/profession/toolsmith", "zombie_villager/profession/weaponsmith"]),

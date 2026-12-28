@@ -14,5 +14,6 @@ horizon-vita-ogg = { path = "../ogg" }
 horizon-core = { path = "../../../crates/horizon-core" }
 horizon-world = { path = "../../../crates/horizon-world" }
 horizon-assets = { path = "../../../crates/horizon-assets" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 png = "0.18"

@@ -1,5 +1,5 @@
 //! What lies over the world: the bar, hearts, the bag, the menu and the numbers.
-use crate::app::{App, Entry, HINT, MENU, SCENES, Screen};
+use crate::app::{App, Entry, GRAPHICS, HINT, MENU, SCENES, Screen};
 use crate::render::{HEIGHT, Renderer, Sheet, Stats, WIDTH};
 use horizon_vita_core::art::{self, Picture};
 use horizon_vita_core::blocks::Blocks;
@@ -33,7 +33,10 @@ pub fn width(text: &str, scale: f32) -> f32 {
 }
 
 pub fn title(blocks: &Blocks, item: u16) -> String {
-    let name = items::name(blocks, item);
+    spelled(&items::name(blocks, item))
+}
+/// `iron_ingot` as Iron Ingot.
+pub fn spelled(name: &str) -> String {
     let words = name.split('_').map(|w| w[..w.len().min(1)].to_uppercase() + w.get(1..).unwrap_or(""));
     words.collect::<Vec<_>>().join(" ")
 }
@@ -174,7 +177,7 @@ pub fn draw(app: &mut App, s: &Stats) {
             r.rect(cx - w / 2.0, cy - h / 2.0, w, h, c);
         }
     }
-    if !matches!(app.screen, Screen::Menu(_) | Screen::Help | Screen::Report) {
+    if !matches!(app.screen, Screen::Menu(_) | Screen::Graphics(_) | Screen::Help | Screen::Report) {
         let (left, top, wide) = bar();
         let own = pack().is_none();
         if own {
@@ -268,13 +271,14 @@ pub fn draw(app: &mut App, s: &Stats) {
         }
         Screen::Catalog(c) => c.draw(r, blocks, models),
         Screen::Window(_) => {}
-        Screen::Menu(at) => {
+        Screen::Menu(at) | Screen::Graphics(at) => {
+            let first = matches!(app.screen, Screen::Menu(_));
             r.rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, [0, 0, 0, 110]);
             r.rect(230.0, 56.0, 500.0, 432.0, PANEL);
-            r.text(256.0, 74.0, 3.0, "Horizon Vita", YELLOW);
+            r.text(256.0, 74.0, 3.0, if first { "Horizon Vita" } else { "Graphics" }, YELLOW);
             r.text(620.0, 82.0, 1.5, concat!("V", env!("CARGO_PKG_VERSION")), GREY);
             let on = |b: bool| if b { "On" } else { "Off" }.to_string();
-            for (i, e) in MENU.iter().enumerate() {
+            for (i, e) in if first { &MENU[..] } else { &GRAPHICS[..] }.iter().enumerate() {
                 let y = 116.0 + i as f32 * 26.4;
                 if i == *at {
                     r.rect(244.0, y - 5.0, 472.0, 25.0, [80, 88, 116, 255]);
@@ -292,6 +296,12 @@ pub fn draw(app: &mut App, s: &Stats) {
                     Entry::Music => ("Music", if app.music == 0 { "Off".into() } else { format!("{}", app.music) }),
                     Entry::Numbers => ("Show FPS", on(app.numbers)),
                     Entry::Help => ("Controls", String::new()),
+                    Entry::Graphics => ("Graphics", String::new()),
+                    Entry::Moving => ("Moving fire, water, lava", on(app.moving)),
+                    Entry::Particles => ("Particles", ["Off", "Fewer", "All"][sim.dust as usize].into()),
+                    Entry::Bobbing => ("View bobbing", on(app.bobbing)),
+                    Entry::Plants => ("Grass and flowers", ["Near", "Half way", "Far"][app.plants as usize].into()),
+                    Entry::Back => ("Back", String::new()),
                     Entry::Bench => ("Benchmark, 1 to 2 minutes", String::new()),
                 };
                 r.text(256.0, y, 2.0, name, WHITE);

@@ -53,11 +53,14 @@ The jar is your own game's, `.minecraft/versions/<version>/<version>.jar`. Copy 
 
 - **Minecraft's land**, made by Horizon's generator, which follows the game's own seed for seed: hills, ores, caves, trees and buildings. The PC and the console use the same tables, so what one makes fits what the other made. Chests in them hold what the game's tables say.
 - **Building:** break and place blocks, with light, water, lava, falling sand and the terrain's mesh following at once. Doors, trapdoors, gates, beds, ladders, torches on walls, chests that join in pairs; fences, panes and walls join, stairs turn corners.
+- **The game's own rules for blocks**, as Horizon has them (`horizon-world`'s `level`): water in stairs, slabs and fences, redstone with dust, repeaters, comparators, pistons, observers, plates and lamps, dispensers, droppers and hoppers, what falls when its support goes, what grows, spreads, burns and melts, and the light each block gives. This needs `land` and `game.hvp`; without them simpler rules of this project's own hold.
 - **Two modes:** creative (every block and item in lists, flying) and survival.
 - **Moving** as the game does, by Horizon's port of its code: running, sneaking along edges, swimming, currents, ladders, ice, honey, cobwebs and slime.
 - **Survival** with the game's own data: mining times and the tool each block wants, drops, 1000 crafting recipes, furnace, blast furnace, smoker, stonecutter, hunger, armour, wear, blows that need time to gather, bow, bucket, fields and crops, bone meal, saplings that become trees, fire, TNT, sleep, experience. Beside the crafting grid is a list of all that can be made of what one has.
 - **Seventy mobs:** all that Minecraft's Overworld has by itself, with your own game's shapes, coats, motions, voices and loot, from pigs and foxes to guardians, the warden and the villagers. Each has the goals of its original, with their order, ranges and odds: they find their way on land, in water and in the air, breed, hunt in packs, shoot, cast spells, carry blocks off, make honey, and some can be tamed. Villagers have a bed, a workplace and hours for work, for the bell and for sleep; farmers sow and reap; a sulfur cube with a block inside is a ball. Without `game.hvp` there are eight, drawn by this project, one of them a creature of its own in the creeper's place.
 - **Each in its place:** who appears goes by the biome, the light, the ground and the building, as in the game: witches in their huts, guardians in monuments, villagers, golems and cats in villages, creakings at night in pale gardens. Spawners, trial spawners, bee nests and shriekers do their work; phantoms, traders and patrols come by themselves.
+- **Trade:** villagers and the wandering trader offer what the game's tables say, by trade, level and region. Prices follow demand and what they think of one; they learn, sell out, and restock at their work. Enchanted gear comes without its enchantment and costs the least it could; books, maps and tipped arrows are left out until there are such things.
+- **Particles:** 85 of the game's kinds with their pictures and motions, from the smoke of a torch to falling leaves, drips and fireflies. Fire, water, lava and all other textures that move do.
 - **Day and night** in twenty minutes, with sun, moon, stars and dusk. Rain, snow and thunder come and go.
 - **Saving:** changed blocks after three seconds, the player and mobs every fifteen, and both when the menu opens. Each world has its folder in `ux0:data/HorizonVita/saves`; delete it to start over.
 - **Sound:** the game's own, with its music, from your copy; without it some made from noise and tones.
@@ -79,7 +82,7 @@ The jar is your own game's, `.minecraft/versions/<version>/<version>.jar`. Copy 
 
 In a window: ✕ takes or puts all, □ half or one, △ sends it to the other side, ◯ closes; touch works too. Left of the slots are the recipes.
 
-The menu has the mode, a new survival with empty hands, render distance (2 to 8 chunks), time, mobs, brightness, sound, music and the benchmark: five scenes of a quarter of a minute each and one that makes new land for a whole one, vsync off, every frame saved to `ux0:data/HorizonVita/bench-r<chunks>.csv`. `log.txt` beside it holds the results and any error.
+The menu has the mode, a new survival with empty hands, time, mobs, sound, music, a page for graphics (render distance of 2 to 8 chunks, brightness, moving textures, particles, how far grass is drawn, view bobbing, fps) and the benchmark: five scenes of a quarter of a minute each and one that makes new land for a whole one, vsync off, every frame saved to `ux0:data/HorizonVita/bench-r<chunks>.csv`. `log.txt` beside it holds the results and any error.
 
 ## Build
 
@@ -119,7 +122,10 @@ cargo run --release -p horizon-vita -- world.hvw out.png --mobs --press r:0.5,ri
 - `game.hvp` is one sheet of pictures, the mobs' boxes and motions, and who lives where. The boxes and motions come from the tables of Horizon's preparation (`entity-models.json`, `mob-data.json`); faces with nothing on them are left out. `core/src/looks.rs` says who wears what, `anim.rs` how it moves, both after Horizon's `mobs/render.rs` and `mobs/anim.rs`.
 - The hand's place, swing and sway are Minecraft's own chain of moves (`core/src/hand.rs`), after Horizon's `first_person.rs`.
 - A changed block mends the light around it in place (`core/src/edit.rs`); the sections it touches go to the workers before anything else.
-- Mob behaviour is ported from Horizon's `horizon-client/src/mobs`: goal selector and goals (`core/src/mobs/goals`), path search on land, in water and in the air, move, look and body control, the physics of each way to move (`travel.rs`), and what only one kind does (`ways.rs`). Those the game gives a brain have theirs in `goals/minds.rs`, `deep.rs` and `village.rs`, activities as goals; `ball.rs` is the sulfur cube with a block inside. `sim/wild.rs` holds who appears where, and `Sites` finds the beds, bells and workplaces near villagers. There are up to 140 at a time, and monsters beyond that at night; past 56 blocks one with nobody in mind takes a turn in four. Water and lava are `horizon-world`'s `level/fluids.rs`, mining `horizon-items`' `mining.rs`. At most two paths are searched for in a tick.
+- Mob behaviour is ported from Horizon's `horizon-client/src/mobs`: goal selector and goals (`core/src/mobs/goals`), path search on land, in water and in the air, move, look and body control, the physics of each way to move (`travel.rs`), and what only one kind does (`ways.rs`). Those the game gives a brain have theirs in `goals/minds.rs`, `deep.rs` and `village.rs`, activities as goals; `ball.rs` is the sulfur cube with a block inside. `sim/wild.rs` holds who appears where, and `Sites` finds the beds, bells and workplaces near villagers. There are up to 140 at a time, and monsters beyond that at night; past 56 blocks one with nobody in mind takes a turn in four. Mining is `horizon-items`' `mining.rs`. At most two paths are searched for in a tick.
+- Blocks go by `horizon-world`'s `level`: `core/src/rules.rs` shows it this client's world, `core/src/sim/rule.rs` hands it clicks, neighbours and ticks and carries out what comes of them. A state's number is the game's own, so the registry's tables serve as they are. `core/tests/rules.rs` plays scenes with it, given `HORIZON_VITA_GAME`, a folder with `world.hvw`, `game.hvp` and `land`.
+- Particles are after Horizon's `horizon-client-render/src/particles.rs` (`core/src/specks.rs`), what throws them by itself after `animate_tick.rs` (`core/src/sim/hum.rs`).
+- Textures that move are written over in the atlas, those in sight only and straight into the GPU's memory: vitaGL's own way would copy all of it each time.
 - What blocks and items do goes by the player's own jar: `convert/src/facts.rs` reads hardness from the code that lists the blocks, and tags, recipes and loot tables from its data. `core/src/loot.rs`, `recipes.rs` and `window.rs` play by them; `place.rs` holds how blocks are put down and join.
 - The sides of grass blocks come in the greens of all biomes, a texture each: tinting a second layer would cost every hillside its speed.
 - A column knows its biomes, who its buildings came with, and the boxes of those buildings that have inhabitants of their own (`Column` in `core/src/format.rs`). Animals and villagers are put on a column once, when somebody first comes near; far from the player they are kept as they would be saved.
@@ -129,13 +135,13 @@ cargo run --release -p horizon-vita -- world.hvw out.png --mobs --press r:0.5,ri
 
 ## Where mobs still differ from the game
 
-- What the client does not have yet: riding and taming horses, trading, raids, hiding from the bell, leads, shields, jukeboxes, parrots on shoulders, what lightning turns into something else.
+- What the client does not have yet: riding and taming horses, raids, hiding from the bell, leads, shields, jukeboxes, parrots on shoulders, what lightning turns into something else.
 - Two searches for a way in a tick, for all of them together, and 192 places looked at in each; far ones think less often.
 - A warden is angry at the player and at one other at a time, and hears steps alone. A villager keeps count of food, seeds, wheat and bone meal, not of stacks. Dolphins know wrecks and ruins within twelve chunks.
 - Nobody wears armour or breaks doors: worlds here are new and on normal difficulty, where the game allows neither at first.
 
 ## Not there yet
 
-Riding, trading, raids, redstone, rails, signs, pots, enchanting, brewing, boats, lightning bolts, other dimensions. Items for these can be made or had, but do nothing. Without `game.hvp` there are no recipes. Imports cover the Overworld from y -64 to 319, without the mobs saved in it.
+Riding, raids, minecarts, boats, writing on signs, enchanting, brewing, anvils, crafters, banners' patterns, snow and copper golems, lightning bolts, other dimensions. Items for these can be made or had, but do nothing. Without `game.hvp` there are no recipes. Imports cover the Overworld from y -64 to 319, without the mobs saved in it.
 
 LGPL-3.0-or-later, as Horizon. Drawn with Rinnegatamante's [vitaGL](https://github.com/Rinnegatamante/vitaGL).

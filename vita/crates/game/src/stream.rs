@@ -60,6 +60,7 @@ struct Shared {
     wake: Condvar,
     header: Arc<Header>,
     models: Arc<Models>,
+    blocks: Arc<Blocks>,
     store: Option<Store>,
 }
 
@@ -70,6 +71,63 @@ enum Slot {
     /// Nowhere yet: it is being made.
     New,
     Ready(Arc<Column>),
+}
+
+/// The columns by where they are. Every block anyone looks at is found through this, so a column lies where its place
+/// says; only what is so far off that it would share another's cell goes to a table beside.
+struct Grid {
+    cells: Vec<Option<(At, Slot)>>,
+    rest: Map<Slot>,
+}
+const SIDE: i32 = 32;
+impl Default for Grid {
+    fn default() -> Self {
+        Self { cells: (0..SIDE * SIDE).map(|_| None).collect(), rest: Map::default() }
+    }
+}
+impl Grid {
+    #[inline]
+    fn cell(at: &At) -> usize {
+        ((at.1 & (SIDE - 1)) * SIDE + (at.0 & (SIDE - 1))) as usize
+    }
+    #[inline]
+    fn get(&self, at: &At) -> Option<&Slot> {
+        match &self.cells[Self::cell(at)] {
+            Some((p, s)) if p == at => Some(s),
+            _ if self.rest.is_empty() => None,
+            _ => self.rest.get(at),
+        }
+    }
+    fn get_mut(&mut self, at: &At) -> Option<&mut Slot> {
+        match &mut self.cells[Self::cell(at)] {
+            Some((p, s)) if p == at => Some(s),
+            _ => self.rest.get_mut(at),
+        }
+    }
+    fn insert(&mut self, at: At, slot: Slot) {
+        if let Some(s) = self.get_mut(&at) {
+            *s = slot;
+        } else {
+            match &mut self.cells[Self::cell(&at)] {
+                c @ None => *c = Some((at, slot)),
+                _ => _ = self.rest.insert(at, slot),
+            }
+        }
+    }
+    fn values(&self) -> impl Iterator<Item = &Slot> {
+        self.cells.iter().flatten().map(|c| &c.1).chain(self.rest.values())
+    }
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Slot> {
+        self.cells.iter_mut().flatten().map(|c| &mut c.1).chain(self.rest.values_mut())
+    }
+    fn retain(&mut self, keep: impl Fn(&At, &Slot) -> bool) {
+        for c in &mut self.cells {
+            if c.as_ref().is_some_and(|(at, s)| !keep(at, s)) {
+                *c = None;
+            }
+        }
+        self.rest.retain(|at, s| keep(at, s));
+    }
 }
 
 /// What an update brings for the renderer.
@@ -87,7 +145,7 @@ pub struct Stream {
     shared: Arc<Shared>,
     blocks: Arc<Blocks>,
     done: Receiver<Done>,
-    columns: Map<Slot>,
+    columns: Grid,
     /// Columns whose mesh was asked for, and whether it came.
     meshed: Map<bool>,
     /// Those of them that have only the faces for the view from afar.
@@ -128,7 +186,7 @@ const REST: u32 = 180;
 
 impl Stream {
     pub fn new(path: &str, header: Arc<Header>, models: Arc<Models>, blocks: Arc<Blocks>, store: Option<Store>, land: Option<Recipe>) -> std::io::Result<Self> {
-        let shared = Arc::new(Shared { jobs: Mutex::default(), wake: Condvar::new(), header, models, store });
+        let shared = Arc::new(Shared { jobs: Mutex::default(), wake: Condvar::new(), header, models, blocks: blocks.clone(), store });
         let (send, done) = channel();
         for i in 0..THREADS {
             let (shared, send, file) = (shared.clone(), send.clone(), File::open(path)?);
@@ -144,7 +202,7 @@ impl Stream {
             making,
             keep: true,
             done,
-            columns: Map::default(),
+            columns: Grid::default(),
             meshed: Map::default(),
             coarse: Set::default(),
             stale: Map::default(),
@@ -482,6 +540,13 @@ impl World for Stream {
         let c = self.column(p[0] >> 4, p[2] >> 4)?;
         c.built.iter().find(|b| (0..3).all(|i| (b.lo[i]..=b.hi[i]).contains(&p[i]))).map(|b| b.what.as_str())
     }
+    fn top(&self, x: i32, z: i32) -> Option<i32> {
+        let c = self.column(x >> 4, z >> 4)?;
+        Some((self.shared.header.min_section + c.sections.iter().rposition(Option::is_some).map_or(0, |i| i as i32 + 1)) * 16)
+    }
+    fn lively(&self, x: i32, z: i32) -> u64 {
+        self.column(x, z).map_or(0, |c| c.lively)
+    }
     fn treasure(&self, p: [i32; 3]) -> Option<[i32; 3]> {
         const FAR: i32 = 12;
         let c = [p[0] >> 4, p[2] >> 4];
@@ -562,7 +627,7 @@ fn work(shared: &Shared, send: &Sender<Done>, file: File) {
         };
         let h = &shared.header;
         let store = shared.store.as_ref();
-        let done = match job {
+        let mut done = match job {
             Job::Load(at) => Done::Load(at, match store.and_then(|s| s.load(at.0, at.1, h, &mut tables)) {
                 Some(mut c) => {
                     // The land's greens are the world file's to say: a new one may have others.
@@ -595,6 +660,9 @@ fn work(shared: &Shared, send: &Sender<Done>, file: File) {
             Job::Save(at, c, changed) => Done::Save(Some(at), store.map_or(Ok(()), |s| if changed { s.save(&c) } else { s.keep(&c) })),
             Job::Game(text) => Done::Save(None, store.map_or(Ok(()), |s| s.save_game(&text))),
         };
+        if let Done::Load(_, Ok(Some(c))) = &mut done {
+            c.enliven(&shared.blocks.lives);
+        }
         if send.send(done).is_err() {
             return;
         }

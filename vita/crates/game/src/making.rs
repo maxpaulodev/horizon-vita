@@ -6,6 +6,7 @@ use crate::stream::{At, Map, Set};
 use horizon_vita_core::blocks::Blocks;
 use horizon_vita_core::finish::Finisher;
 use horizon_vita_core::format::Column;
+use horizon_vita_core::rules::Rules;
 use horizon_vita_land::{Ground, Land, Maker, Source, tables};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -19,6 +20,8 @@ pub struct Recipe {
     pub seed: i64,
     pub blocks: Arc<Blocks>,
     pub optics: Vec<(u8, u8)>,
+    /// The rules of blocks, which are told what grows once the tables are read.
+    pub rules: Option<Arc<Rules>>,
 }
 
 type Nine = Box<[Ground; 9]>;
@@ -106,9 +109,12 @@ impl Making {
         std::thread::Builder::new().name("land 0".into()).stack_size(STACK).spawn(move || {
             crate::platform::pin_maker(0);
             let begin = Instant::now();
-            let open = Source::read(&recipe.tables).and_then(|source| {
+            let open = Source::read(&recipe.tables, recipe.rules.as_ref().map(|r| r.registry)).and_then(|source| {
                 let read = begin.elapsed().as_secs_f32();
                 let land = Land::new(&source, &recipe.blocks, &tables::tints(&recipe.tables)?, recipe.seed)?;
+                if let Some((rules, features)) = recipe.rules.as_ref().zip(source.features()) {
+                    rules.blocks.set_live_features(features);
+                }
                 crate::platform::log(&format!("land: tables read in {read:.1} s, ready after {:.1} s", begin.elapsed().as_secs_f32()));
                 Ok(Arc::new(land))
             });

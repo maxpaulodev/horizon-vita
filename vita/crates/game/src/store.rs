@@ -58,7 +58,7 @@ impl Store {
                 return Err(e);
             }
         }
-        let list = h.states.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("\n");
+        let list = h.states.iter().map(|s| &*s.name).collect::<Vec<_>>().join("\n");
         let table = hash(list.as_bytes());
         let file = folder.join(format!("blocks-{table:016x}.txt"));
         if read(&file).is_none() {
@@ -211,7 +211,7 @@ mod tests {
     use super::*;
     use horizon_vita_core::format::{Section, State};
     fn header(names: &[&str]) -> Header {
-        Header { sections: 2, size_x: 4, size_z: 4, states: names.iter().map(|n| State { name: n.to_string(), ..Default::default() }).collect(), ..Default::default() }
+        Header { sections: 2, size_x: 4, size_z: 4, states: names.iter().map(|n| State { name: (*n).into(), ..Default::default() }).collect(), ..Default::default() }
     }
     fn column() -> Column {
         let mut s = Section::new(3);

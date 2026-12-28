@@ -1,5 +1,5 @@
 //! Packs 16×16 textures into the atlas, each with its edge repeated around it.
-use horizon_vita_core::format::{CELL, GUTTER};
+use horizon_vita_core::format::{CELL, GUTTER, Moving};
 use std::collections::HashMap;
 
 pub type Texture = [[u8; 4]; 256];
@@ -8,6 +8,7 @@ pub type Texture = [[u8; 4]; 256];
 pub struct Atlas {
     names: HashMap<String, u16>,
     pub tiles: Vec<Texture>,
+    pub moving: Vec<Moving>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,6 +28,13 @@ impl Atlas {
         self.tiles.push(make());
         self.names.insert(name.into(), t);
         t
+    }
+    /// Lets a tile move: its pictures, their order with the ticks each is seen, and whether they melt together.
+    pub fn stir(&mut self, tile: u16, frames: &[Texture], steps: Vec<(u16, u16)>, blend: bool) {
+        // One byte tells how many there are.
+        if frames.len() > 1 && frames.len() < 256 && steps.len() < 256 && self.moving.len() < 255 {
+            self.moving.push(Moving { tile, blend, steps, frames: frames.iter().flatten().flatten().copied().collect() });
+        }
     }
     pub fn alpha(&self, tile: u16) -> Alpha {
         let t = &self.tiles[tile as usize];

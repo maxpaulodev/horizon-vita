@@ -2,7 +2,7 @@
 use crate::gl::*;
 use crate::stream::{At, Map};
 use horizon_vita_core::cull::{Culler, Frustum};
-use horizon_vita_core::format::Header;
+use horizon_vita_core::format::{CELL, FRAME, GUTTER, Header, Moving as Strip};
 use horizon_vita_core::math::{self, Vec3};
 use horizon_vita_core::mesh::{CUTOUT_GROUP, GROUPS, Links, MAX_QUADS, Mesh, PLANT_GROUP, TRANSLUCENT_GROUP, Vertex, origin};
 use horizon_vita_core::art::Picture;
@@ -34,6 +34,8 @@ struct Section {
     far: [u32; GROUPS + 1],
     /// The frame it was last looked for, where no sky shines.
     seen: u32,
+    /// Its textures that move.
+    moves: u64,
 }
 struct Meshed {
     sections: Vec<Option<Section>>,
@@ -46,9 +48,11 @@ struct Meshed {
 const KEEP: u32 = 900;
 const SWEEP: u32 = 128;
 /// Blocks from the eye beyond which plants and the like are left out.
-const PLANTS: f32 = 96.0;
+pub const PLANTS: [f32; 3] = [32.0, 64.0, 96.0];
 /// From here on neighbouring faces that look alike are drawn as one: a block is 8 pixels wide there.
 const JOINED: f32 = 48.0;
+/// How far from the eye textures are seen to move.
+const STIRS: f32 = 56.0;
 /// Columns around the eye whose dark sections are fetched before one turns to them.
 const NEAR: i32 = 4;
 
@@ -101,6 +105,8 @@ pub struct Scene {
     pub daylight: f32,
     /// How much the dark is lifted, 0 to 1.
     pub bright: f32,
+    /// How far grass and flowers are drawn.
+    pub plants: f32,
     /// In ticks, for the sun, the moon and the stars.
     pub time: f32,
     pub under_water: bool,
@@ -127,6 +133,11 @@ pub struct Renderer {
     models: Program,
     models_at: [i32; 3],
     atlas: u32,
+    atlas_size: usize,
+    /// The textures that move, what each shows, and which are in sight.
+    moves: Vec<Strip>,
+    shown: Vec<(usize, u32)>,
+    stirring: u64,
     font: u32,
     art: u32,
     /// One for each list of moving things and the sky. vitaGL keeps an attribute's place in a buffer in 16 bits, so
@@ -261,9 +272,32 @@ impl Renderer {
             glGenBuffers(1, &mut hud_buffer);
             glGenBuffers(6, moving_buffers.as_mut_ptr());
         }
-        Ok(Self { passes, hud, models, models_at, atlas, font, art, moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), late: Default::default(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), scout: Culler::default(), scouted: ([i32::MAX; 3], true), frame: 0, wanted: Vec::new(), min_section: h.min_section, sections: h.sections as i32 })
+        Ok(Self { passes, hud, models, models_at, atlas, atlas_size: h.atlas_size as usize, moves: h.moves.clone(), shown: vec![(0, 0); h.moves.len()], stirring: 0, font, art, moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), late: Default::default(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), scout: Culler::default(), scouted: ([i32::MAX; 3], true), frame: 0, wanted: Vec::new(), min_section: h.min_section, sections: h.sections as i32 })
     }
 
+    /// Lets what was in sight in the last frame, and moves, go on: fire, water, lanterns.
+    pub fn stir(&mut self, tick: u32) {
+        let mut px = [0; FRAME];
+        for (i, m) in self.moves.iter().enumerate() {
+            // Those that melt from one picture into the next do so in steps of two ticks.
+            let (step, into) = m.at(tick);
+            let now = (step, if m.blend { into & !1 } else { 0 });
+            if self.stirring >> i.min(63) & 1 == 0 || self.shown[i] == now {
+                continue;
+            }
+            self.shown[i] = now;
+            m.show(now, &mut px);
+            let across = self.atlas_size / CELL;
+            let at = [m.tile as usize % across * CELL, m.tile as usize / across * CELL];
+            // The cell with its edge repeated around it, then the smaller levels of just that.
+            let inner = |v: usize| (v as i32 - GUTTER as i32).clamp(0, 15) as usize;
+            let cell: Vec<u8> = (0..CELL * CELL).flat_map(|k| <[u8; 4]>::try_from(&px[(inner(k / CELL) * 16 + inner(k % CELL)) * 4..][..4]).unwrap_or_default()).collect();
+            for (level, px) in mips(&cell, CELL).iter().enumerate().take(MIPS) {
+                patch(self.atlas, self.atlas_size, level, at.map(|v| v >> level), CELL >> level, px);
+            }
+        }
+        self.stirring = 0;
+    }
     pub fn add(&mut self, at: At, meshes: Vec<Mesh>) {
         self.forget(at);
         let links = meshes.iter().map(|m| m.links).collect();
@@ -298,7 +332,7 @@ impl Renderer {
             c.held &= !bit;
             c.dark = c.dark & !bit | if mesh.dark { bit } else { 0 };
             self.scouted.1 = true;
-            let new = (!mesh.vertices.is_empty()).then(|| Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, far: mesh.far, seen: self.frame });
+            let new = (!mesh.vertices.is_empty()).then(|| Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, far: mesh.far, seen: self.frame, moves: mesh.moves });
             if let Some(old) = std::mem::replace(&mut c.sections[i], new) {
                 unsafe { glDeleteBuffers(1, &old.buffer) };
             }
@@ -325,7 +359,7 @@ impl Renderer {
             let Some((at, i, mesh)) = self.uploads.pop_front() else { return };
             sent += mesh.vertices.len() * size_of::<Vertex>();
             if let Some(c) = self.columns.get_mut(&at) {
-                let new = (!mesh.vertices.is_empty()).then(|| Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, far: mesh.far, seen: self.frame });
+                let new = (!mesh.vertices.is_empty()).then(|| Section { buffer: buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW), starts: mesh.starts, far: mesh.far, seen: self.frame, moves: mesh.moves });
                 if let Some(old) = std::mem::replace(&mut c.sections[i], new) {
                     unsafe { glDeleteBuffers(1, &old.buffer) };
                 }
@@ -500,13 +534,16 @@ impl Renderer {
                     let middle = horizon_vita_core::cull::corner([v.x, v.y, v.z], whole).map(|c| c + 8.0);
                     let far = math::dot(middle, middle);
                     let g = if far > JOINED * JOINED { &sec.far } else { &sec.starts };
+                    if far < STIRS * STIRS {
+                        self.stirring |= sec.moves;
+                    }
                     let (a, b) = match pass {
                         0 => (g[0], g[PLANT_GROUP]),
                         1 => {
                             // From high above, far grass is a few pixels of green on green, and dear: its holes keep
                             // the GPU from knowing early what is seen.
                             // Beyond that the haze has begun to take it anyway.
-                            let small = middle[1] < -28.0 && far > 72.0 * 72.0 || far > PLANTS * PLANTS;
+                            let small = middle[1] < -28.0 && far > 72.0 * 72.0 || far > s.plants * s.plants;
                             (g[if small { CUTOUT_GROUP } else { PLANT_GROUP }], g[TRANSLUCENT_GROUP])
                         }
                         _ => (g[TRANSLUCENT_GROUP], g[GROUPS]),

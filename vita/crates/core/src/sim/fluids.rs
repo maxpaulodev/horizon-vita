@@ -166,7 +166,7 @@ impl Sim {
         self.say("block.lava.extinguish", middle(p), 0.5, pitch);
         for _ in 0..8 {
             let at = [p[0] as f64 + self.random.double(), p[1] as f64 + 1.1, p[2] as f64 + self.random.double()];
-            self.speck(Speck::Smoke, at, [0.0, 0.04, 0.0], 16, 0.3);
+            self.puff(Bit::LargeSmoke, at, [0.0; 3]);
         }
     }
 }

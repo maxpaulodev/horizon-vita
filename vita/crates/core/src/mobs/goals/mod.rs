@@ -2,7 +2,7 @@
 //! the mobs themselves. Those that the game gives a `Brain` have goals of the same effect here. `own` has the lists and
 //! what only some want.
 use crate::math::Vec3;
-use super::{Dust, Event, Foe, Ill, Lying, Mob, Move, Prey, Seen, Shot, Species, Who, distance2, facing, flag, path, ways};
+use super::{Bit, Event, Foe, Ill, Lying, Mob, Move, Prey, Seen, Shot, Species, Who, distance2, facing, flag, path, ways};
 use crate::blocks::World;
 use crate::items::Thing;
 use path::Medium;
@@ -57,7 +57,7 @@ impl Cx<'_> {
         self.dark < 4
     }
     fn block(&self, p: [i32; 3]) -> &str {
-        self.w.info(p[0], p[1], p[2]).map_or("", |i| i.block.as_str())
+        self.w.info(p[0], p[1], p[2]).map_or("", |i| i.block)
     }
 }
 

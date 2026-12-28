@@ -597,7 +597,7 @@ pub fn far_first(out: &mut [Vertex]) {
 }
 
 /// A block's quads as a small thing around the origin of a frame.
-pub fn block(out: &mut Vec<Vertex>, quads: &[crate::format::Quad], uv: impl Fn(u16, [u8; 2]) -> [f32; 2], tint: [Vec3; 4], f: &Frame, light: Vec3) {
+pub fn block(out: &mut Vec<Vertex>, quads: &[crate::format::Laid], uv: impl Fn(u16, [u8; 2]) -> [f32; 2], tint: [Vec3; 4], f: &Frame, light: Vec3) {
     for q in quads {
         let bright = if q.dir < 6 && q.shade != 0 {
             let axis = [1, 1, 2, 2, 0, 0][q.dir as usize];
@@ -679,6 +679,23 @@ pub fn facing(at: Vec3, yaw: f32, pitch: f32, size: f32) -> [Vec3; 4] {
     let m = crate::math::view(yaw, pitch);
     let (r, u) = ([m[0], m[4], m[8]], [m[1], m[5], m[9]]);
     [(-0.5, 0.5), (-0.5, -0.5), (0.5, -0.5), (0.5, 0.5)].map(|(a, b): (f32, f32)| std::array::from_fn(|i| at[i] + (r[i] * a + u[i] * b) * size))
+}
+/// The same, turned about the line of sight.
+pub fn facing_turned(at: Vec3, yaw: f32, pitch: f32, size: f32, turn: f32) -> [Vec3; 4] {
+    if turn == 0.0 {
+        return facing(at, yaw, pitch, size);
+    }
+    let m = crate::math::view(yaw, pitch);
+    let (r, u) = ([m[0], m[4], m[8]], [m[1], m[5], m[9]]);
+    let (s, c) = turn.sin_cos();
+    [(-0.5, 0.5), (-0.5, -0.5), (0.5, -0.5), (0.5, 0.5)].map(|(a, b): (f32, f32)| {
+        let (a, b) = (a * c - b * s, a * s + b * c);
+        std::array::from_fn(|i| at[i] + (r[i] * a + u[i] * b) * size)
+    })
+}
+/// The corners of a flat square that lies `half` to each side of `at`.
+pub fn laid(at: Vec3, half: f32) -> [Vec3; 4] {
+    [(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0), (1.0, -1.0)].map(|(x, z)| [at[0] + x * half, at[1], at[2] + z * half])
 }
 /// A box with its net's paint on it.
 fn skinned(out: &mut Vec<Vertex>, f: &Frame, b: &Box, skin: [u16; 2], color: Vec3) {

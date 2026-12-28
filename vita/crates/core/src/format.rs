@@ -1,8 +1,12 @@
 //! `world.hvw`: a world prepared on a PC for the Vita. One file holds the atlas, the block models and the columns.
 //! Columns are LZ4 blocks found through an index, so the console reads one with a single seek.
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Mutex};
 
-pub const MAGIC: [u8; 4] = *b"HVW3";
+pub const MAGIC: [u8; 4] = *b"HVW4";
+/// Up to 0.7 each state had its own quads, and only those of the land were there.
+const OWN_QUADS: [u8; 4] = *b"HVW3";
 /// Up to 0.4 the atlas was written as it is.
 const RAW_ATLAS: [u8; 4] = *b"HVW2";
 /// Blocks along a section's edge.
@@ -15,18 +19,29 @@ pub const CELL: usize = 32;
 pub const GUTTER: usize = 8;
 
 /// The state hides whatever is behind it.
-pub const OPAQUE: u8 = 1;
+pub const OPAQUE: u16 = 1;
 /// Drawn with an alpha test.
-pub const CUTOUT: u8 = 2;
+pub const CUTOUT: u16 = 2;
 /// Blended, after everything else.
-pub const TRANSLUCENT: u8 = 4;
+pub const TRANSLUCENT: u16 = 4;
 /// A liquid. Its first six quads are the liquid's own faces, one per direction, fitted to its surface by the mesher;
 /// any others are a plant or block standing in it, drawn with an alpha test.
-pub const FLUID: u8 = 8;
+pub const FLUID: u16 = 8;
 /// Faces between two of the same group are not drawn (glass, leaves).
-pub const CULL_SAME: u8 = 16;
+pub const CULL_SAME: u16 = 16;
 /// Vines, litter and the like: seen from close by only.
-pub const SMALL: u8 = 32;
+pub const SMALL: u16 = 32;
+/// The state a block has unless something else is said.
+pub const USUAL: u16 = 64;
+/// With `FLUID`: a block or plant that stands in water, not the water itself.
+pub const SOAKED: u16 = 128;
+
+/// Something can be put in its place.
+pub const YIELDS: u16 = 256;
+/// Its block is an item by the same name.
+pub const GIVEN: u16 = 512;
+/// It grows, spreads or withers by itself.
+pub const LIVES: u16 = 1024;
 
 /// The tint of a block's side that has turf along its top: the green is in the texture, which there is one of for each
 /// of the file's `greens`, one after the other.
@@ -48,18 +63,59 @@ pub struct Quad {
     /// Whether the face is darkened by its direction.
     pub shade: u8,
 }
-impl Quad {
+/// A quad without its picture. Most of the hundred thousands there are look like one of a few thousand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct Face {
+    pub pos: [[i16; 3]; 4],
+    pub uv: [[u8; 2]; 4],
+    pub cull: u8,
+    pub dir: u8,
+    pub shade: u8,
+}
+/// A quad as states keep it.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Laid {
+    pub face: &'static Face,
+    pub tile: u16,
+    pub tint: u8,
+}
+impl std::fmt::Debug for Laid {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{:p} {} {}", self.face, self.tile, self.tint)
+    }
+}
+impl std::ops::Deref for Laid {
+    type Target = Face;
+    fn deref(&self) -> &Face {
+        self.face
+    }
+}
+impl Laid {
     /// Which of a place's colours the whole quad takes: white, grass, foliage or water.
     pub fn hue(&self) -> usize {
         (self.tint % TURF) as usize
     }
 }
+/// Every face there is once, for as long as the program runs.
+fn known(f: Face) -> &'static Face {
+    static ALL: Mutex<Option<HashSet<&'static Face>>> = Mutex::new(None);
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    all.get(&f).copied().unwrap_or_else(|| {
+        let f: &'static Face = Box::leak(Box::new(f));
+        all.insert(f);
+        f
+    })
+}
+pub fn lay(quads: impl IntoIterator<Item = Quad>) -> Arc<[Laid]> {
+    quads.into_iter().map(|q| Laid { face: known(Face { pos: q.pos, uv: q.uv, cull: q.cull, dir: q.dir, shade: q.shade }), tile: q.tile, tint: q.tint }).collect()
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     /// The block and its properties, as `oak_log[axis=y]`. Saved edits find their blocks again by it.
-    pub name: String,
-    pub flags: u8,
+    pub name: Arc<str>,
+    pub flags: u16,
     /// How much light the block takes away (15 = all) and gives.
     pub opacity: u8,
     pub glow: u8,
@@ -67,12 +123,15 @@ pub struct State {
     pub group: u16,
     /// The surface of a liquid in 1/32 block.
     pub fluid_height: u8,
-    pub quads: Vec<Quad>,
+    /// Shared by states that look alike, as the boxes are.
+    pub quads: Arc<[Laid]>,
     /// Collision boxes in 1/32 block: min x, y, z, max x, y, z.
-    pub boxes: Vec<[i16; 6]>,
+    pub boxes: Arc<[[i16; 6]]>,
+    /// What the pointer finds, where that is not the collision boxes.
+    pub outline: Arc<[[i16; 6]]>,
 }
 impl State {
-    pub fn is(&self, flag: u8) -> bool {
+    pub fn is(&self, flag: u16) -> bool {
         self.flags & flag != 0
     }
 }
@@ -93,6 +152,11 @@ pub const BIOMES: [&str; 68] = [
 ];
 pub fn biome(name: &str) -> u8 {
     BIOMES.iter().position(|b| *b == name).map_or(NOWHERE, |i| i as u8)
+}
+/// The game's full name of a biome.
+pub fn biome_name(n: u8) -> Option<&'static str> {
+    static FULL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    FULL.get_or_init(|| BIOMES.iter().map(|b| format!("minecraft:{b}")).collect()).get(n as usize).map(String::as_str)
 }
 /// What a column has where nobody has said what biome it is.
 pub const NOWHERE: u8 = 255;
@@ -149,6 +213,54 @@ pub struct Column {
     pub biomes: Option<Biomes>,
     pub dwellers: Vec<Dweller>,
     pub built: Vec<Built>,
+    /// Sections with blocks that grow or wither by themselves, a bit each; not in the file.
+    pub lively: u64,
+}
+impl Column {
+    /// Notes which sections have any of the `lives` states.
+    pub fn enliven(&mut self, lives: &[bool]) {
+        let any = |s: &Option<Section>| s.as_ref().is_some_and(|s| s.blocks.iter().any(|&b| lives[b as usize]));
+        self.lively = self.sections.iter().enumerate().fold(0, |bits, (i, s)| bits | (any(s) as u64) << i);
+    }
+}
+
+/// A texture that moves: fire, water, lanterns.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Moving {
+    pub tile: u16,
+    /// Whether one picture melts into the next.
+    pub blend: bool,
+    /// The pictures in their order, and how many ticks each is seen.
+    pub steps: Vec<(u16, u16)>,
+    /// 16×16 RGBA each.
+    pub frames: Vec<u8>,
+}
+/// Bytes of one picture.
+pub const FRAME: usize = 16 * 16 * 4;
+impl Moving {
+    /// Which step it is at, and how many ticks into it.
+    pub fn at(&self, tick: u32) -> (usize, u32) {
+        let round: u32 = self.steps.iter().map(|s| s.1 as u32).sum();
+        let mut left = tick % round.max(1);
+        for (i, s) in self.steps.iter().enumerate() {
+            if left < s.1 as u32 {
+                return (i, left);
+            }
+            left -= s.1 as u32;
+        }
+        (0, 0)
+    }
+    /// What it shows then, `out` being one picture.
+    pub fn show(&self, (step, into): (usize, u32), out: &mut [u8]) {
+        let frame = |i: usize| &self.frames[self.steps[i % self.steps.len()].0 as usize * FRAME..][..FRAME];
+        out.copy_from_slice(frame(step));
+        let long = self.steps[step].1 as u32;
+        if self.blend && into > 0 {
+            for (o, n) in out.iter_mut().zip(frame(step + 1)) {
+                *o = ((*o as u32 * (long - into) + *n as u32 * into) / long) as u8;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -171,6 +283,7 @@ pub struct Header {
     pub seed: Option<i64>,
     /// The colours that `TURF` textures come in, the most usual first.
     pub greens: Vec<[u8; 3]>,
+    pub moves: Vec<Moving>,
 }
 impl Column {
     /// The biome of a block, `min` being the lowest section. Those of caves count only where they are.
@@ -254,23 +367,49 @@ impl Header {
         self.spawn.iter().for_each(|&v| o.f32(v));
         o.f32(self.yaw);
         o.u32(self.atlas_size);
-        o.u32(self.states.len() as u32);
-        for s in &self.states {
-            o.text(&s.name);
-            o.u8(s.opacity << 4 | s.glow & 15);
-            o.u8(s.flags);
-            o.u8(s.fluid_height);
-            o.u16(s.group);
-            o.u16(s.quads.len() as u16);
-            o.u16(s.boxes.len() as u16);
-            for q in &s.quads {
-                q.pos.iter().flatten().for_each(|&v| o.u16(v as u16));
-                q.uv.iter().flatten().for_each(|&v| o.u8(v));
-                o.u16(q.tile);
-                [q.cull, q.dir, q.tint, q.shade].iter().for_each(|&v| o.u8(v));
-            }
-            s.boxes.iter().flatten().for_each(|&v| o.u16(v as u16));
+        // Lists of quads and of boxes once each, then the states by the numbers of theirs.
+        let mut t = Out(Vec::new());
+        let (mut quads, mut boxes) = (Lists::default(), Lists::default());
+        let of: Vec<[u32; 3]> = self.states.iter().map(|s| [quads.number(&s.quads), boxes.number(&s.boxes), boxes.number(&s.outline)]).collect();
+        let mut faces: HashMap<*const Face, (usize, &Face)> = HashMap::new();
+        for q in quads.0.iter().flat_map(|l| l.iter()) {
+            let next = faces.len();
+            faces.entry(q.face).or_insert((next, q.face));
         }
+        let mut list: Vec<(usize, &Face)> = faces.values().copied().collect();
+        list.sort_by_key(|f| f.0);
+        t.u32(list.len() as u32);
+        for (_, f) in list {
+            f.pos.iter().flatten().for_each(|&v| t.u16(v as u16));
+            f.uv.iter().flatten().for_each(|&v| t.u8(v));
+            [f.cull, f.dir, f.shade].iter().for_each(|&v| t.u8(v));
+        }
+        t.u32(quads.0.len() as u32);
+        for l in &quads.0 {
+            t.u16(l.len() as u16);
+            for q in l.iter() {
+                t.u16(faces[&(q.face as *const Face)].0 as u16);
+                t.u16(q.tile);
+                t.u8(q.tint);
+            }
+        }
+        t.u32(boxes.0.len() as u32);
+        for l in &boxes.0 {
+            t.u8(l.len() as u8);
+            l.iter().flatten().for_each(|&v| t.u16(v as u16));
+        }
+        t.u32(self.states.len() as u32);
+        for (s, of) in self.states.iter().zip(of) {
+            t.text(&s.name);
+            t.u8(s.opacity << 4 | s.glow & 15);
+            t.u16(s.flags);
+            t.u8(s.fluid_height);
+            t.u16(s.group);
+            of.iter().for_each(|&n| t.u32(n));
+        }
+        let states = lz4_flex::block::compress_prepend_size(&t.0);
+        o.u32(states.len() as u32);
+        o.0.extend(states);
         let atlas = lz4_flex::block::compress(&self.atlas);
         o.u32(atlas.len() as u32);
         o.0.extend(atlas);
@@ -283,9 +422,22 @@ impl Header {
         o.0.extend(self.seed.unwrap_or(0).to_le_bytes());
         o.u8(self.greens.len() as u8);
         o.0.extend(self.greens.iter().flatten());
+        let mut m = Out(Vec::new());
+        m.u8(self.moves.len() as u8);
+        for v in &self.moves {
+            m.u16(v.tile);
+            m.u8(v.blend as u8);
+            m.u8(v.steps.len() as u8);
+            v.steps.iter().for_each(|s| [s.0, s.1].iter().for_each(|&n| m.u16(n)));
+            m.u8((v.frames.len() / FRAME) as u8);
+            m.0.extend(&v.frames);
+        }
+        let moves = lz4_flex::block::compress_prepend_size(&m.0);
+        o.u32(moves.len() as u32);
+        o.0.extend(moves);
         o.0
     }
-    fn decode(bytes: &[u8], raw_atlas: bool) -> io::Result<Self> {
+    fn decode(bytes: &[u8], raw_atlas: bool, own_quads: bool) -> io::Result<Self> {
         let mut i = In(bytes);
         let mut h = Header {
             min_section: i.u32()? as i32,
@@ -302,37 +454,16 @@ impl Header {
         if h.sections == 0 || h.sections > 128 || h.atlas_size > 4096 || h.size_x > 4096 || h.size_z > 4096 {
             return Err(bad("sizes out of range"));
         }
-        let states = i.u32()?;
-        if states == 0 || states > u16::MAX as u32 + 1 {
-            return Err(bad("bad state count"));
-        }
-        for _ in 0..states {
-            let (name, optics) = (i.text()?, i.u8()?);
-            let mut s = State { name, opacity: optics >> 4, glow: optics & 15, flags: i.u8()?, fluid_height: i.u8()?, group: i.u16()?, ..Default::default() };
-            let (quads, boxes) = (i.u16()?, i.u16()?);
-            for _ in 0..quads {
-                let mut q = Quad::default();
-                for v in q.pos.iter_mut().flatten() {
-                    *v = i.u16()? as i16;
-                }
-                for v in q.uv.iter_mut().flatten() {
-                    *v = i.u8()?;
-                }
-                q.tile = i.u16()?;
-                (q.cull, q.dir, q.tint, q.shade) = (i.u8()?, i.u8()?, i.u8()?, i.u8()?);
-                if q.cull > 6 || q.dir > 6 || q.tint > TURF {
-                    return Err(bad("bad quad"));
-                }
-                s.quads.push(q);
+        if own_quads {
+            old_states(&mut i, &mut h.states)?;
+        } else {
+            let packed = i.u32()? as usize;
+            let packed = i.take(packed)?;
+            if packed.len() < 4 || u32::from_le_bytes(packed[..4].try_into().unwrap()) > 64 << 20 {
+                return Err(bad("states too large"));
             }
-            for _ in 0..boxes {
-                let mut b = [0; 6];
-                for v in &mut b {
-                    *v = i.u16()? as i16;
-                }
-                s.boxes.push(b);
-            }
-            h.states.push(s);
+            let raw = lz4_flex::block::decompress_size_prepended(packed).map_err(|_| bad("damaged states"))?;
+            h.states = states(&mut In(&raw))?;
         }
         let size = h.atlas_size as usize * h.atlas_size as usize * 4;
         h.atlas = if raw_atlas {
@@ -352,8 +483,120 @@ impl Header {
                 h.greens.push([i.u8()?, i.u8()?, i.u8()?]);
             }
         }
+        if !i.0.is_empty() {
+            let packed = i.u32()? as usize;
+            let packed = i.take(packed)?;
+            if packed.len() < 4 || u32::from_le_bytes(packed[..4].try_into().unwrap()) > 16 << 20 {
+                return Err(bad("moving textures too large"));
+            }
+            let raw = lz4_flex::block::decompress_size_prepended(packed).map_err(|_| bad("damaged moving textures"))?;
+            let mut i = In(&raw);
+            for _ in 0..i.u8()? {
+                let mut v = Moving { tile: i.u16()?, blend: i.u8()? != 0, ..Default::default() };
+                for _ in 0..i.u8()? {
+                    v.steps.push((i.u16()?, i.u16()?.max(1)));
+                }
+                let frames = i.u8()?;
+                v.frames = i.take(frames as usize * FRAME)?.to_vec();
+                if v.steps.is_empty() || v.steps.iter().any(|s| s.0 >= frames as u16) || v.tile as usize >= (h.atlas_size as usize / CELL).pow(2) {
+                    return Err(bad("damaged moving textures"));
+                }
+                h.moves.push(v);
+            }
+        }
         Ok(h)
     }
+}
+
+/// Equal lists once each, and the numbers they go by.
+struct Lists<T>(Vec<Arc<[T]>>, HashMap<Vec<u8>, u32>);
+impl<T> Default for Lists<T> {
+    fn default() -> Self {
+        Self(Vec::new(), HashMap::new())
+    }
+}
+impl<T: std::fmt::Debug> Lists<T> {
+    fn number(&mut self, l: &Arc<[T]>) -> u32 {
+        // What a list says is what it is.
+        let key = format!("{l:?}").into_bytes();
+        let next = self.0.len() as u32;
+        *self.1.entry(key).or_insert_with(|| {
+            self.0.push(l.clone());
+            next
+        })
+    }
+}
+fn quad(i: &mut In) -> io::Result<Quad> {
+    let mut q = Quad::default();
+    for v in q.pos.iter_mut().flatten() {
+        *v = i.u16()? as i16;
+    }
+    for v in q.uv.iter_mut().flatten() {
+        *v = i.u8()?;
+    }
+    q.tile = i.u16()?;
+    (q.cull, q.dir, q.tint, q.shade) = (i.u8()?, i.u8()?, i.u8()?, i.u8()?);
+    if q.cull > 6 || q.dir > 6 || q.tint > TURF { Err(bad("bad quad")) } else { Ok(q) }
+}
+fn six(i: &mut In) -> io::Result<[i16; 6]> {
+    let mut b = [0; 6];
+    for v in &mut b {
+        *v = i.u16()? as i16;
+    }
+    Ok(b)
+}
+fn states(i: &mut In) -> io::Result<Vec<State>> {
+    let mut faces: Vec<&'static Face> = Vec::new();
+    for _ in 0..i.u32()? {
+        let mut f = Face::default();
+        for v in f.pos.iter_mut().flatten() {
+            *v = i.u16()? as i16;
+        }
+        for v in f.uv.iter_mut().flatten() {
+            *v = i.u8()?;
+        }
+        (f.cull, f.dir, f.shade) = (i.u8()?, i.u8()?, i.u8()?);
+        if f.cull > 6 || f.dir > 6 {
+            return Err(bad("bad face"));
+        }
+        faces.push(known(f));
+    }
+    let one = |i: &mut In| -> io::Result<Laid> {
+        let (face, tile, tint) = (i.u16()?, i.u16()?, i.u8()?);
+        let face = faces.get(face as usize).filter(|_| tint <= TURF).ok_or_else(|| bad("bad quad"))?;
+        Ok(Laid { face, tile, tint })
+    };
+    let quads: Vec<Arc<[Laid]>> = (0..i.u32()?).map(|_| (0..i.u16()?).map(|_| one(i)).collect()).collect::<io::Result<_>>()?;
+    let boxes: Vec<Arc<[[i16; 6]]>> = (0..i.u32()?).map(|_| (0..i.u8()?).map(|_| six(i)).collect()).collect::<io::Result<_>>()?;
+    let count = i.u32()?;
+    if count == 0 || count > u16::MAX as u32 + 1 {
+        return Err(bad("bad state count"));
+    }
+    (0..count).map(|_| {
+        let (name, optics) = (i.text()?.into(), i.u8()?);
+        let (flags, fluid_height, group) = (i.u16()?, i.u8()?, i.u16()?);
+        let of = [i.u32()?, i.u32()?, i.u32()?].map(|n| n as usize);
+        let list = |n: usize| boxes.get(n).cloned().ok_or_else(|| bad("bad boxes"));
+        Ok(State { name, opacity: optics >> 4, glow: optics & 15, flags, fluid_height, group, quads: quads.get(of[0]).cloned().ok_or_else(|| bad("bad quads"))?, boxes: list(of[1])?, outline: list(of[2])? })
+    }).collect()
+}
+fn old_states(i: &mut In, out: &mut Vec<State>) -> io::Result<()> {
+    let count = i.u32()?;
+    if count == 0 || count > u16::MAX as u32 + 1 {
+        return Err(bad("bad state count"));
+    }
+    for _ in 0..count {
+        let (name, optics): (Arc<str>, u8) = (i.text()?.into(), i.u8()?);
+        let mut s = State { opacity: optics >> 4, glow: optics & 15, flags: i.u8()? as u16, fluid_height: i.u8()?, group: i.u16()?, ..Default::default() };
+        let (quads, boxes) = (i.u16()?, i.u16()?);
+        s.quads = lay((0..quads).map(|_| quad(i)).collect::<io::Result<Vec<_>>>()?);
+        s.boxes = (0..boxes).map(|_| six(i)).collect::<io::Result<_>>()?;
+        if s.is(FLUID) && !name.starts_with("water") && !name.starts_with("lava") && &*name != "bubble_column" {
+            s.flags |= SOAKED;
+        }
+        out.push(State { name, ..s });
+    }
+    Ok(())
 }
 
 /// Packs a column. Each section is absent, or a palette with one-byte or two-byte entries and its light.
@@ -496,7 +739,8 @@ pub fn read_header(file: &mut impl Read) -> io::Result<Header> {
         return Err(bad("made for Horizon Vita 0.1; prepare it again with this version's converter"));
     }
     let raw_atlas = start[..4] == RAW_ATLAS;
-    if start[..4] != MAGIC && !raw_atlas {
+    let own_quads = raw_atlas || start[..4] == OWN_QUADS;
+    if start[..4] != MAGIC && !own_quads {
         return Err(bad("not a Horizon Vita world"));
     }
     let len = u32::from_le_bytes(start[4..].try_into().unwrap()) as usize;
@@ -505,7 +749,7 @@ pub fn read_header(file: &mut impl Read) -> io::Result<Header> {
     }
     let mut bytes = vec![0; len];
     file.read_exact(&mut bytes)?;
-    Header::decode(&bytes, raw_atlas)
+    Header::decode(&bytes, raw_atlas, own_quads)
 }
 
 pub fn read_column(file: &mut (impl Read + Seek), h: &Header, x: i32, z: i32) -> io::Result<Option<Column>> {
@@ -535,14 +779,20 @@ mod tests {
         for (i, b) in wide.blocks.iter_mut().enumerate() {
             *b = (i % 300) as u16;
         }
-        let c = Column { x: -3, z: 5, sections: vec![Some(s), None, Some(wide)], tints: [[[1, 2, 3], [4, 5, 6], [7, 8, 9]]; 16], loot: vec![([-35, -9, 92], "chests/igloo".into())], biomes: Some(Biomes { top: [7; 16], deep: vec![[1, 2, 3, 4, 5, 6, 7, 8]; 3] }), dwellers: vec![Dweller { what: "villager:plains:farmer".into(), at: [-40, 12, 95] }], built: vec![Built { what: "swamp_hut".into(), lo: [-60, 3, 4], hi: [1, 2, 300] }] };
-        let state = State { name: "oak_log[axis=y]".into(), opacity: 15, glow: 3, flags: OPAQUE, group: 9, fluid_height: 28, quads: vec![Quad { cull: 6, tile: 4, ..Default::default() }], boxes: vec![[0, 0, 0, 32, 32, -1]] };
-        let h = Header { min_section: -4, sections: 3, min_x: -4, min_z: 4, size_x: 3, size_z: 2, atlas_size: 32, atlas: vec![7; 4096], states: vec![state; 300], seed: Some(-5), greens: vec![[1, 2, 3]], ..Default::default() };
+        let c = Column { x: -3, z: 5, sections: vec![Some(s), None, Some(wide)], tints: [[[1, 2, 3], [4, 5, 6], [7, 8, 9]]; 16], loot: vec![([-35, -9, 92], "chests/igloo".into())], biomes: Some(Biomes { top: [7; 16], deep: vec![[1, 2, 3, 4, 5, 6, 7, 8]; 3] }), dwellers: vec![Dweller { what: "villager:plains:farmer".into(), at: [-40, 12, 95] }], lively: 0, built: vec![Built { what: "swamp_hut".into(), lo: [-60, 3, 4], hi: [1, 2, 300] }] };
+        let state = State { name: "oak_log[axis=y]".into(), opacity: 15, glow: 3, flags: OPAQUE, group: 9, fluid_height: 28, quads: lay([Quad { cull: 6, tile: 4, ..Default::default() }]), boxes: vec![[0, 0, 0, 32, 32, -1]].into(), ..Default::default() };
+        let moving = Moving { tile: 0, blend: true, steps: vec![(1, 4), (0, 2)], frames: [[10; FRAME], [50; FRAME]].concat() };
+        let mut px = [0; FRAME];
+        for (tick, seen) in [(0, 50), (2, 30), (4, 10), (5, 30), (6, 50)] {
+            moving.show(moving.at(tick), &mut px);
+            assert_eq!(px, [seen; FRAME]);
+        }
+        let h = Header { min_section: -4, sections: 3, min_x: -4, min_z: 4, size_x: 3, size_z: 2, atlas_size: 32, atlas: vec![7; 4096], states: vec![state; 300], seed: Some(-5), greens: vec![[1, 2, 3]], moves: vec![moving], ..Default::default() };
         let mut file = io::Cursor::new(Vec::new());
         write(&mut file, h.clone(), std::slice::from_ref(&c)).unwrap();
         file.set_position(0);
         let r = read_header(&mut file).unwrap();
-        assert_eq!((r.min_section, r.atlas, r.states, r.seed, r.greens), (-4, h.atlas.clone(), h.states.clone(), Some(-5), vec![[1, 2, 3]]));
+        assert_eq!((r.min_section, r.atlas, r.states, r.seed, r.greens, r.moves), (-4, h.atlas.clone(), h.states.clone(), Some(-5), vec![[1, 2, 3]], h.moves.clone()));
         let h = Header { index: r.index, ..h };
         let b = read_column(&mut file, &h, -3, 5).unwrap().unwrap();
         assert_eq!((b.tints, &b.loot, &b.biomes, &b.dwellers, &b.built), (c.tints, &c.loot, &c.biomes, &c.dwellers, &c.built));
@@ -554,7 +804,7 @@ mod tests {
     }
     #[test]
     fn damage_is_an_error_not_a_crash() {
-        assert!(read_header(&mut &b"HVW3\x10\0\0\0abc"[..]).is_err());
+        assert!(read_header(&mut &b"HVW4\x10\0\0\0abc"[..]).is_err());
         assert!(decode_column(&[255; 40], 0, 0, 4, 1).is_err());
     }
 }

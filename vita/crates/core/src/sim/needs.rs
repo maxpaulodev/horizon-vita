@@ -190,11 +190,16 @@ impl Sim {
     }
     /// Closes the open window; what has no room falls to the ground.
     pub fn shut(&mut self) {
+        self.close_sales();
         if let Some(mut w) = self.window.take() {
             let at = self.eye();
             if let crate::window::Kind::Chest(p, _) = w.kind {
                 let pitch = 0.9 + self.random.float() * 0.1;
                 self.say("block.chest.close", middle(p), 0.5, pitch);
+            }
+            if let crate::window::Kind::Shelf(p, s @ (crate::window::Shelf::Box | crate::window::Shelf::Ender)) = w.kind {
+                let pitch = 0.9 + self.random.float() * 0.1;
+                self.say(if s == crate::window::Shelf::Box { "block.shulker_box.close" } else { "block.ender_chest.close" }, middle(p), 0.5, pitch);
             }
             w.close(&mut self.inventory).into_iter().for_each(|s| self.drop(s, at));
         }

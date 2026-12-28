@@ -1,8 +1,9 @@
 //! What the game knows of each block beyond its looks: hardness, tools, drops, sounds and how it behaves.
 //! Worked out from the names in the world file, so an imported world plays by the same rules as the demo.
-use crate::format::{FLUID, OPAQUE, State};
+use crate::format::{FLUID, GIVEN, LIVES, OPAQUE, SOAKED, State, USUAL, YIELDS};
 use crate::player::Feel;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Tool {
@@ -79,6 +80,7 @@ pub fn kind(n: &str) -> Kind {
         "smoker" => Kind::Furnace(2),
         "stonecutter" => Kind::Cutter,
         "chest" | "trapped_chest" | "barrel" => Kind::Chest,
+        n if n.ends_with("copper_chest") => Kind::Chest,
         "cake" => Kind::Cake,
         "tnt" => Kind::Tnt,
         "fire" | "soul_fire" => Kind::Fire,
@@ -125,7 +127,7 @@ pub enum Way {
 #[derive(Clone, Debug, Default)]
 pub struct Info {
     /// The name without its properties.
-    pub block: String,
+    pub block: &'static str,
     pub hardness: f32,
     pub tool: Tool,
     /// Drops nothing, and mines slowly, without its tool.
@@ -145,8 +147,9 @@ pub struct Info {
     pub glow: u8,
     pub feel: Feel,
     /// Collision boxes in blocks.
-    pub boxes: Vec<[f32; 6]>,
-    /// The box that is aimed at.
+    pub boxes: Arc<[[f32; 6]]>,
+    /// The boxes that are aimed at, and what holds all of them.
+    pub reach: Arc<[[f32; 6]]>,
     pub outline: [f32; 6],
     pub fluid: bool,
     pub lava: bool,
@@ -168,22 +171,31 @@ pub struct Info {
     pub site: Option<crate::mobs::goals::Site>,
 }
 
+/// A block's states, and the one it has unless something else is said.
+#[derive(Default)]
+struct Kin {
+    states: Vec<u16>,
+    usual: u16,
+}
+
 pub struct Blocks {
     pub info: Vec<Info>,
-    pub names: Vec<String>,
-    ids: HashMap<String, u16>,
-    by_block: HashMap<String, u16>,
+    pub names: Vec<Arc<str>>,
+    kin: HashMap<&'static str, Kin>,
+    by_block: HashMap<&'static str, u16>,
     /// The state each block is given out as, in the order of the world file.
     pub items: Vec<u16>,
     /// `Info::lives` of each state, close together: asked for hundreds of blocks a tick.
     pub lives: Vec<bool>,
     /// The state each is shown as when it is an item: some have a shape for that alone.
-    shows: Vec<u16>,
+    shows: HashMap<u16, u16>,
     /// Water by amount: `[0]` falling, 1..=7 flowing, 8 the source. 0 where the world file lacks them.
     pub water: [u16; 9],
     pub lava: [u16; 9],
     pub dirt: u16,
     pub grass: u16,
+    /// Whether the file has every state of the game, numbered as the game does.
+    pub whole: bool,
 }
 
 fn hardness(n: &str) -> (f32, Tool, bool, Material) {
@@ -268,28 +280,76 @@ pub fn split(name: &str) -> (&str, &str) {
     name.strip_suffix(']').and_then(|n| n.split_once('[')).unwrap_or((name, ""))
 }
 
+/// What a property is where a name does not have it.
+fn common(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "shape" => "straight",
+        "waterlogged" | "powered" | "snowy" | "occupied" | "in_wall" | "unstable" | "lit" | "persistent" | "extended" | "triggered" => "false",
+        "stage" => "0",
+        "type" => "single",
+        _ => return None,
+    })
+}
+fn pairs(properties: &str) -> impl Iterator<Item = (&str, &str)> {
+    properties.split(',').filter_map(|p| p.split_once('='))
+}
+fn among<'a>(properties: &'a str, key: &str) -> Option<&'a str> {
+    pairs(properties).find(|p| p.0 == key).map(|p| p.1)
+}
+
 impl Blocks {
     pub fn new(states: &[State]) -> Self {
-        let mut ids: HashMap<String, u16> = HashMap::new();
-        for (i, s) in states.iter().enumerate() {
-            ids.entry(plain(&s.name)).or_insert(i as u16);
-        }
         let facts: HashMap<&str, usize> = crate::pack::pack().map(|p| p.facts.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect()).unwrap_or_default();
-        let mut info: Vec<Info> = states.iter().map(|s| Info::new(s, &facts)).collect();
+        let whole = states.iter().any(|s| s.flags & USUAL != 0);
+        // Block names live as long as the program: there are few, and everything asks for them.
+        let mut kin: HashMap<&'static str, Kin> = HashMap::new();
+        // Lists of boxes are shared as in the file.
+        let mut shapes: HashMap<*const [i16; 6], Arc<[[f32; 6]]>> = HashMap::new();
+        let mut boxes = |l: &Arc<[[i16; 6]]>| -> Arc<[[f32; 6]]> {
+            if l.is_empty() {
+                return NONE.with(Arc::clone);
+            }
+            shapes.entry(l.as_ptr()).or_insert_with(|| l.iter().map(|b| b.map(|v| v as f32 / 32.0)).collect()).clone()
+        };
+        let mut info: Vec<Info> = Vec::with_capacity(states.len());
+        for (i, s) in states.iter().enumerate() {
+            let block = split(&s.name).0;
+            let k = match kin.get_mut(block) {
+                Some(k) => k,
+                None => kin.entry(Box::leak(block.to_string().into_boxed_str())).or_default(),
+            };
+            if k.states.is_empty() || s.flags & USUAL != 0 {
+                k.usual = i as u16;
+            }
+            // What is the same for all states of a block is worked out for its first.
+            let first = k.states.first().map(|&f| &info[f as usize]);
+            let new = match first {
+                Some(f) => f.clone(),
+                None => Info::block(kin.get_key_value(block).map_or("", |k| k.0), s, &facts),
+            };
+            kin.get_mut(block).expect("just put there").states.push(i as u16);
+            info.push(new.state(s, whole, boxes(&s.boxes), boxes(&s.outline)));
+        }
         info[0] = Info { gives_way: true, hardness: -1.0, ..Default::default() };
         // One state of each block is the item: the most ordinary one there is.
-        let mut best: HashMap<&str, (i32, u16)> = HashMap::new();
+        let mut best: HashMap<&'static str, (i32, u16)> = HashMap::new();
         for (i, s) in states.iter().enumerate().skip(1) {
             let (block, properties) = split(&s.name);
-            if block.starts_with(ITEM) {
+            if block.starts_with(ITEM) || block.is_empty() {
+                continue;
+            }
+            if whole {
+                if s.flags & (USUAL | GIVEN) == USUAL | GIVEN {
+                    best.insert(info[i].block, (0, i as u16));
+                }
                 continue;
             }
             let half = ["piston_head", "_head", "_skull", "_banner"].iter().any(|e| block.ends_with(e)) || (block.contains("wall_") && !block.ends_with("_wall")) || matches!(info[i].kind, Kind::Crop | Kind::Stem | Kind::Berry | Kind::Fire) || matches!(block, "tall_seagrass" | "kelp_plant" | "piston_head");
-            if info[i].fluid || half || s.quads.is_empty() || block.is_empty() {
+            if info[i].fluid || half || s.quads.is_empty() {
                 continue;
             }
             let score = ["axis=y", "type=bottom", "facing=north", "half=bottom", "shape=straight", "waterlogged=false", "distance=7", "snowy=false", "lit=true", "half=lower", "hinge=left", "open=false", "part=head", "age=0", "north=false", "east=false", "south=false", "west=false", "up=true", "north=none", "east=none", "south=none", "west=none", "hanging=false", "layers=1", "bites=0", "moisture=0"].iter().filter(|p| properties.contains(*p)).count() as i32;
-            let e = best.entry(block).or_insert((score, i as u16));
+            let e = best.entry(info[i].block).or_insert((score, i as u16));
             if score > e.0 {
                 *e = (score, i as u16);
             }
@@ -297,30 +357,49 @@ impl Blocks {
         let mut items: Vec<u16> = best.values().map(|b| b.1).collect();
         items.sort_unstable();
         for i in &mut info {
-            i.loot = loot(&i.block).and_then(|l| best.get(l).or_else(|| best.get(i.block.as_str()))).map_or(0, |b| b.1);
+            i.loot = loot(i.block).and_then(|l| best.get(l).or_else(|| best.get(i.block))).map_or(0, |b| b.1);
         }
-        let find = |n: &str| ids.get(&plain(n)).copied();
-        let fluid = |name: &str| std::array::from_fn(|i| find(&format!("{name}[level={}]", if i == 0 { 8 } else { 8 - i })).unwrap_or(0));
-        let (water, lava) = (fluid("water"), fluid("lava"));
+        let shows = states.iter().enumerate().filter_map(|(i, s)| Some((best.get(split(&s.name).0.strip_prefix(ITEM)?)?.1, i as u16))).collect();
+        let lives = info.iter().map(|i| i.lives).collect();
         let named = |n: &str| best.get(n).map_or(0, |b| b.1);
         let (dirt, grass) = (named("dirt"), named("grass_block"));
-        let shows = (0..info.len()).map(|i| ids.get(&format!("{ITEM}{}", info[i].block)).copied().unwrap_or(i as u16)).collect();
-        let lives = info.iter().map(|i| i.lives).collect();
-        Self { shows, lives, info, names: states.iter().map(|s| s.name.clone()).collect(), ids, by_block: best.iter().map(|b| (b.0.to_string(), b.1.1)).collect(), items, water, lava, dirt, grass }
+        let by_block = best.iter().map(|b| (*b.0, b.1.1)).collect();
+        let mut all = Self { shows, lives, info, names: states.iter().map(|s| s.name.clone()).collect(), kin, by_block, items, water: [0; 9], lava: [0; 9], dirt, grass, whole };
+        for lava in [false, true] {
+            let name = if lava { "lava" } else { "water" };
+            let of = std::array::from_fn(|i| all.exactly(&format!("{name}[level={}]", if i == 0 { 8 } else { 8 - i })).unwrap_or(0));
+            if lava { all.lava = of } else { all.water = of }
+        }
+        all
     }
     pub fn get(&self, id: u16) -> &Info {
         &self.info[id as usize]
     }
     /// The state with this name, properties and all; the bare name of a block is its item.
     pub fn state(&self, name: &str) -> Option<u16> {
-        self.ids.get(&plain(name)).copied().or_else(|| self.item(name))
+        if !name.contains('[') && let Some(i) = self.item(name) {
+            return Some(i);
+        }
+        self.exactly(name).or_else(|| self.item(name))
     }
-    /// The very state, and none for it where the world file lacks it.
+    /// The very state, properties that are not named being as they usually are; none where the world file lacks it.
     pub fn exactly(&self, name: &str) -> Option<u16> {
-        self.ids.get(&plain(name)).copied()
+        let (block, properties) = split(name);
+        self.find(block, &mut pairs(properties))
+    }
+    fn find(&self, block: &str, wanted: &mut dyn Iterator<Item = (&str, &str)>) -> Option<u16> {
+        let kin = self.kin.get(block)?;
+        let usual = split(&self.names[kin.usual as usize]).1;
+        let wanted: Vec<(&str, &str)> = wanted.collect();
+        kin.states.iter().copied().find(|&i| {
+            let has = split(&self.names[i as usize]).1;
+            let named = |k: &str| wanted.iter().find(|w| w.0 == k).map(|w| w.1);
+            wanted.iter().all(|(k, v)| among(has, k).or_else(|| common(k)).is_none_or(|h| h == *v))
+                && pairs(has).all(|(k, v)| named(k).is_some() || common(k).filter(|_| !self.whole).or_else(|| among(usual, k)) == Some(v))
+        })
     }
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.names.iter().map(String::as_str)
+        self.names.iter().map(|n| &**n)
     }
     /// The item state of a block called `block`.
     pub fn item(&self, block: &str) -> Option<u16> {
@@ -328,19 +407,17 @@ impl Blocks {
     }
     /// A property of a state.
     pub fn property(&self, id: u16, key: &str) -> Option<&str> {
-        split(&self.names[id as usize]).1.split(',').find_map(|p| p.split_once('=').filter(|p| p.0 == key).map(|p| p.1))
+        among(split(&self.names[id as usize]).1, key)
     }
     /// The same block with other properties, where the world file has it.
     pub fn alter(&self, id: u16, changes: &[(&str, &str)]) -> Option<u16> {
         let (block, properties) = split(&self.names[id as usize]);
-        let mut all: std::collections::BTreeMap<&str, &str> = properties.split(',').filter_map(|p| p.split_once('=')).collect();
-        all.extend(changes.iter().copied());
-        let list: Vec<String> = all.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        self.state(&if list.is_empty() { block.to_string() } else { format!("{block}[{}]", list.join(",")) })
+        let kept = pairs(properties).filter(|p| changes.iter().all(|c| c.0 != p.0));
+        self.find(block, &mut kept.chain(changes.iter().copied())).or_else(|| self.item(block))
     }
     /// The state a block is shown as in the hand, on the ground and on the screen.
     pub fn shown(&self, item: u16) -> u16 {
-        self.shows[item as usize]
+        self.shows.get(&item).copied().unwrap_or(item)
     }
     /// What breaking a state gives, by the game's own table; `None` where there is none.
     pub fn loot(&self, id: u16, shears: bool, r: &mut crate::random::Random) -> Option<Vec<(String, u8)>> {
@@ -349,32 +426,32 @@ impl Blocks {
     }
 }
 
+thread_local! {
+    /// No boxes at all, which most states have.
+    static NONE: Arc<[[f32; 6]]> = Arc::from([]);
+}
+/// What holds all boxes, kept within the block.
+fn around(points: impl Iterator<Item = [f32; 3]>) -> [f32; 6] {
+    let mut out = [1.0f32, 1.0, 1.0, 0.0, 0.0, 0.0];
+    for p in points {
+        (0..3).for_each(|i| {
+            out[i] = out[i].min(p[i].clamp(0.0, 1.0));
+            out[i + 3] = out[i + 3].max(p[i].clamp(0.0, 1.0));
+        });
+    }
+    out
+}
+
 impl Info {
-    fn new(s: &State, facts: &HashMap<&str, usize>) -> Self {
-        let (block, properties) = split(&s.name);
-        let boxes: Vec<[f32; 6]> = s.boxes.iter().map(|b| b.map(|v| v as f32 / 32.0)).collect();
-        let mut outline = [1.0f32, 1.0, 1.0, 0.0, 0.0, 0.0];
-        let mut grow = |p: [f32; 3]| (0..3).for_each(|i| {
-            outline[i] = outline[i].min(p[i].clamp(0.0, 1.0));
-            outline[i + 3] = outline[i + 3].max(p[i].clamp(0.0, 1.0));
-        });
-        boxes.iter().for_each(|b| {
-            grow([b[0], b[1], b[2]]);
-            grow([b[3], b[4], b[5]]);
-        });
+    /// What all states of a block have in common.
+    fn block(block: &'static str, s: &State, facts: &HashMap<&str, usize>) -> Self {
         let fluid = s.flags & FLUID != 0;
-        let wet = fluid && s.quads.len() > 6;
-        if boxes.is_empty() {
-            s.quads[if wet { 6 } else { 0 }..].iter().flat_map(|q| q.pos).for_each(|p| grow(p.map(|v| v as f32 / 32.0)));
-        }
-        let level: u8 = properties.split(',').find_map(|p| p.strip_prefix("level=")).and_then(|l| l.parse().ok()).unwrap_or(0);
-        let plant = boxes.is_empty() && !fluid;
+        let plant = s.boxes.is_empty() && !fluid;
+        let kind = kind(block);
         let (mut hard, tool, needs_tool, mut material) = hardness(block);
         if plant {
             (hard, material) = (0.0, if block.contains("torch") || block.contains("rail") { Material::Wood } else { Material::Plant });
         }
-        let lava = block == "lava";
-        let kind = kind(block);
         // The game's own numbers, where its pack is there.
         let fact = crate::pack::pack().and_then(|p| Some((p, *facts.get(block)?)));
         let (mut tier, mut tool, mut needs_tool) = (0, if plant { Tool::None } else { tool }, needs_tool && !plant);
@@ -383,35 +460,55 @@ impl Info {
             (hard, needs_tool, tier) = (f.hardness, f.needs_tool, f.tier);
             tool = Tool::ALL.get(f.tool as usize).copied().unwrap_or_default();
         }
-        let tall = boxes.iter().any(|b| b[4] > 1.0);
         Self {
-            block: block.into(),
-            hardness: if fluid && !wet { -1.0 } else { hard },
+            block,
+            hardness: hard,
             tool,
             needs_tool,
             tier,
             kind,
             fact: fact.map(|f| f.1 as u16),
-            lives: matches!(kind, Kind::Crop | Kind::Stem | Kind::Berry | Kind::Farmland | Kind::Cane | Kind::Cactus | Kind::Sapling | Kind::Fire) || block == "grass_block",
-            climbs: matches!(block, "ladder" | "vine" | "twisting_vines" | "weeping_vines" | "scaffolding"),
+            climbs: matches!(block, "ladder" | "vine" | "twisting_vines" | "weeping_vines" | "twisting_vines_plant" | "weeping_vines_plant" | "cave_vines" | "cave_vines_plant" | "scaffolding"),
             material,
+            feel: feel(block),
+            lava: block == "lava",
+            rests: plant && (kind != Kind::Plain || FLOOR.iter().any(|f| block.contains(f)) && !block.contains("wall")) || matches!(block, "snow" | "vine") || matches!(kind, Kind::Door | Kind::Bed | Kind::Ladder | Kind::Lantern | Kind::Carpet | Kind::Cactus | Kind::Farmland | Kind::Cake),
+            drops_down: matches!(block, "sand" | "red_sand" | "gravel") || block.ends_with("concrete_powder"),
+            ..Default::default()
+        }
+    }
+    /// And what this one has besides.
+    fn state(self, s: &State, whole: bool, boxes: Arc<[[f32; 6]]>, reach: Arc<[[f32; 6]]>) -> Self {
+        let (block, properties) = split(&s.name);
+        let (fluid, wet) = (s.flags & FLUID != 0, s.flags & SOAKED != 0);
+        let reach = if reach.is_empty() { boxes.clone() } else { reach };
+        let outline = if !reach.is_empty() {
+            around(reach.iter().flat_map(|b| [[b[0], b[1], b[2]], [b[3], b[4], b[5]]]))
+        } else {
+            around(s.quads[if wet { 6.min(s.quads.len()) } else { 0 }..].iter().flat_map(|q| q.pos).map(|p| p.map(|v| v as f32 / 32.0)))
+        };
+        let level: u8 = among(properties, "level").and_then(|l| l.parse().ok()).unwrap_or(0);
+        let level = if matches!(block, "water" | "lava") { level } else { 0 };
+        let tall = boxes.iter().any(|b| b[4] > 1.0);
+        let old_lives = matches!(self.kind, Kind::Crop | Kind::Stem | Kind::Berry | Kind::Farmland | Kind::Cane | Kind::Cactus | Kind::Sapling | Kind::Fire) || block == "grass_block";
+        let old_gives_way = fluid && !wet || matches!(block, "short_grass" | "tall_grass" | "fern" | "large_fern" | "vine" | "dead_bush" | "short_dry_grass" | "tall_dry_grass" | "bush" | "fire" | "soul_fire") || &*s.name == "snow[layers=1]";
+        Self {
+            hardness: if fluid && !wet { -1.0 } else { self.hardness },
+            lives: if whole { s.flags & LIVES != 0 } else { old_lives },
             opaque: s.flags & OPAQUE != 0,
             opacity: s.opacity,
             glow: s.glow,
             outline,
-            feel: feel(block),
+            reach,
             fluid,
-            lava,
             wet,
             amount: if !fluid { 0 } else if level == 0 || level >= 8 { 8 } else { 8 - level },
             falling: fluid && level >= 8,
-            gives_way: fluid && !wet || matches!(block, "short_grass" | "tall_grass" | "fern" | "large_fern" | "vine" | "dead_bush" | "short_dry_grass" | "tall_dry_grass" | "bush" | "fire" | "soul_fire") || s.name == "snow[layers=1]",
-            rests: plant && (kind != Kind::Plain || FLOOR.iter().any(|f| block.contains(f)) && !block.contains("wall")) || matches!(block, "snow" | "vine") || matches!(kind, Kind::Door | Kind::Bed | Kind::Ladder | Kind::Lantern | Kind::Carpet | Kind::Cactus | Kind::Farmland | Kind::Cake),
-            drops_down: matches!(block, "sand" | "red_sand" | "gravel") || block.ends_with("concrete_powder"),
-            way: if matches!(kind, Kind::Door | Kind::Gate) && properties.contains("open=true") { Way::Open } else if kind == Kind::Cactus || kind == Kind::Fire { Way::Blocked } else if fluid { if lava { Way::Lava } else { Way::Water } } else if tall { Way::Fence } else if boxes.is_empty() { Way::Open } else { Way::Blocked },
-            loot: 0,
+            gives_way: if whole { s.flags & YIELDS != 0 } else { old_gives_way },
+            way: if matches!(self.kind, Kind::Door | Kind::Gate) && properties.contains("open=true") { Way::Open } else if self.kind == Kind::Cactus || self.kind == Kind::Fire { Way::Blocked } else if fluid { if self.lava { Way::Lava } else { Way::Water } } else if tall { Way::Fence } else if boxes.is_empty() { Way::Open } else { Way::Blocked },
             site: crate::mobs::goals::Site::of(&s.name),
             boxes,
+            ..self
         }
     }
     /// Whether something small can stand on it, or hang from it.
@@ -454,6 +551,14 @@ pub trait World {
     fn built(&self, _p: [i32; 3]) -> Option<&str> {
         None
     }
+    /// The first height of a column above which there is nothing.
+    fn top(&self, x: i32, z: i32) -> Option<i32> {
+        self.block(x, self.heights().0, z).map(|_| self.heights().1)
+    }
+    /// Which sections of a column have something that grows or withers by itself, the lowest first, a bit each.
+    fn lively(&self, _x: i32, _z: i32) -> u64 {
+        !0
+    }
     /// The nearest wreck or ruin that a dolphin may lead to.
     fn treasure(&self, _p: [i32; 3]) -> Option<[i32; 3]> {
         None
@@ -479,7 +584,7 @@ pub trait Land: World {
     }
     /// The full name of a state, properties and all.
     fn name(&self, id: u16) -> String {
-        self.blocks().names[id as usize].clone()
+        self.blocks().names[id as usize].to_string()
     }
 }
 
@@ -580,7 +685,10 @@ pub fn point(w: &dyn World, from: [f64; 3], dir: [f64; 3], reach: f64, wet: bool
         }
         let meet = |o: &[f32; 6]| enter(from, dir, std::array::from_fn(|i| o[i].min(1.0) as f64 + at[i % 3] as f64));
         // Something in several parts can be looked through between them.
-        let near = if i.boxes.len() > 1 { i.boxes.iter().filter_map(meet).min_by(|a, b| a.0.total_cmp(&b.0)) } else { meet(&i.outline) };
+        // The water something stands in is there to be scooped up too.
+        let scoop = (wet && i.wet).then(|| meet(&[0.0, 0.0, 0.0, 1.0, 0.89, 1.0])).flatten();
+        let near = if i.reach.len() > 1 { i.reach.iter().filter_map(meet).min_by(|a, b| a.0.total_cmp(&b.0)) } else { meet(&i.outline) };
+        let near = near.into_iter().chain(scoop).min_by(|a, b| a.0.total_cmp(&b.0));
         let (distance, axis) = near.filter(|n| n.0 <= reach)?;
         let face = [[4, 5], [0, 1], [2, 3]][axis][(dir[axis] < 0.0) as usize];
         Some(Hit { at, face, distance, point: std::array::from_fn(|i| from[i] + dir[i] * distance) })
@@ -605,25 +713,25 @@ pub fn clear(w: &dyn World, a: [f64; 3], b: [f64; 3]) -> bool {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::format::{CUTOUT, TRANSLUCENT};
+    use crate::format::{CUTOUT, TRANSLUCENT, lay};
     use crate::mesh::box_quads;
 
     fn cube(name: &str) -> State {
-        State { name: name.into(), flags: OPAQUE, opacity: 15, boxes: vec![[0, 0, 0, 32, 32, 32]], quads: box_quads([0, 0, 0, 32, 32, 32], [0; 6], [0; 6]), ..Default::default() }
+        State { name: name.into(), flags: OPAQUE, opacity: 15, boxes: [[0, 0, 0, 32, 32, 32]].into(), quads: lay(box_quads([0, 0, 0, 32, 32, 32], [0; 6], [0; 6])), ..Default::default() }
     }
     pub fn states() -> Vec<State> {
         let mut all = vec![State::default(), cube("stone"), cube("dirt"), cube("grass_block"), cube("cobblestone"), cube("sand"), cube("bedrock"), cube("oak_log[axis=x]"), cube("oak_log[axis=y]"), cube("oak_log[axis=z]")];
-        all.push(State { name: "torch".into(), flags: CUTOUT, glow: 14, quads: box_quads([14, 0, 14, 18, 20, 18], [0; 6], [0; 6]), ..Default::default() });
-        all.push(State { name: "oak_slab[type=bottom]".into(), boxes: vec![[0, 0, 0, 32, 16, 32]], quads: box_quads([0, 0, 0, 32, 16, 32], [0; 6], [0; 6]), ..Default::default() });
+        all.push(State { name: "torch".into(), flags: CUTOUT, glow: 14, quads: lay(box_quads([14, 0, 14, 18, 20, 18], [0; 6], [0; 6])), ..Default::default() });
+        all.push(State { name: "oak_slab[type=bottom]".into(), boxes: [[0, 0, 0, 32, 16, 32]].into(), quads: lay(box_quads([0, 0, 0, 32, 16, 32], [0; 6], [0; 6])), ..Default::default() });
         for level in 0..9 {
-            all.push(State { name: format!("water[level={level}]"), flags: FLUID | TRANSLUCENT, opacity: 1, group: 99, quads: box_quads([0, 0, 0, 32, 32, 32], [0; 6], [0; 6]), ..Default::default() });
+            all.push(State { name: format!("water[level={level}]").into(), flags: FLUID | TRANSLUCENT, opacity: 1, group: 99, quads: lay(box_quads([0, 0, 0, 32, 32, 32], [0; 6], [0; 6])), ..Default::default() });
         }
         for level in 0..9 {
-            all.push(State { name: format!("lava[level={level}]"), flags: FLUID, opacity: 1, group: 98, glow: 15, quads: box_quads([0, 0, 0, 32, 32, 32], [0; 6], [0; 6]), ..Default::default() });
+            all.push(State { name: format!("lava[level={level}]").into(), flags: FLUID, opacity: 1, group: 98, glow: 15, quads: lay(box_quads([0, 0, 0, 32, 32, 32], [0; 6], [0; 6])), ..Default::default() });
         }
         all.extend(["white_wool", "oak_planks", "obsidian", "crafting_table", "oak_leaves", "tnt"].map(cube));
-        all.push(State { flags: CUTOUT, quads: box_quads([4, 0, 4, 28, 24, 28], [0; 6], [0; 6]), name: "oak_sapling".into(), ..Default::default() });
-        let part = |name: String, boxes: Vec<[i16; 6]>| State { name, quads: boxes.iter().flat_map(|&b| box_quads(b, [0; 6], [0; 6])).collect(), boxes, ..Default::default() };
+        all.push(State { flags: CUTOUT, quads: lay(box_quads([4, 0, 4, 28, 24, 28], [0; 6], [0; 6])), name: "oak_sapling".into(), ..Default::default() });
+        let part = |name: String, boxes: Vec<[i16; 6]>| State { name: name.into(), quads: lay(boxes.iter().flat_map(|&b| box_quads(b, [0; 6], [0; 6]))), boxes: boxes.into(), ..Default::default() };
         let sides = ["north", "south", "west", "east"];
         for f in sides {
             for (half, hinge, open) in [("lower", "left", "false"), ("lower", "left", "true"), ("upper", "left", "false"), ("upper", "left", "true"), ("lower", "right", "false"), ("lower", "right", "true"), ("upper", "right", "false"), ("upper", "right", "true")] {
@@ -635,7 +743,7 @@ pub mod tests {
                 all.push(part(format!("oak_stairs[facing={f},half=bottom,shape={shape}]"), vec![[0, 0, 0, 32, 16, 32]]));
             }
             for lit in ["false", "true"] {
-                all.push(State { name: format!("furnace[facing={f},lit={lit}]"), glow: if lit == "true" { 13 } else { 0 }, ..cube("") });
+                all.push(State { name: format!("furnace[facing={f},lit={lit}]").into(), glow: if lit == "true" { 13 } else { 0 }, ..cube("") });
             }
             for half in ["single", "left", "right"] {
                 all.push(part(format!("chest[facing={f},type={half}]"), vec![[2, 0, 2, 30, 28, 30]]));
@@ -658,7 +766,7 @@ pub mod tests {
             all.push(State { flags: CUTOUT, ..part(format!("vine[{f}=true]"), vec![]) });
         }
         // A chest under water: the water's own faces first.
-        all.push(State { flags: FLUID | TRANSLUCENT, group: 99, quads: [box_quads([0, 0, 0, 32, 32, 32], [0; 6], [0; 6]), box_quads([2, 0, 2, 30, 28, 30], [0; 6], [0; 6])].concat(), ..part("chest[facing=north,waterlogged=true]".into(), vec![[2, 0, 2, 30, 28, 30]]) });
+        all.push(State { flags: FLUID | TRANSLUCENT | SOAKED, group: 99, quads: lay([box_quads([0, 0, 0, 32, 32, 32], [0; 6], [0; 6]), box_quads([2, 0, 2, 30, 28, 30], [0; 6], [0; 6])].concat()), ..part("chest[facing=north,waterlogged=true]".into(), vec![[2, 0, 2, 30, 28, 30]]) });
         for p in ["head", "foot"] {
             all.push(part(format!("red_bed[facing=north,occupied=false,part={p}]"), vec![[0, 0, 0, 32, 18, 32]]));
         }

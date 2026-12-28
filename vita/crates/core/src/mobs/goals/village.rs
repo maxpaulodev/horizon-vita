@@ -240,9 +240,9 @@ impl Goal for Settle {
         self.to = Self::free(m, cx, |s| matches!(s, Site::Job(t) if trade == 0 || t == trade), |o| o.mark).and_then(|(p, s)| if let Site::Job(t) = s { Some((p, t)) } else { None });
         if self.to.is_none() {
             self.next += 80;
-            // It has never traded, so without a workplace it has no trade.
-            if m.age > 600 {
-                m.second = 0;
+            // One that has never traded has no trade without a workplace.
+            if m.age > 600 && m.deals.as_ref().is_none_or(|d| d.worth == 0 && d.level == 1) {
+                (m.second, m.deals) = (0, None);
             }
         }
         self.to.is_some_and(|(p, _)| manhattan(m, p) <= 2 || m.go_to(cx, middle(p), 1, 0.5))
@@ -254,7 +254,7 @@ impl Goal for Settle {
         let Some((p, trade)) = self.to else { return };
         if distance2(m.at, middle(p)) < 6.0 {
             if m.second != trade {
-                cx.events.push(Event::Dust { dust: Dust::Happy, at: [m.at[0], m.at[1] + 1.2, m.at[2]], spread: 0.6, count: 5 });
+                cx.events.push(Event::Dust { dust: Bit::Happy, at: [m.at[0], m.at[1] + 1.2, m.at[2]], spread: 0.6, count: 5 });
             }
             (m.mark, m.second, self.to) = (Some(p), trade, None);
             m.stop();
@@ -382,6 +382,10 @@ impl Routine {
                 s.worked = m.age;
                 m.look_at([p[0] as f64 + 0.5, p[1] as f64 + 0.5, p[2] as f64 + 0.5], 10.0, 40.0);
                 m.say(workplace(m.second).1, cx.events);
+                let age = m.age;
+                if let Some(d) = &mut m.deals {
+                    d.restock(age);
+                }
                 if farms {
                     compost(m, cx, p);
                 }
@@ -548,7 +552,7 @@ fn compost(m: &mut Mob, cx: &mut Cx, p: [i32; 3]) {
     }
     if level != old {
         cx.events.push(Event::Put { at: p, name: format!("composter[level={}]", if level == 7 { 8 } else { level }), loud: false });
-        cx.events.push(Event::Dust { dust: Dust::Happy, at: [p[0] as f64 + 0.5, p[1] as f64 + 1.0, p[2] as f64 + 0.5], spread: 0.3, count: 5 });
+        cx.events.push(Event::Dust { dust: Bit::Happy, at: [p[0] as f64 + 0.5, p[1] as f64 + 1.0, p[2] as f64 + 0.5], spread: 0.3, count: 5 });
         m.say("block.composter.fill_success", cx.events);
     }
 }
@@ -605,7 +609,7 @@ impl Goal for Routine {
                     } else if m.age >= self.until - 2 {
                         self.child(m, cx, &o);
                     } else if m.random.int(17) == 0 {
-                        cx.events.push(Event::Dust { dust: Dust::Heart, at: [m.at[0], m.at[1] + 1.6, m.at[2]], spread: 0.5, count: 2 });
+                        cx.events.push(Event::Dust { dust: Bit::Heart, at: [m.at[0], m.at[1] + 1.6, m.at[2]], spread: 0.5, count: 2 });
                     }
                 } else if o.species == Species::Villager && m.age - self.talked >= 1200 {
                     // `TradeWithVillager`: they gossip, and who has more than enough gives of it.
@@ -656,7 +660,7 @@ impl Goal for Routine {
                     let new = (age + 2 + m.random.int(4)).min(most);
                     let block = cx.block(q).to_string();
                     cx.events.push(Event::Put { at: q, name: format!("{block}[age={new}]"), loud: false });
-                    cx.events.push(Event::Dust { dust: Dust::Happy, at: middle(q), spread: 0.5, count: 8 });
+                    cx.events.push(Event::Dust { dust: Bit::Happy, at: middle(q), spread: 0.5, count: 8 });
                 }
             }
         }
@@ -669,11 +673,11 @@ impl Routine {
         m.count[0] -= 12;
         let bed = Settle::free(m, cx, |s| s == Site::Bed, |o| o.home).filter(|b| Some(b.0) != m.home);
         if bed.is_none() {
-            cx.events.push(Event::Dust { dust: Dust::Angry, at: [m.at[0], m.at[1] + 1.8, m.at[2]], spread: 0.4, count: 4 });
+            cx.events.push(Event::Dust { dust: Bit::Angry, at: [m.at[0], m.at[1] + 1.8, m.at[2]], spread: 0.4, count: 4 });
             return;
         }
         m.growth = REST;
-        cx.events.push(Event::Dust { dust: Dust::Heart, at: [m.at[0], m.at[1] + 1.6, m.at[2]], spread: 0.5, count: 3 });
+        cx.events.push(Event::Dust { dust: Bit::Heart, at: [m.at[0], m.at[1] + 1.6, m.at[2]], spread: 0.5, count: 3 });
         cx.events.push(Event::Baby { species: Species::Villager, at: m.at, color: 0, look: m.look, partner: o.id });
     }
 }

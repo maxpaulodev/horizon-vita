@@ -5,11 +5,13 @@ use crate::platform::Pad;
 use crate::render::{HEIGHT, Renderer, WIDTH};
 use horizon_vita_core::art::{self, Picture};
 use horizon_vita_core::blocks::{Blocks, Kind as Block, Tool};
+use horizon_vita_core::looks::TRADES;
+use horizon_vita_core::mobs::Species;
 use horizon_vita_core::items::{BAR, Stack, Thing, most};
 use horizon_vita_core::mesh::Models;
 use horizon_vita_core::pack::pack;
 use horizon_vita_core::sim::Sim;
-use horizon_vita_core::window::{Kind, Press, Slot, Window};
+use horizon_vita_core::window::{Kind, OFFERS, Press, Shelf, Slot, Window};
 
 const SLOT: f32 = 48.0;
 
@@ -51,7 +53,7 @@ fn tab(blocks: &Blocks, id: u16) -> usize {
         Block::Plant | Block::Tall | Block::Sapling | Block::Leaves | Block::Cane | Block::Cactus => 1,
         Block::Table | Block::Furnace(_) | Block::Cutter | Block::Chest | Block::Bed | Block::Torch | Block::Lantern | Block::Ladder | Block::Tnt | Block::Farmland => 2,
         Block::Cake => 4,
-        _ if i.boxes.is_empty() || i.block.ends_with("_ore") || i.block.ends_with("_log") || matches!(i.block.as_str(), "grass_block" | "dirt" | "coarse_dirt" | "rooted_dirt" | "podzol" | "mycelium" | "mud" | "sand" | "red_sand" | "gravel" | "clay" | "ice" | "packed_ice" | "blue_ice" | "snow_block" | "snow" | "melon" | "pumpkin" | "cobweb" | "netherrack" | "soul_sand" | "soul_soil" | "moss_block" | "bedrock") => 1,
+        _ if i.boxes.is_empty() || i.block.ends_with("_ore") || i.block.ends_with("_log") || matches!(i.block, "grass_block" | "dirt" | "coarse_dirt" | "rooted_dirt" | "podzol" | "mycelium" | "mud" | "sand" | "red_sand" | "gravel" | "clay" | "ice" | "packed_ice" | "blue_ice" | "snow_block" | "snow" | "melon" | "pumpkin" | "cobweb" | "netherrack" | "soul_sand" | "soul_soil" | "moss_block" | "bedrock") => 1,
         _ => 0,
     }
 }
@@ -188,8 +190,12 @@ fn scale(w: &Window) -> f32 {
 fn corner(w: &Window) -> [f32; 2] {
     let px = scale(w);
     let y = ((HEIGHT as f32 - w.high() as f32 * px) / 2.0).floor();
-    let free = WIDTH as f32 - 176.0 * px;
+    let free = WIDTH as f32 - w.wide() as f32 * px;
     [if book(w) { free - 24.0 } else { free / 2.0 }, y]
+}
+/// How large a slot is.
+fn reach(s: Slot) -> [f32; 2] {
+    if matches!(s, Slot::Offer(_)) { [86.0, 18.0] } else { [16.0; 2] }
 }
 /// Whether it has the list of recipes beside it.
 fn book(w: &Window) -> bool {
@@ -242,6 +248,12 @@ impl Hands {
             let to = (n as i32 + way[1] * 4).min(w.shapes.len() as i32 - 1) as usize;
             slots = w.slots();
             self.at = At::Slot(slots.iter().position(|s| s.0 == Slot::Shape(to)).unwrap_or(0));
+        } else if let At::Slot(i) = self.at
+            && let Some(&(Slot::Offer(n), _)) = slots.get(i)
+            && (way[1] > 0 && n + 1 == w.top + OFFERS && n + 1 < w.offers.len() || way[1] < 0 && n == w.top && n > 0)
+        {
+            w.top = (w.top as i32 + way[1]) as usize;
+            slots = w.slots();
         } else if way != [0, 0] {
             self.go(way, &slots, w.high());
         }
@@ -250,7 +262,7 @@ impl Hands {
             let c = corner(&w);
             let px = scale(&w);
             let at = [(x - c[0]) / px, (y - c[1]) / px];
-            if let Some(i) = slots.iter().position(|(_, p)| (0..2).all(|i| (-1.0..17.0).contains(&(at[i] - p[i] as f32)))) {
+            if let Some(i) = slots.iter().position(|(s, p)| (0..2).all(|i| (-1.0..reach(*s)[i] + 1.0).contains(&(at[i] - p[i] as f32)))) {
                 (self.at, press) = (At::Slot(i), Some(Press::Whole));
             } else if book(&w) && x < LIST[0] + ACROSS as f32 * SLOT && y > LIST[1] {
                 let i = self.scroll * ACROSS + ((y - LIST[1]) / SLOT) as usize * ACROSS + ((x - LIST[0]).max(0.0) / SLOT) as usize;
@@ -349,15 +361,19 @@ impl Hands {
             Kind::Chest(..) => Picture::Chest,
             Kind::Furnace(..) => Picture::Furnace,
             Kind::Cutter => Picture::Cutter,
+            Kind::Trade(_) => Picture::Market,
+            Kind::Shelf(_, Shelf::Nine) => Picture::Nine,
+            Kind::Shelf(_, Shelf::Five) => Picture::Five,
+            Kind::Shelf(..) => Picture::Chest,
         };
         const DARK: [u8; 4] = [64, 64, 64, 255];
         if own {
-            r.rect(left, top, 176.0 * px, w.high() as f32 * px, [198, 198, 198, 255]);
+            r.rect(left, top, w.wide() as f32 * px, w.high() as f32 * px, [198, 198, 198, 255]);
             for (_, p) in &slots {
                 r.rect(left + (p[0] - 1) as f32 * px, top + (p[1] - 1) as f32 * px, 17.5 * px, 17.5 * px, [139, 139, 139, 255]);
             }
         } else {
-            r.picture(left, top, 176.0 * px, w.high() as f32 * px, art::picture(picture));
+            r.picture(left, top, w.wide() as f32 * px, w.high() as f32 * px, art::picture(picture));
         }
         let name = match w.kind {
             Kind::Bag => "",
@@ -366,14 +382,21 @@ impl Hands {
             Kind::Chest(..) => "Chest",
             Kind::Furnace(_, k) => ["Furnace", "Blast Furnace", "Smoker"][k as usize],
             Kind::Cutter => "Stonecutter",
+            Kind::Trade(_) => "",
+            Kind::Shelf(_, Shelf::Nine) => "Dispenser",
+            Kind::Shelf(_, Shelf::Five) => "Hopper",
+            Kind::Shelf(_, Shelf::Box) => "Shulker Box",
+            Kind::Shelf(_, Shelf::Ender) => "Ender Chest",
         };
-        if w.kind == Kind::Bag {
+        if let Kind::Trade(id) = w.kind {
+            self.draw_trades(r, w, id, [left, top, px], sim, blocks, models);
+        } else if w.kind == Kind::Bag {
             r.text(left + 97.0 * px, top + 8.0 * px, px, "Crafting", DARK);
             if !own {
                 r.picture(left + 35.0 * px, top + 11.0 * px, 32.0 * px, 64.0 * px, art::picture(Picture::Me));
             }
         } else {
-            let x = if w.kind == Kind::Table { 29.0 } else if matches!(w.kind, Kind::Furnace(..)) { (176.0 - width(name, 1.0)) / 2.0 } else { 8.0 };
+            let x = if w.kind == Kind::Table { 29.0 } else if matches!(w.kind, Kind::Furnace(..) | Kind::Shelf(_, Shelf::Nine)) { (176.0 - width(name, 1.0)) / 2.0 } else { 8.0 };
             r.text(left + x * px, top + 6.0 * px, px, name, DARK);
             r.text(left + 8.0 * px, top + (w.slots().iter().find(|s| s.0 == Slot::Bag(BAR)).map_or(84, |s| s.1[1]) - 11) as f32 * px, px, "Inventory", DARK);
         }
@@ -403,6 +426,9 @@ impl Hands {
         }
         for (s, p) in &slots {
             let (x, y) = (left + p[0] as f32 * px, top + p[1] as f32 * px);
+            if matches!(s, Slot::Offer(_)) {
+                continue;
+            }
             let what = w.at(*s, &sim.inventory, &sim.stores);
             if let (Slot::Armor(n), true, false) = (s, what.empty(), own) {
                 r.picture_late(x, y, 16.0 * px, 16.0 * px, art::picture([Picture::Helmet, Picture::Chestplate, Picture::Leggings, Picture::Boots][*n]));
@@ -411,9 +437,10 @@ impl Hands {
         }
         r.settle();
         if let At::Slot(i) = self.at
-            && let Some((_, p)) = slots.get(i)
+            && let Some((s, p)) = slots.get(i)
         {
-            r.rect(left + p[0] as f32 * px, top + p[1] as f32 * px, 16.0 * px, 16.0 * px, [255, 255, 255, 128]);
+            let [wide, high] = reach(*s);
+            r.rect(left + p[0] as f32 * px, top + p[1] as f32 * px, wide * px, high * px, [255, 255, 255, if wide > 16.0 { 70 } else { 128 }]);
         }
         if book(w) {
             self.draw_book(r, sim, blocks, models);
@@ -431,13 +458,53 @@ impl Hands {
                 if !what.empty() {
                     let text = title(blocks, what.item);
                     let wide = width(&text, 2.0) + 16.0;
-                    let x = (x + 52.0).min(WIDTH as f32 - wide - 4.0);
+                    let x = (x + reach(*s)[0] * px + 4.0).min(WIDTH as f32 - wide - 4.0);
                     r.rect(x, y - 24.0, wide, 26.0, [16, 0, 16, 240]);
                     r.text(x + 8.0, y - 19.0, 2.0, &text, WHITE);
                 }
             }
         }
         r.text(24.0, HEIGHT as f32 - 18.0, 1.5, if book(w) { "X take, put   Square half, one   Triangle send   Circle close" } else { "X take, put      Square half, one      Triangle send to the other side      Circle close" }, WHITE);
+    }
+    /// `MerchantScreen`: the trades on the left, his name and what he has learned over the places.
+    fn draw_trades(&self, r: &mut Renderer, w: &Window, id: u32, [left, top, px]: [f32; 3], sim: &Sim, blocks: &Blocks, models: &Models) {
+        const DARK: [u8; 4] = [64, 64, 64, 255];
+        let who = sim.mobs.iter().find(|m| m.id == id);
+        let deals = who.and_then(|m| m.deals.as_ref());
+        let trade = who.map_or("", |m| if m.species == Species::WanderingTrader { "wandering_trader" } else { TRADES[m.second as usize % TRADES.len()] });
+        let mut name = hud::spelled(trade);
+        let learns = who.is_some_and(|m| m.species == Species::Villager);
+        if let Some(d) = deals.filter(|_| learns) {
+            name += " - ";
+            name += ["Novice", "Apprentice", "Journeyman", "Expert", "Master"][d.level.clamp(1, 5) as usize - 1];
+        }
+        let text = |r: &mut Renderer, mid: f32, y: f32, t: &str| r.text(left + (mid - width(t, 1.0) / 2.0) * px, top + y * px, px, t, DARK);
+        text(r, 49.0 + 138.0, 6.0, &name);
+        text(r, 5.0 + 48.0, 6.0, "Trades");
+        r.text(left + 107.0 * px, top + 73.0 * px, px, "Inventory", DARK);
+        if let Some(d) = deals.filter(|d| learns && d.level < 5) {
+            r.picture(left + 136.0 * px, top + 16.0 * px, 102.0 * px, 5.0 * px, art::picture(Picture::Skill0));
+            r.part(left + 136.0 * px, top + 16.0 * px, 102.0 * d.part() * px, 5.0 * px, art::picture(Picture::Skill1), [0.0, 0.0, d.part(), 1.0]);
+        }
+        let shown = || w.offers.iter().enumerate().skip(w.top).take(OFFERS).map(|(i, o)| (i, o, top + (19 + (i - w.top) as i32 * 20) as f32 * px));
+        for (i, o, y) in shown() {
+            let on = w.chosen == Some(i);
+            r.rect(left + 5.0 * px, y - px, 88.0 * px, 20.0 * px, [0, 0, 0, 255]);
+            r.rect(left + 6.0 * px, y, 86.0 * px, 18.0 * px, if on { [120, 128, 170, 255] } else { [111, 111, 111, 255] });
+            r.picture(left + 60.0 * px, y + 4.0 * px, 10.0 * px, 9.0 * px, art::picture(if o.out() { Picture::NoDeal } else { Picture::Deal }));
+        }
+        if w.offers.len() > OFFERS {
+            let far = w.top as f32 / (w.offers.len() - OFFERS) as f32;
+            r.rect(left + 94.0 * px, top + (18.0 + far * 113.0).round() * px, 6.0 * px, 27.0 * px, [170, 170, 170, 255]);
+        }
+        for (_, o, y) in shown() {
+            let wants = Stack { count: o.price(w.trust), ..o.wants };
+            for (x, s) in [(10.0, wants), (35.0, o.also), (73.0, o.gives)] {
+                if !s.empty() {
+                    item(r, left + x * px, y + px, 16.0 * px, s, blocks, models);
+                }
+            }
+        }
     }
     fn draw_book(&self, r: &mut Renderer, sim: &Sim, blocks: &Blocks, models: &Models) {
         let [left, top] = LIST;

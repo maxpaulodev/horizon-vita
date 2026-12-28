@@ -24,6 +24,8 @@ pub struct Recipes {
     pub cook: [HashMap<u16, (Stack, u16, f32)>; 3],
     /// What a stone can be cut to.
     pub cut: Vec<(u16, Stack)>,
+    /// What villagers may offer.
+    pub market: crate::deals::Market,
 }
 
 impl Recipes {
@@ -31,6 +33,7 @@ impl Recipes {
         let mut out = Self::default();
         let Some(p) = pack() else { return out };
         let find = |n: &str| by_name(blocks, n);
+        out.market = crate::deals::Market::new(blocks);
         out.sets = p.sets.iter().map(|s| s.iter().filter_map(|n| find(n)).collect()).collect();
         for r in &p.recipes {
             let Some(item) = find(&r.makes) else { continue };

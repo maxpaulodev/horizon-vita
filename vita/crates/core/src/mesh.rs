@@ -37,6 +37,8 @@ pub struct Mesh {
     pub dark: bool,
     /// Its faces were left out, for whoever comes to see it to ask for.
     pub held: bool,
+    /// Which of the textures that move are on it, a bit each; the last stands for all from there on.
+    pub moves: u64,
 }
 /// Cutout that lies along no axis, as grass and flowers, or is small. From afar it can be left out.
 pub const PLANT_GROUP: usize = 7;
@@ -154,17 +156,25 @@ pub struct Models {
     atlas_cells: usize,
     atlas_size: usize,
     greens: Vec<[u8; 3]>,
+    /// The bit of each tile that moves.
+    moves: Vec<u64>,
 }
 impl Models {
     pub fn new(states: Vec<State>, atlas_size: usize, greens: Vec<[u8; 3]>) -> Self {
         let opaque: Vec<bool> = states.iter().map(|s| s.is(OPAQUE)).collect();
-        let full = |quads: &[Quad]| (0..6u8).all(|d| quads.iter().any(|q| q.cull == d && q.dir == d && q.pos.iter().flatten().all(|v| [0, UNITS].contains(v)) && q.pos[0] != q.pos[2]));
+        let full = |quads: &[Laid]| (0..6u8).all(|d| quads.iter().any(|q| q.cull == d && q.dir == d && q.pos.iter().flatten().all(|v| [0, UNITS].contains(v)) && q.pos[0] != q.pos[2]));
         let hides = states.iter().map(|s| s.is(OPAQUE) || s.flags == CULL_SAME && full(&s.quads)).collect();
         let wet = states.iter().map(|s| s.is(FLUID) && s.quads.get(6..).is_some_and(full)).collect();
         let edge = opaque.iter().position(|&o| o).unwrap_or(0) as u16;
         let liquid = states.iter().map(|s| s.is(FLUID) && s.quads.len() <= 6).collect();
         let free = states.iter().map(|s| !s.is(FLUID | OPAQUE) && s.boxes.is_empty() && !["sign", "door", "ladder", "sugar_cane", "portal", "wall_banner"].iter().any(|n| s.name.contains(n))).collect();
-        Self { states, opaque, hides, wet, liquid, free, edge, atlas_cells: atlas_size / CELL, atlas_size, greens }
+        Self { states, opaque, hides, wet, liquid, free, edge, atlas_cells: atlas_size / CELL, atlas_size, greens, moves: Vec::new() }
+    }
+    /// Tells which tiles move, in the order of their bits.
+    pub fn moving(mut self, tiles: impl Iterator<Item = u16>) -> Self {
+        self.moves = vec![0; self.atlas_cells * self.atlas_cells];
+        tiles.enumerate().for_each(|(i, t)| self.moves[t as usize] = 1 << i.min(63));
+        self
     }
     /// Which of the greens is nearest to a colour.
     fn green(&self, c: [u8; 3]) -> u16 {
@@ -195,10 +205,11 @@ pub struct Mesher {
     stack: Vec<u16>,
     /// The green of each 4×4 cell's turf.
     turf: [u16; 16],
+    moves: u64,
 }
 impl Default for Mesher {
     fn default() -> Self {
-        Self { padded: Padded::new(), groups: Default::default(), far: Default::default(), flats: Vec::new(), faces: Box::new([[0; SECTION]; 6]), seen: Box::new([false; SECTION]), stack: Vec::new(), turf: [0; 16] }
+        Self { padded: Padded::new(), groups: Default::default(), far: Default::default(), flats: Vec::new(), faces: Box::new([[0; SECTION]; 6]), seen: Box::new([false; SECTION]), stack: Vec::new(), turf: [0; 16], moves: 0 }
     }
 }
 
@@ -242,6 +253,7 @@ impl Mesher {
     pub fn build(&mut self, models: &Models, base: [i32; 3], tints: &[Tint; 16], fine: bool) -> Mesh {
         self.groups.iter_mut().chain(&mut self.far).for_each(Vec::clear);
         self.turf = tints.map(|t| models.green(t[0]));
+        self.moves = 0;
         let mut opaque_count = 0;
         for y in 0..S as i32 {
             for z in 0..S as i32 {
@@ -256,7 +268,7 @@ impl Mesher {
                 }
             }
         }
-        let mut mesh = Mesh { links: self.links(models, opaque_count), dark: self.padded.dark(), ..Default::default() };
+        let mut mesh = Mesh { links: self.links(models, opaque_count), dark: self.padded.dark(), moves: self.moves, ..Default::default() };
         self.join();
         if !fine {
             self.groups.iter_mut().for_each(Vec::clear);
@@ -371,7 +383,7 @@ impl Mesher {
             } else {
                 q.dir as usize
             };
-            self.quad(m, base, tints, p, at, q, group, !drowned && (!bed || q.dir == 1));
+            self.quad(m, base, tints, p, at, q.face, (q.tile, q.tint), group, !drowned && (!bed || q.dir == 1));
         }
     }
 
@@ -385,20 +397,21 @@ impl Mesher {
             std::array::from_fn(|i| self.surface(m, state.group, at, [i as i32 % 2, i as i32 / 2]))
         };
         let full = tops == [UNITS; 4];
-        let faces: [Option<Quad>; 6] = std::array::from_fn(|d| {
+        let faces: [Option<(Face, u16, u8)>; 6] = std::array::from_fn(|d| {
             let n = (at as i32 + STEPS[d]) as usize;
             // Side and bottom faces vanish against rock; the surface is lower than the block above, so it stays.
             if same(n) || (m.opaque[self.padded.blocks[n] as usize] && (d != 1 || full)) {
                 return None;
             }
-            let mut q = *state.quads.get(d)?;
+            let l = state.quads.get(d)?;
+            let mut q = *l.face;
             q.pos.iter_mut().filter(|c| c[1] > 0).for_each(|c| c[1] = tops[(c[0] > 0) as usize + (c[2] > 0) as usize * 2]);
-            Some(q)
+            Some((q, l.tile, l.tint))
         });
         let group = if state.is(TRANSLUCENT) { Some(TRANSLUCENT_GROUP) } else { None };
         for (d, q) in faces.iter().enumerate() {
-            if let Some(q) = q {
-                self.quad(m, base, tints, p, at, q, group.unwrap_or(d), true);
+            if let Some((q, tile, tint)) = q {
+                self.quad(m, base, tints, p, at, q, (*tile, *tint), group.unwrap_or(d), true);
             }
         }
     }
@@ -425,14 +438,15 @@ impl Mesher {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn quad(&mut self, m: &Models, base: [i32; 3], tints: &[Tint; 16], p: [i32; 3], at: usize, q: &Quad, group: usize, afar: bool) {
+    fn quad(&mut self, m: &Models, base: [i32; 3], tints: &[Tint; 16], p: [i32; 3], at: usize, q: &Face, (tile, tint): (u16, u8), group: usize, afar: bool) {
         let shade = if q.shade != 0 { SHADE[q.dir as usize] } else { 1.0 };
         let cell = ((p[2] >> 2) * 4 + (p[0] >> 2)) as usize;
-        let (tint, tile) = match q.tint {
-            0 => ([255.0; 3], q.tile),
-            TURF => ([255.0; 3], q.tile + self.turf[cell]),
-            t => (tints[cell][t as usize - 1].map(f32::from), q.tile),
+        let (tint, tile) = match tint {
+            0 => ([255.0; 3], tile),
+            TURF => ([255.0; 3], tile + self.turf[cell]),
+            t => (tints[cell][t as usize - 1].map(f32::from), tile),
         };
+        self.moves |= m.moves.get(tile as usize).copied().unwrap_or(0);
         let mut out = [Vertex { pos: [0; 3], light: 0, uv: [0; 2], color: [255; 4] }; 4];
         let mut bright = [0.0; 4];
         for (i, v) in out.iter_mut().enumerate() {
@@ -591,7 +605,7 @@ pub fn project_uv(d: usize, [x, y, z]: [i16; 3]) -> [u8; 2] {
 mod tests {
     use super::*;
     fn models() -> Models {
-        let cube = |flags| State { flags, group: 1, quads: box_quads([0, 0, 0, 32, 32, 32], [0; 6], [0; 6]), ..Default::default() };
+        let cube = |flags| State { flags, group: 1, quads: lay(box_quads([0, 0, 0, 32, 32, 32], [0; 6], [0; 6])), ..Default::default() };
         Models::new(vec![State::default(), cube(OPAQUE), State { group: 2, fluid_height: 28, ..cube(FLUID | TRANSLUCENT) }], 64, Vec::new())
     }
     fn mesh(set: &[([usize; 3], u16)]) -> Mesh {

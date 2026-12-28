@@ -4,7 +4,7 @@ use super::*;
 use crate::format::BIOMES;
 use crate::blocks::SEA;
 use crate::mobs::goals::Site;
-use crate::mobs::{Class, Dust, Goes, Ill, Lying, Place, Ware, Who, flag, grow};
+use crate::mobs::{Class, Goes, Ill, Lying, Place, Ware, Who, flag, grow};
 
 /// Something in the world that mobs come out of.
 #[derive(Clone, Debug)]
@@ -213,7 +213,7 @@ impl Sim {
             }
             if m.fire > 0 && self.random.int(3) == 0 {
                 let at = [m.at[0] + self.random.triangle() as f64 * 0.4, m.at[1] + self.random.double() * m.height() as f64, m.at[2] + self.random.triangle() as f64 * 0.4];
-                self.speck(Speck::Flame, at, [0.0, 0.05, 0.0], 12, 0.3);
+                self.puff(Bit::Flame, at, [0.0; 3]);
             }
             if let Some(s) = m.becomes.take() {
                 let mut new = Mob::new(m.id, s, m.at, m.yaw, self.random.int(i32::MAX) as u64);
@@ -249,10 +249,7 @@ impl Sim {
                 continue;
             }
             let m = mobs[i].clone();
-            for _ in 0..12 {
-                let at = [m.at[0] + self.random.triangle() as f64 * 0.7, m.at[1] + self.random.double() * m.height() as f64, m.at[2] + self.random.triangle() as f64 * 0.7];
-                self.speck(Speck::Smoke, at, [0.0, 0.02, 0.0], 16, 0.35);
-            }
+            self.vanish(&m);
             self.leave(land, &m, &mut events);
         }
         mobs.retain(|m| m.alive() || m.dying < 20);
@@ -264,8 +261,9 @@ impl Sim {
     /// What one leaves when it is gone for good.
     fn leave(&mut self, land: &mut dyn Land, m: &Mob, events: &mut Vec<Event>) {
         let at = [m.at[0], m.at[1] + 0.3, m.at[2]];
-        if m.species == Species::Slime && m.size > 1 {
-            let n = 2 + self.random.int(3);
+        // `AbstractCubeMob.remove`, and `SulfurCube.SPLIT_COUNT`.
+        if matches!(m.species, Species::Slime | Species::SulfurCube) && m.size > 1 {
+            let n = if m.species == Species::Slime { 2 + self.random.int(3) } else { 2 };
             for i in 0..n {
                 let off = (m.width() / 2.0) as f64;
                 let to = [m.at[0] + ((i % 2) as f64 - 0.5) * off, m.at[1] + 0.5, m.at[2] + ((i / 2) as f64 - 0.5) * off];
@@ -295,7 +293,7 @@ impl Sim {
         }
         // What an enderman carried, or a fox had in its mouth.
         if m.carries != 0 {
-            let item = land.blocks().get(m.carries).block.clone();
+            let item = land.blocks().get(m.carries).block;
             if let Some(item) = items::by_name(land.blocks(), &item) {
                 self.drop(Stack::new(item, 1), at);
             }
@@ -407,7 +405,7 @@ impl Sim {
                 Event::Graze { at } => {
                     let (grass, dirt) = (land.blocks().grass, land.blocks().dirt);
                     if land.block(at[0], at[1], at[2]) == Some(grass) {
-                        self.crumbs(land.blocks(), grass, [at[0] as f64 + 0.5, at[1] as f64 + 1.0, at[2] as f64 + 0.5], 8, 0.08);
+                        self.crumble(land.blocks(), grass, at);
                         self.sound(Sound::Block(Deed::Break, grass), middle(at));
                         self.change(land, at, dirt);
                     }
@@ -439,7 +437,7 @@ impl Sim {
                     if name == "air" {
                         let hatches = land.blocks().get(old).block.starts_with("infested_");
                         if loud {
-                            self.crumbs(land.blocks(), old, middle(at), 10, 0.1);
+                            self.crumble(land.blocks(), old, at);
                             self.sound(Sound::Block(Deed::Break, old), middle(at));
                         }
                         self.change(land, at, 0);
@@ -454,13 +452,18 @@ impl Sim {
                     }
                 }
                 Event::Birth { species, at, size, look, baby, by } => {
-                    if self.mobs.len() < MOST {
+                    // There is always room for the parts of one that came apart.
+                    if self.mobs.len() < MOST + if matches!(species, Species::Slime | Species::SulfurCube) { 60 } else { 0 } {
                         let id = self.birth(species, at, baby);
                         let foe = self.mobs.iter().find(|m| m.id == by).and_then(|m| m.foe);
                         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
                             m.look = look;
                             match species {
-                                Species::Slime | Species::SulfurCube => grow(m, size),
+                                Species::Slime => grow(m, size),
+                                Species::SulfurCube => {
+                                    grow(m, size);
+                                    m.growth = -mobs::CHILDHOOD;
+                                }
                                 Species::Vex => (m.owner, m.foe, m.home) = (Some(by), foe, Some(at.map(|v| v.floor() as i32))),
                                 _ => {}
                             }
@@ -468,6 +471,13 @@ impl Sim {
                     }
                 }
                 Event::Dust { dust, at, spread, count } => self.dust(dust, at, spread, count),
+                Event::Scraps { of, at, spread, count } => self.scraps(land.blocks(), of, at, spread, count as i32),
+                Event::Ground { at, spread, count } => {
+                    let p = at.map(|v| v.floor() as i32);
+                    if let Some(id) = [0, 1].iter().find_map(|d| land.block(p[0], p[1] - d, p[2]).filter(|&b| b != 0)) {
+                        self.crumbs(id, at, spread, count as i32);
+                    }
+                }
                 Event::Hive { by, at } => {
                     let h = self.hives.entry(at).or_insert(Hive { bees: 0, honey: 0, wait: 0 });
                     let Some(i) = self.mobs.iter().position(|m| m.id == by) else { continue };
@@ -623,30 +633,6 @@ impl Sim {
             }
         }
     }
-    pub(super) fn dust(&mut self, dust: Dust, at: [f64; 3], spread: f32, count: u8) {
-        let (kind, life, size, rise) = match dust {
-            Dust::Smoke => (Speck::Smoke, 16, 0.3, 0.02),
-            Dust::Heart => (Speck::Heart, 24, 0.28, 0.03),
-            Dust::Angry => (Speck::Ash([150, 40, 40]), 20, 0.25, 0.02),
-            Dust::Portal => (Speck::Ash([170, 60, 220]), 26, 0.14, 0.0),
-            Dust::Splash => (Speck::Splash, 14, 0.12, 0.12),
-            Dust::Ink => (Speck::Ash([24, 20, 30]), 30, 0.35, 0.0),
-            Dust::GlowInk => (Speck::Ash([70, 220, 200]), 30, 0.3, 0.0),
-            Dust::Slime => (Speck::Ash([110, 190, 90]), 14, 0.14, 0.08),
-            Dust::Snow => (Speck::Ash([210, 225, 240]), 14, 0.16, 0.05),
-            Dust::Spell => (Speck::Ash([190, 80, 220]), 20, 0.2, 0.05),
-            Dust::Nectar => (Speck::Ash([240, 190, 70]), 24, 0.1, -0.03),
-            Dust::Happy => (Speck::Growth, 20, 0.16, 0.0),
-            Dust::Crumbs => (Speck::Ash([214, 180, 120]), 14, 0.1, 0.04),
-            Dust::Boom => (Speck::Ash([60, 190, 210]), 12, 0.9, 0.0),
-        };
-        for _ in 0..count {
-            let p = std::array::from_fn(|i| at[i] + (self.random.triangle() * spread) as f64);
-            let v = [self.random.triangle() * 0.04, rise + self.random.triangle() * 0.03, self.random.triangle() * 0.04];
-            self.speck(kind, p, v, life, size);
-        }
-    }
-
     // What ails the player.
 
     pub fn sicken(&mut self, ill: Ill) {
@@ -838,8 +824,8 @@ impl Sim {
                 return false;
             }
         } else {
-            let stands = below.solid() && !matches!(below.block.as_str(), "bedrock" | "magma_block") || matches!(s, S::Parrot | S::Ocelot) && below.kind == Kind::Leaves || s == S::PolarBear && below.block == "ice";
-            let empty = |i: Option<&crate::blocks::Info>| i.is_some_and(|i| i.boxes.is_empty() && !i.fluid && !i.block.contains("rail") && !matches!(i.block.as_str(), "sweet_berry_bush" | "powder_snow" | "fire"));
+            let stands = below.solid() && !matches!(below.block, "bedrock" | "magma_block") || matches!(s, S::Parrot | S::Ocelot) && below.kind == Kind::Leaves || s == S::PolarBear && below.block == "ice";
+            let empty = |i: Option<&crate::blocks::Info>| i.is_some_and(|i| i.boxes.is_empty() && !i.fluid && !i.block.contains("rail") && !matches!(i.block, "sweet_berry_bush" | "powder_snow" | "fire"));
             if !stands || !empty(Some(here)) || !empty(w.info(x, y + 1, z)) {
                 return false;
             }
@@ -847,7 +833,7 @@ impl Sim {
         if !mobs::room(w, s, 1.0, p) {
             return false;
         }
-        let ground = below.block.as_str();
+        let ground = below.block;
         // `Monster.isDarkEnoughToSpawn`.
         let mut dark = || block == 0 && sky as i32 <= self.random.int(32) && now as i32 <= self.random.int(8);
         let open = sky == 15;
@@ -1047,7 +1033,7 @@ impl Sim {
     fn den(&mut self, land: &mut dyn Land, l: &mut Lair) -> bool {
         let [x, y, z] = l.at;
         let Some(info) = land.info(x, y, z) else { return true };
-        let block = info.block.clone();
+        let block = info.block;
         let near = distance2(middle(l.at), self.player.pos);
         l.wait -= 1;
         match &l.what {
@@ -1061,7 +1047,8 @@ impl Sim {
                     return true;
                 }
                 if self.random.int(4) == 0 {
-                    self.dust(Dust::Smoke, middle(l.at), 0.5, 1);
+                    self.dust(Bit::Smoke, middle(l.at), 0.5, 1);
+                    self.dust(Bit::Flame, middle(l.at), 0.5, 1);
                 }
                 if l.wait > 0 {
                     return true;
@@ -1076,7 +1063,7 @@ impl Sim {
                     let (sky, light) = land.light(p[0], p[1], p[2]);
                     if land.info(p[0], p[1] - 1, p[2]).is_some_and(|i| i.solid()) && mobs::room(land.world(), s, 1.0, p) && light as i32 <= 0 && sky < 8 {
                         self.appear(land.world(), s, [p[0] as f64 + 0.5, p[1] as f64, p[2] as f64 + 0.5], false, None);
-                        self.dust(Dust::Smoke, middle(p), 0.5, 8);
+                        self.dust(Bit::Poof, middle(p), 0.5, 20);
                     }
                 }
             }
@@ -1120,7 +1107,8 @@ impl Sim {
                         l.left -= 1;
                         l.wait = 40;
                         self.say("block.trial_spawner.spawn_mob", middle(l.at), 1.0, 1.0);
-                        self.dust(Dust::Spell, middle(p), 0.5, 10);
+                        self.dust(Bit::Flame, middle(p), 0.5, 20);
+                        self.dust(Bit::Smoke, middle(p), 0.5, 20);
                     }
                 }
             }
@@ -1180,7 +1168,7 @@ impl Sim {
                 }
             }
             Den::Hive => {
-                if !matches!(block.as_str(), "bee_nest" | "beehive") {
+                if !matches!(block, "bee_nest" | "beehive") {
                     // Whoever breaks it has them all about their ears.
                     if let Some(h) = self.hives.remove(&l.at) {
                         for _ in 0..h.bees {
@@ -1380,6 +1368,7 @@ impl Sim {
         }
         m.held = words.get(18).filter(|w| **w != "-").and_then(|w| Thing::named(w));
         m.carries = words.get(19).filter(|w| **w != "-").and_then(|w| blocks.state(w)).unwrap_or(0);
+        m.deals = words.get(20).and_then(|w| crate::deals::Deals::read(w, blocks)).map(Box::new);
         Some(())
     }
 }
@@ -1388,9 +1377,10 @@ pub(super) fn mob_line(m: &Mob, blocks: &Blocks) -> String {
     let h = m.home.unwrap_or_default();
     let round = |v: f64| (v * 100.0).round() / 100.0;
     format!(
-        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}{}",
         m.species.name(), round(m.at[0]), (m.at[1] * 1000.0).round() / 1000.0, round(m.at[2]), m.yaw.round(), m.health, m.growth, m.color, m.flags & flag::KEPT, m.look, m.second, m.size, m.most, m.pace,
-        m.home.is_some() as u8, h[0], h[1], h[2], m.held.map_or("-", Thing::name), if m.carries == 0 { "-" } else { &blocks.names[m.carries as usize] }
+        m.home.is_some() as u8, h[0], h[1], h[2], m.held.map_or("-", Thing::name), if m.carries == 0 { "-" } else { &blocks.names[m.carries as usize] },
+        m.deals.as_ref().map_or(String::new(), |d| format!(" {}", d.write(blocks)))
     )
 }
 /// The highest block of a place that is not air.
@@ -1434,12 +1424,26 @@ mod tests {
         s.survival = false;
         let id = s.birth(Species::Slime, [6.5, 64.0, 0.5], false);
         grow(s.mobs.iter_mut().find(|m| m.id == id).unwrap(), 2);
-        s.mobs[0].health = 0.0;
+        // Killed by the player, as it mostly is.
+        s.mobs[0].damage(50.0, Some([4.5, 64.0, 0.5]), Some(Who::Player), &mut Vec::new());
         run(&mut s, &mut w, 30);
         assert!((2..=4).contains(&s.mobs.len()) && s.mobs.iter().all(|m| m.size == 1), "{}", s.mobs.len());
         s.mobs.iter_mut().for_each(|m| m.health = 0.0);
         run(&mut s, &mut w, 30);
         assert!(s.mobs.is_empty());
+    }
+    #[test]
+    fn a_sulfur_cube_leaves_two_young_ones_that_grow_up() {
+        let (mut s, mut w) = sim();
+        s.survival = false;
+        s.birth(Species::SulfurCube, [6.5, 64.0, 0.5], false);
+        grow(&mut s.mobs[0], 2);
+        s.mobs[0].damage(50.0, Some([4.5, 64.0, 0.5]), Some(Who::Player), &mut Vec::new());
+        run(&mut s, &mut w, 30);
+        assert!(s.mobs.len() == 2 && s.mobs.iter().all(|m| m.size == 1 && m.baby()));
+        s.mobs[0].growth = -2;
+        run(&mut s, &mut w, 4);
+        assert_eq!([s.mobs[0].size, s.mobs[1].size], [2, 1]);
     }
     #[test]
     fn whoever_is_struck_by_another_strikes_back() {

@@ -112,7 +112,7 @@ impl Sim {
             let i = w.info(px, top, pz);
             let high = i.map_or(1.0, |i| if i.fluid { 0.9 } else { i.boxes.iter().fold(0.0, |a: f32, b| a.max(b[4])) });
             let at = [px as f64 + self.random.double(), top as f64 + high as f64, pz as f64 + self.random.double()];
-            self.speck(Speck::Splash, at, [0.0, 0.03, 0.0], 5, 0.1);
+            self.puff(if i.is_some_and(|i| i.lava) { Bit::Smoke } else { Bit::Rain }, at, [0.0; 3]);
             heard = Some(at);
         }
         if let Some(at) = heard {

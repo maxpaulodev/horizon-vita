@@ -81,7 +81,7 @@ impl Speaker {
         if let Some(book) = &self.book {
             let event = match h.sound {
                 Sound::Block(deed, id) => {
-                    let Some(tone) = book.blocks.get(&blocks.get(id).block).map(|&t| &book.tones[t as usize]) else { return };
+                    let Some(tone) = book.blocks.get(blocks.get(id).block).map(|&t| &book.tones[t as usize]) else { return };
                     (volume, pitch) = deed.play(tone.volume, tone.pitch);
                     &tone.events[deed as usize]
                 }

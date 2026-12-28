@@ -2,7 +2,7 @@
 use super::goals::{Cx, disturb, enrage};
 use crate::blocks::Kind;
 use super::path;
-use super::{Dust, Event, Goes, Ill, Mob, Species, Who, distance2, flag, wrap};
+use super::{Bit, Event, Goes, Ill, Mob, Species, Who, distance2, flag, wrap};
 use crate::items::Thing;
 use crate::random::Random;
 use crate::sound::{Cry, Sound};
@@ -211,7 +211,10 @@ pub fn finish(m: &mut Mob, place: &Place, first: Option<&Mob>) {
             }
         }
         S::Slime => grow(m, 1 << r.int(3)),
-        S::SulfurCube => grow(m, 1 + r.int(2)),
+        S::SulfurCube => {
+            grow(m, 1 + r.int(2));
+            m.growth = if m.size == 1 { -super::CHILDHOOD } else { 0 };
+        }
         S::Drowned => {
             if r.float() > 0.9 {
                 m.held = Thing::named(if r.int(16) < 10 { "trident" } else { "fishing_rod" });
@@ -301,7 +304,7 @@ pub(super) fn struck(m: &mut Mob, amount: f32, by: Option<Who>, events: &mut Vec
         S::Axolotl if by.is_some() && m.wet && amount < m.health && m.random.int(3) == 0 && (m.random.int(3) < amount as i32 || m.health / m.most < 0.5) => m.count[0] = 200,
         S::Squid | S::GlowSquid => {
             if by.is_some() {
-                events.push(Event::Dust { dust: if m.species == S::Squid { Dust::Ink } else { Dust::GlowInk }, at: m.eye(), spread: 0.4, count: 30 });
+                events.push(Event::Dust { dust: if m.species == S::Squid { Bit::Ink } else { Bit::GlowInk }, at: m.eye(), spread: 0.4, count: 30 });
                 m.say(if m.species == S::Squid { "entity.squid.squirt" } else { "entity.glow_squid.squirt" }, events);
             }
             // A glow squid goes dark for five seconds.
@@ -325,7 +328,7 @@ pub(super) fn struck(m: &mut Mob, amount: f32, by: Option<Who>, events: &mut Vec
             }
             if by == Some(Who::Player) {
                 m.count[5] += 25;
-                events.push(Event::Dust { dust: Dust::Angry, at: [m.at[0], m.at[1] + 1.8, m.at[2]], spread: 0.4, count: 5 });
+                events.push(Event::Dust { dust: Bit::Angry, at: [m.at[0], m.at[1] + 1.8, m.at[2]], spread: 0.4, count: 5 });
             }
         }
         S::Silverfish if by.is_some() && m.count[0] == 0 => m.count[0] = 10,
@@ -344,7 +347,7 @@ pub(super) fn doors(m: &mut Mob, cx: &mut Cx) {
         let halves = [p, [p[0], p[1] + 1, p[2]]].map(|q| Some((q, cx.w.blocks().alter(cx.w.block(q[0], q[1], q[2]).filter(|_| cx.w.info(q[0], q[1], q[2]).is_some_and(|i| i.kind == Kind::Door))?, &[("open", word)])?)));
         for (at, id) in halves.into_iter().flatten() {
             let name = cx.w.blocks().names[id as usize].clone();
-            cx.events.push(Event::Put { at, name, loud: false });
+            cx.events.push(Event::Put { at, name: name.to_string(), loud: false });
         }
         m.say(if open { "block.wooden_door.open" } else { "block.wooden_door.close" }, cx.events);
     };
@@ -393,7 +396,7 @@ pub(super) fn teleport(m: &mut Mob, cx: &mut Cx, towards: Option<[f64; 3]>) -> b
     if y <= lo || !room || cx.w.info(x, y - 1, z).is_none_or(|i| i.fluid) {
         return false;
     }
-    cx.events.push(Event::Dust { dust: Dust::Portal, at: m.at, spread: 1.0, count: 24 });
+    cx.events.push(Event::Dust { dust: Bit::Portal, at: m.at, spread: 1.0, count: 24 });
     m.say("entity.enderman.teleport", cx.events);
     m.at = [x as f64 + 0.5, y as f64, z as f64 + 0.5];
     m.velocity = [0.0; 3];
@@ -510,7 +513,8 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
             m.v[0] += (m.v[1] - m.v[0]) * 0.5;
             let stood = m.count[1] != 0;
             if m.on_ground && !stood {
-                cx.events.push(Event::Dust { dust: Dust::Slime, at: m.at, spread: m.width() * 0.5, count: 4 + 4 * m.size as u8 });
+                let (at, spread, count) = (m.at, m.width() * 0.5, 8 * m.size as u8);
+                cx.events.push(if m.species == S::Slime { Event::Scraps { of: "slime_ball", at, spread, count } } else { Event::Dust { dust: Bit::SulfurGoo, at, spread, count } });
                 let name = match (m.species, m.size) {
                     (S::SulfurCube, _) => "entity.sulfur_cube.squish",
                     (_, ..=1) => "entity.slime.squish_small",
@@ -537,6 +541,9 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
             if m.is_ball() {
                 m.roll_on(cx);
             } else if m.species == S::SulfurCube {
+                if m.size == 1 && !m.baby() {
+                    grow(m, 2);
+                }
                 m.count[3] = (m.count[3] - 1).max(0);
                 if m.size > 1 && m.carries == 0 && m.count[3] == 0 {
                     picks(m, cx, |t| t.whole);
@@ -566,7 +573,7 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
                     (m.held, m.count[0]) = (None, 0);
                 } else if m.count[0] > 560 && m.random.float() < 0.1 {
                     m.say("entity.fox.eat", cx.events);
-                    cx.events.push(Event::Dust { dust: Dust::Crumbs, at: m.eye(), spread: 0.2, count: 4 });
+                    cx.events.push(Event::Scraps { of: m.held.map_or("bread", |t| t.item().name.as_str()), at: m.eye(), spread: 0.2, count: 8 });
                 }
             }
             // `canHoldItem`: food rather than anything else.
@@ -584,7 +591,7 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
                 }
                 m.v[1] += 0.05;
                 if m.v[1] > 0.4 {
-                    cx.events.push(Event::Dust { dust: Dust::Splash, at: [m.at[0], m.at[1] + 0.8, m.at[2]], spread: 0.3, count: 2 });
+                    cx.events.push(Event::Dust { dust: Bit::Splash, at: [m.at[0], m.at[1] + 0.8, m.at[2]], spread: 0.3, count: 2 });
                 }
                 if m.v[1] >= 2.0 {
                     (m.count[0], m.v[1]) = (0, 0.0);
@@ -654,7 +661,7 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
             if m.count[3] > 0 {
                 if m.count[3] % 5 == 0 {
                     m.say("entity.panda.eat", cx.events);
-                    cx.events.push(Event::Dust { dust: Dust::Crumbs, at: m.eye(), spread: 0.3, count: 3 });
+                    cx.events.push(Event::Scraps { of: m.held.map_or("bamboo", |t| t.item().name.as_str()), at: m.eye(), spread: 0.3, count: 6 });
                 }
                 if m.count[3] > 80 && m.random.int(20) == 1 {
                     if m.count[3] > 100 {
@@ -725,11 +732,11 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
                 }
             }
             // `isHiveValid`: it may have been taken down.
-            if m.age % 20 == 0 && m.home.is_some_and(|h| cx.w.info(h[0], h[1], h[2]).is_some_and(|i| !matches!(i.block.as_str(), "bee_nest" | "beehive"))) {
+            if m.age % 20 == 0 && m.home.is_some_and(|h| cx.w.info(h[0], h[1], h[2]).is_some_and(|i| !matches!(i.block, "bee_nest" | "beehive"))) {
                 m.home = None;
             }
             if m.is(flag::NECTAR) && m.random.float() < 0.05 {
-                cx.events.push(Event::Dust { dust: Dust::Nectar, at: [m.at[0], m.at[1] + 0.3, m.at[2]], spread: 0.3, count: 1 });
+                cx.events.push(Event::Dust { dust: Bit::FallingNectar, at: [m.at[0], m.at[1] + 0.3, m.at[2]], spread: 0.3, count: 1 });
             }
             if m.age % 25 == 0 && !m.on_ground {
                 cx.events.push(Event::Sound { sound: Sound::Named(if m.is(flag::ANGRY) { "entity.bee.loop_aggressive" } else { "entity.bee.loop" }), at: m.at, high: if m.baby() { 1.5 } else { 1.0 } });
@@ -738,7 +745,7 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
         S::Turtle => {
             // `TurtleLayEggGoal`: sand flies while it digs.
             if m.is(flag::LAYING) && m.count[0] > 0 && m.count[0] % 5 == 0 {
-                cx.events.push(Event::Dust { dust: Dust::Crumbs, at: m.at, spread: 0.5, count: 4 });
+                cx.events.push(Event::Scraps { of: "sand", at: m.at, spread: 0.5, count: 12 });
             }
         }
         S::Dolphin => {
@@ -954,7 +961,7 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
         }
         S::Enderman => {
             for _ in 0..2 {
-                cx.events.push(Event::Dust { dust: Dust::Portal, at: [m.at[0], m.at[1] + 1.4, m.at[2]], spread: 0.6, count: (m.random.int(3) == 0) as u8 });
+                cx.events.push(Event::Dust { dust: Bit::Portal, at: [m.at[0], m.at[1] + 1.4, m.at[2]], spread: 0.6, count: (m.random.int(3) == 0) as u8 });
             }
             // It hurries after whom it is angry at; `count[2]` is since when.
             m.pace = if m.foe.is_some() { 0.45 } else { 0.3 };
@@ -978,7 +985,7 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
         }
         S::Phantom => {
             if m.age % 2 == 0 && m.random.int(4) == 0 {
-                cx.events.push(Event::Dust { dust: Dust::Smoke, at: m.at, spread: 0.6, count: 1 });
+                cx.events.push(Event::Dust { dust: Bit::Mycelium, at: m.at, spread: 0.6, count: 1 });
             }
             if (m.age + m.id as i32 * 3) % 25 == 0 {
                 m.say("entity.phantom.flap", cx.events);
@@ -1001,7 +1008,7 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
         S::Warden => warden(m, cx),
         S::Breeze => {
             if m.age % 3 == 0 {
-                cx.events.push(Event::Dust { dust: Dust::Snow, at: m.at, spread: 0.6, count: 1 });
+                cx.events.push(Event::Ground { at: m.at, spread: 0.6, count: if m.on_ground { 1 } else { 0 } });
             }
             m.count[0] -= 1;
             if m.count[0] <= 0 {
@@ -1011,7 +1018,7 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
         }
         S::WanderingTrader => {
             // It drinks itself invisible at night; here it only stands by a while and is gone.
-            if m.age > 48000 && !m.is(flag::KEEP) {
+            if m.age > 48000 && !m.is(flag::KEEP) && !m.busy {
                 (m.health, m.dying) = (0.0, 100);
             }
         }
@@ -1115,7 +1122,7 @@ fn imitation(s: Species) -> Option<&'static str> {
 pub(super) fn older(cx: &Cx, p: [i32; 3]) -> Option<String> {
     let id = cx.w.block(p[0], p[1], p[2])?;
     let i = cx.w.blocks().get(id);
-    let most = match i.block.as_str() {
+    let most = match i.block {
         "wheat" | "carrots" | "potatoes" | "melon_stem" | "pumpkin_stem" => 7,
         "beetroots" | "sweet_berry_bush" => 3,
         _ => return None,
@@ -1215,7 +1222,7 @@ fn creaking(m: &mut Mob, cx: &mut Cx) {
     // One that no heart made stays.
     if gone || strayed || cx.day() && m.home.is_some() {
         m.health = 0.0;
-        cx.events.push(Event::Dust { dust: Dust::Smoke, at: [m.at[0], m.at[1] + 1.4, m.at[2]], spread: 0.6, count: 20 });
+        cx.events.push(Event::Scraps { of: "pale_oak_wood", at: [m.at[0], m.at[1] + 1.4, m.at[2]], spread: 0.6, count: 80 });
         cx.events.push(m.cry(Cry::Death));
         return;
     }

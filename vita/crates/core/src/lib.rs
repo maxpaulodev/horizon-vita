@@ -3,6 +3,7 @@ pub mod anim;
 pub mod art;
 pub mod blocks;
 pub mod clock;
+pub mod deals;
 pub mod cull;
 pub mod edit;
 pub mod finish;
@@ -22,8 +23,10 @@ pub mod recipes;
 pub mod player;
 pub mod random;
 pub mod recordings;
+pub mod rules;
 pub mod sim;
 pub mod sound;
+pub mod specks;
 pub mod window;
 
 /// Faces in this order everywhere: down, up, north (-z), south (+z), west (-x), east (+x).
