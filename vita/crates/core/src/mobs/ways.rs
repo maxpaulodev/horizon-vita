@@ -226,6 +226,10 @@ pub fn finish(m: &mut Mob, place: &Place, first: Option<&Mob>) {
             if r.float() > 0.9 {
                 m.held = Thing::named(if r.int(16) < 10 { "trident" } else { "fishing_rod" });
             }
+            // Some have a shell in the other hand, which they always leave.
+            if r.float() < 0.03 {
+                m.sure |= 32;
+            }
         }
         // Some have a ball of ice to throw.
         S::Frostbite => m.set(flag::DANCE, r.int(4) == 0),
@@ -236,8 +240,7 @@ pub fn finish(m: &mut Mob, place: &Place, first: Option<&Mob>) {
     }
     // `Zombie.populateDefaultEquipmentSlots`: one in a hundred is armed.
     if matches!(m.species, S::Zombie | S::Husk | S::ZombieVillager) && r.float() < 0.01 {
-        m.held = Thing::named(["iron_sword", "iron_spear", "iron_shovel"][r.int(6).min(2) as usize]);
-        m.might += m.held.map_or(0.0, |t| t.item().damage - 1.0).max(0.0);
+        m.arm_with(["iron_sword", "iron_spear", "iron_shovel"][r.int(6).min(2) as usize]);
     }
     if m.species == S::Fox && r.float() < 0.2 {
         let odds = r.float();
@@ -252,8 +255,8 @@ pub fn finish(m: &mut Mob, place: &Place, first: Option<&Mob>) {
     }
     // `Mob.finalizeSpawn`: some see farther than others.
     m.range = m.kind().range * (1.0 + r.triangle() * 0.114_85);
-    // One in twenty of the walking dead is a child.
-    if matches!(m.species, S::Zombie | S::Husk | S::Drowned | S::Frostbite | S::ZombieVillager) && r.float() < 0.05 {
+    // One group in twenty of the walking dead is of children (`ZombieGroupData`).
+    if m.species.zombie() && first.map_or_else(|| r.float() < 0.05, Mob::baby) {
         m.growth = i32::MIN / 2;
     }
     m.health = m.most;
@@ -417,6 +420,10 @@ fn ease(v: &mut f32, up: bool, rise: f32, fall: f32, most: f32) {
     *v = if up { (*v + rise).min(most) } else { (*v - fall).max(0.0) };
 }
 
+/// `powder_snow_walkable_mobs`.
+pub(super) fn light_footed(s: Species) -> bool {
+    matches!(s, Species::Rabbit | Species::Silverfish | Species::Fox | Species::Frostbite)
+}
 /// What each does at the end of its tick.
 pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
     use Species as S;
@@ -430,7 +437,7 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
             }
             m.flapping *= 0.9;
             m.v[0] += m.flapping * 2.0;
-            if m.species == S::Chicken && !m.baby() {
+            if m.species == S::Chicken && !m.baby() && m.rider.is_none() {
                 m.count[0] -= 1;
                 if m.count[0] <= 0 {
                     m.count[0] = 6000 + m.random.int(6000);
@@ -459,7 +466,7 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
             if m.swell >= super::FUSE {
                 m.health = 0.0;
                 m.dying = 20;
-                cx.events.push(Event::Explode { at: m.at, power: 3.0 });
+                cx.events.push(Event::Explode { at: m.at, power: if m.is(flag::CHARGED) { 6.0 } else { 3.0 } });
             }
         }
         S::Bat => bat(m, cx),
@@ -837,10 +844,22 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
                     m.foe = Some(Who::Mob(id));
                 }
             } else {
-                m.count[1] = (m.count[1] - 1).max(0);
-                m.count[2] = (m.count[2] - 1).max(0);
+                // `count[1]` is how long a shield has it stunned, `count[2]` its roar after that.
+                if m.count[2] > 0 {
+                    m.count[2] -= 1;
+                    if m.count[2] == 10 {
+                        cx.events.push(Event::Roar { by: m.id });
+                    }
+                }
+                if m.count[1] > 0 {
+                    m.count[1] -= 1;
+                    if m.count[1] == 0 {
+                        m.say("entity.ravager.roar", cx.events);
+                        m.count[2] = 20;
+                    }
+                }
                 // `Ravager.aiStep`: while it bites it stands, it gathers speed when it is after somebody.
-                let to = if m.count[0] > 0 { 0.0 } else if m.foe.is_some() { 0.35 } else { 0.3 };
+                let to = if fixed(m) { 0.0 } else if m.foe.is_some() { 0.35 } else { 0.3 };
                 m.pace = if to == 0.0 { 0.0 } else { m.pace + (to - m.pace) * 0.1 };
                 // It goes straight through leaves, and over what else is in its way.
                 if m.bumped {
@@ -1003,6 +1022,13 @@ pub(super) fn live(m: &mut Mob, cx: &mut Cx) {
             }
         }
         S::Allay => {
+            // `count[2]` is until it can be doubled again, `count[3]` how long it still minds a note block.
+            for i in [2, 3] {
+                m.count[i] = (m.count[i] - 1).max(0);
+            }
+            if m.count[3] == 0 {
+                m.home = None;
+            }
             ease(&mut m.v[0], m.carries != 0, 1.0, 1.0, 5.0);
             if m.age % 10 == 0 {
                 m.health = (m.health + 1.0).min(m.most);
@@ -1042,7 +1068,7 @@ pub(super) fn fixed(m: &Mob) -> bool {
         S::Creaking => m.is(flag::STILL),
         S::SulfurCube => m.carries != 0,
         S::Warden => m.count[3] > 0,
-        S::Ravager => m.count[0] > 0,
+        S::Ravager => m.count[..3].iter().any(|c| *c > 0),
         _ => false,
     }
 }
@@ -1297,6 +1323,10 @@ fn warden(m: &mut Mob, cx: &mut Cx) {
     for i in [2, 6, 7] {
         m.count[i] = (m.count[i] - 1).max(0);
     }
+    // One with a name stays up here.
+    if m.is(flag::KEEP) {
+        m.count[2] = 1200;
+    }
     m.anger -= 1;
     if m.anger <= 0 {
         m.home = None;
@@ -1337,11 +1367,19 @@ fn warden(m: &mut Mob, cx: &mut Cx) {
             heard = Some((d, Who::Mob(o.id), o.at));
         }
     }
+    // And whatever else happened; it blames that on the player if they are beside it.
+    let noise = cx.noises.iter().map(|n| (distance2(m.at, *n), *n)).min_by(|a, b| a.0.total_cmp(&b.0));
+    let mut heard = heard.map(|(d, w, at)| (d, Some(w), at));
+    if let Some((d, at)) = noise.filter(|n| heard.is_none_or(|h| n.0 < h.0)) {
+        heard = Some((d, (p.alive && p.hunted && distance2(at, p.at) < 49.0).then_some(Who::Player), at));
+    }
     if let Some((_, who, at)) = heard.filter(|h| h.0 < 256.0) {
         m.count[6] = 40;
         m.v[0] = 10.0;
         m.say("entity.warden.tendril_clicks", cx.events);
-        enrage(m, who, 35);
+        if let Some(who) = who {
+            enrage(m, who, 35);
+        }
         m.say(if m.count[1].max(m.count[4]) >= 40 { "entity.warden.listening_angry" } else { "entity.warden.listening" }, cx.events);
         disturb(m, at.map(|v| v.floor() as i32));
     }

@@ -116,7 +116,6 @@ pub fn pin_reader() {}
 pub fn gpu() -> &'static str {
     "no console"
 }
-pub fn vsync(_: bool) {}
 pub fn log(text: &str) {
     if std::env::var_os("WEIGH").is_some() {
         eprint!("[{:.1} MB] ", HELD.load(Relaxed) as f32 / 1e6);
@@ -228,6 +227,35 @@ fn pad(name: &str) -> Pad {
     p
 }
 
+/// Who is there, by category, how many of the monsters are under the open sky, and what a tick takes.
+fn census(app: &App, seconds: usize) {
+    use horizon_vita_core::blocks::World;
+    let sim = &app.sim;
+    let mut kinds = std::collections::BTreeMap::<String, i32>::new();
+    let open = |m: &&horizon_vita_core::mobs::Mob| { let e = m.eye().map(|v| v.floor() as i32); app.stream.light(e[0], e[1], e[2]).0 > 10 };
+    sim.mobs.iter().for_each(|m| *kinds.entry(format!("{:?}", m.kind().class)).or_default() += 1);
+    println!("{seconds} s: {} mobs, counted {:?}, {kinds:?}; {} monsters in the open; tick {:.2} ms", sim.mobs.len(), sim.count_by_category(), sim.mobs.iter().filter(|m| m.hostile()).filter(open).count(), app.ticking * 1000.0);
+    if std::env::var("PEOPLE").is_ok() {
+        for m in sim.mobs.iter().filter(|m| m.species.name() == "villager") {
+            println!("   {} {} at {:.1} {:.1} {:.1}  bed {:?}  work {:?} trade {} {}{} going {}", sim.time, m.id, m.at[0], m.at[1], m.at[2], m.home, m.mark, m.second, if m.baby() { "young " } else { "" }, if m.is(horizon_vita_core::mobs::flag::SLEEP) { "asleep" } else { "awake" }, !m.idle_nav());
+        }
+        let mut sites = std::collections::BTreeMap::<String, i32>::new();
+        sim.sites.all.iter().for_each(|s| *sites.entry(format!("{:?}", s.1)).or_default() += 1);
+        println!("   {sites:?}");
+        if seconds <= 20 {
+            let c = sim.player.pos.map(|v| v.floor() as i32);
+            for x in c[0] - 120..c[0] + 120 {
+                for z in c[2] - 120..c[2] + 120 {
+                    for y in 40..110 {
+                        if let Some(s) = app.stream.block(x, y, z).and_then(|b| app.blocks.get(b).site) {
+                            println!("   there: {s:?} {x} {y} {z}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -515,8 +543,11 @@ pub fn run() {
     for press in text("--press").iter().flat_map(|p| p.split(',')) {
         let (name, seconds) = press.split_once(':').unwrap_or((press, "0.05"));
         let p = pad(name);
-        for _ in 0..(seconds.parse::<f32>().expect("seconds") * 60.0).ceil() as usize {
+        for i in 0..(seconds.parse::<f32>().expect("seconds") * 60.0).ceil() as usize {
             frame(&mut app, &p);
+            if has("--census") && i % 1200 == 1199 {
+                census(&app, (i + 1) / 60);
+            }
         }
         // With `--down` the picture is taken while the last buttons are.
         if !has("--down") {

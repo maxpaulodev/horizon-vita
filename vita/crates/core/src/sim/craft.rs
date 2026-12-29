@@ -1,6 +1,7 @@
 //! Boats and minecarts (`AbstractBoat`, `AbstractMinecart` with `OldMinecartBehavior`, and the kinds of the latter).
 use super::*;
 use crate::blocks::point;
+use crate::currents::bath;
 use crate::mobs;
 use std::f32::consts::{PI, TAU};
 
@@ -93,6 +94,10 @@ impl Craft {
         let ([w, h], p) = (self.size().map(f64::from), self.at);
         let r = w / 2.0 + by;
         [p[0] - r, p[1] - by, p[2] - r, p[0] + r, p[1] + h + by, p[2] + r]
+    }
+    /// `isUnderWater`.
+    pub fn under_water(&self) -> bool {
+        matches!(self.lies, Lies::Under | Lies::UnderFlowing)
     }
     /// How many things it holds.
     pub fn places(&self) -> usize {
@@ -452,6 +457,7 @@ impl Craft {
 impl Sim {
     /// The craft or the mob one sits on, a tick on. `turn` and `ahead` as the stick has them.
     pub(super) fn sail(&mut self, land: &mut dyn Land, input: &Input) {
+        self.turned = 0.0;
         let mut crafts = std::mem::take(&mut self.crafts);
         let mut booms: Vec<([f64; 3], f32)> = Vec::new();
         let me = self.player.pos;
@@ -468,6 +474,10 @@ impl Sim {
             (c.last, c.last_yaw, c.last_pitch) = (c.at, c.yaw, c.pitch);
             c.hurt = (c.hurt - 1).max(0);
             c.damage = (c.damage - 1.0).max(0.0);
+            if matches!(c.make(), Make::Boat | Make::Cart) {
+                let by = bath(land.world(), c.at, c.size(), c.velocity).by;
+                (0..3).for_each(|k| c.velocity[k] += by[k]);
+            }
             let mine = c.riders.contains(&PLAYER);
             let gone = match c.make() {
                 Make::Boat => {
@@ -501,9 +511,11 @@ impl Sim {
                     self.player.sit(at);
                     // `clampRotation`: one can look no further round than the shoulders go.
                     if c.make() == Make::Boat {
+                        let was = self.player.yaw;
                         self.player.yaw += wrap(c.yaw - c.last_yaw);
                         let off = wrap(self.player.yaw - c.yaw);
                         self.player.yaw = c.yaw + off.clamp(-1.8326, 1.8326);
+                        self.turned = wrap(self.player.yaw - was);
                     }
                 } else if let Some(m) = self.mobs.iter_mut().find(|m| m.id == r) {
                     let animal = m.kind().class == mobs::Class::Creature;

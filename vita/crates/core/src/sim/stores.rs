@@ -213,11 +213,9 @@ impl Sim {
     /// `DefaultDispenseItemBehavior.spawnItem`.
     fn toss(&mut self, p: [i32; 3], d: [i32; 3], what: Stack) {
         let at: [f64; 3] = std::array::from_fn(|i| p[i] as f64 + 0.5 + d[i] as f64 * 0.7);
-        self.drop(Stack { count: 1, ..what }, [at[0], at[1] - if d[1] == 0 { 0.15625 } else { 0.125 }, at[2]]);
         let pace = self.random.float() * 0.1 + 0.2;
-        if let Some(new) = self.drops.last_mut().filter(|n| n.age == 0) {
-            new.velocity = std::array::from_fn(|i| d[i] as f32 * pace + if i == 1 { 0.2 } else { 0.0 });
-        }
+        let velocity = std::array::from_fn(|i| if i == 1 { 0.2 } else { d[i] as f32 * pace } + self.random.triangle() * 0.103365);
+        self.drop_at(Stack { count: 1, ..what }, [at[0], at[1] - if d[1] == 0 { 0.15625 } else { 0.125 }, at[2]], velocity, 0);
     }
     /// What a dispenser does with a thing; what is left of it, or `None` if it could not.
     fn send(&mut self, land: &mut dyn Land, p: [i32; 3], to: [i32; 3], d: [i32; 3], what: Stack) -> Option<&'static str> {

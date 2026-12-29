@@ -107,7 +107,7 @@ impl Sim {
             if land.blocks().get(old).kind == Kind::Chest && land.blocks().get(old).block != land.blocks().get(new).block && !self.stores.contains_key(&p) {
                 self.unlock(land, p);
                 if let Some(s) = self.stores.remove(&p) {
-                    s.items.into_iter().filter(|s| !s.empty()).for_each(|s| self.drop(s, middle(p)));
+                    s.items.into_iter().for_each(|s| self.spill(s, p));
                 }
             }
         }
@@ -117,7 +117,7 @@ impl Sim {
                 self.boxed = Some((p, s.items.into_iter().enumerate().filter(|s| !s.1.empty()).map(|(i, s)| (i as u8, s)).collect()));
                 continue;
             }
-            s.items.into_iter().filter(|s| !s.empty()).for_each(|s| self.drop(s, middle(p)));
+            s.items.into_iter().for_each(|s| self.spill(s, p));
         }
         for e in events {
             self.happen(land, e);
@@ -472,7 +472,7 @@ impl Sim {
                 if let Some(i) = items::by_name(land.blocks(), name.trim_start_matches("minecraft:")) {
                     let rest = self.inventory.give(Stack::new(i, 1));
                     if !rest.empty() {
-                        self.drop(rest, middle(p));
+                        self.pop(rest, p);
                     }
                 }
             }
@@ -491,7 +491,7 @@ impl Sim {
         let case = crate::loot::Case { is: &|k| land.blocks().property(id, k), tool: self.inventory.hand(), ..Default::default() };
         for f in crate::loot::from(table, &case, &mut self.random) {
             if let Some(s) = f.stack(land.blocks()) {
-                self.drop(s, middle(p));
+                self.pop(s, p);
             }
         }
     }
@@ -517,6 +517,10 @@ impl Sim {
                 self.hatch(p, Species::Tadpole, n);
             }
             "note_particle" => {
+                // `AllayAi.hearNoteblock`.
+                for m in self.mobs.iter_mut().filter(|m| m.species == Species::Allay && distance2(m.at, middle(p)) < 256.0 && m.home.is_none_or(|h| h == p)) {
+                    (m.home, m.count[3]) = (Some(p), 600);
+                }
                 let at = [p[0] as f64 + 0.5, p[1] as f64 + 1.2, p[2] as f64 + 0.5];
                 let note = count("note") as f32 / 24.0;
                 self.puff(Bit::Note, at, [note, 0.0, 0.0]);
@@ -534,7 +538,7 @@ impl Sim {
             }
             "pop_block_item" => {
                 if let Some(i) = land.blocks().item(land.blocks().get(id).block) {
-                    self.drop(Stack::new(i, 1), middle(p));
+                    self.pop(Stack::new(i, 1), p);
                 }
             }
             _ => {}

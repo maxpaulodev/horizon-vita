@@ -5,6 +5,7 @@ pub mod blocks;
 pub mod clock;
 pub mod deals;
 pub mod cull;
+pub mod currents;
 pub mod edit;
 pub mod effects;
 pub mod enchant;

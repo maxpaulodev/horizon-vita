@@ -127,7 +127,7 @@ fn a_hopper_moves_things_on_and_a_comparator_tells() {
     let stone = s.thing("stone", 2);
     s.put([0, 66, 4], "air");
     s.put([-1, 65, 4], "redstone_block");
-    s.sim.drop(stone, [0.5, 66.2, 4.5]);
+    s.sim.drop_at(stone, [0.5, 66.2, 4.5], [0.0; 3], 10);
     s.wait(30);
     assert_eq!(s.count([0, 64, 4]), 3);
     s.put([-1, 65, 4], "air");

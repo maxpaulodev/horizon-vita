@@ -79,7 +79,7 @@ impl Sim {
                 let Some(s) = f.stack(land.blocks()) else { continue };
                 let d = pull(h.at);
                 let far = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().sqrt();
-                self.drops.push(Drop { stack: s, at: h.at, last: h.at, velocity: [(d[0] * 0.1) as f32, (d[1] * 0.1 + far * 0.08) as f32, (d[2] * 0.1) as f32], age: 0 });
+                self.drop_at(s, h.at, [(d[0] * 0.1) as f32, (d[1] * 0.1 + far * 0.08) as f32, (d[2] * 0.1) as f32], 0);
             }
             let worth = self.random.int(6) + 1;
             self.reward(worth, me);

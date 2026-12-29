@@ -8,6 +8,10 @@ pub struct Orb {
     velocity: Vec3,
     pub worth: i32,
     pub age: i32,
+    /// How many of the same there are in one, and which of forty kinds it joins (`canMerge`).
+    count: i32,
+    kind: u8,
+    ticks: u32,
 }
 impl Orb {
     pub(super) fn push(&mut self, by: Vec3) {
@@ -68,6 +72,12 @@ impl Sim {
         while worth > 0 {
             let part = SIZES.iter().copied().find(|&s| worth >= s).unwrap_or(1);
             worth -= part;
+            // `tryMergeToExisting`.
+            let kind = self.random.int(40) as u8;
+            if let Some(o) = self.orbs.iter_mut().find(|o| o.kind == kind && o.worth == part && (0..3).all(|i| (o.at[i] + if i == 1 { 0.25 } else { 0.0 } - at[i]).abs() < 0.75)) {
+                (o.count, o.age) = (o.count + 1, 0);
+                continue;
+            }
             if self.orbs.len() >= 64 {
                 // There are enough to see: the last takes it in.
                 if let Some(o) = self.orbs.last_mut() {
@@ -76,7 +86,7 @@ impl Sim {
                 continue;
             }
             let velocity = [self.random.triangle() * 0.2, self.random.float() * 0.4, self.random.triangle() * 0.2];
-            self.orbs.push(Orb { at, last: at, velocity, worth: part, age: 0 });
+            self.orbs.push(Orb { at, last: at, velocity, worth: part, age: 0, count: 1, kind, ticks: 0 });
         }
     }
     /// A sum with a fraction: the fraction is a chance for one more.
@@ -114,11 +124,34 @@ impl Sim {
         let alive = !self.dead();
         self.picked = (self.picked - 1).max(0);
         let mut all = std::mem::take(&mut self.orbs);
+        // `scanForMerges`.
+        for i in 0..all.len() {
+            all[i].ticks += 1;
+            if all[i].count == 0 || all[i].ticks % 20 != 1 {
+                continue;
+            }
+            for j in 0..all.len() {
+                let (a, b) = (all[i], all[j]);
+                if i != j && b.count > 0 && (a.kind, a.worth) == (b.kind, b.worth) && (0..3).all(|k| (a.at[k] - b.at[k]).abs() < 1.0) {
+                    (all[i].count, all[i].age) = (a.count + b.count, a.age.min(b.age));
+                    all[j].count = 0;
+                }
+            }
+        }
         all.retain_mut(|o| {
+            if o.count == 0 {
+                return false;
+            }
             (o.age, o.last) = (o.age + 1, o.at);
             let b = o.at.map(|v| v.floor() as i32);
-            let wet = w.info(b[0], b[1], b[2]).is_some_and(|i| i.fluid);
-            if wet {
+            let soaked = crate::currents::bath(w, o.at, [0.5, 0.5], o.velocity.map(f64::from));
+            (0..3).for_each(|i| o.velocity[i] += soaked.by[i] as f32);
+            if w.info(b[0], b[1], b[2]).is_some_and(|i| i.lava) {
+                // It hops about in lava.
+                o.velocity = [self.random.triangle() * 0.2, 0.2, self.random.triangle() * 0.2];
+            }
+            // Its eyes are a little over its middle.
+            if soaked.water > 0.425 {
                 o.velocity = [o.velocity[0] * 0.99, (o.velocity[1] + 5e-4).min(0.06), o.velocity[2] * 0.99];
             } else {
                 o.velocity[1] -= 0.03;
@@ -133,7 +166,7 @@ impl Sim {
             let landed = got[1] != o.velocity[1] && o.velocity[1] < 0.0;
             (0..3).for_each(|i| o.at[i] += got[i] as f64);
             let slip = if landed { 0.6 * 0.98 } else { 0.98 };
-            o.velocity = [got[0] * slip, if landed { -o.velocity[1] * 0.9 * 0.98 } else { got[1] * 0.98 }, got[2] * slip];
+            o.velocity = [got[0] * slip, if landed { -o.velocity[1] * 0.4 } else { got[1] * 0.98 }, got[2] * slip];
             // One is taken up every other tick by whoever touches it.
             let near = (o.at[0] - me[0]).abs() < 1.55 && (o.at[2] - me[2]).abs() < 1.55 && (-1.0..2.3).contains(&(o.at[1] - me[1]));
             if alive && near && self.picked == 0 {
@@ -146,7 +179,10 @@ impl Sim {
                 if self.levels.level / 5 > before / 5 {
                     self.say("entity.player.levelup", me, self.levels.level.min(30) as f32 / 30.0 * 0.75, 1.0);
                 }
-                return false;
+                o.count -= 1;
+                if o.count == 0 {
+                    return false;
+                }
             }
             o.age < 6000
         });

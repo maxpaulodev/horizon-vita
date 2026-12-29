@@ -749,6 +749,22 @@ impl World for Stream {
             }
         }
     }
+    fn any(&self, from: [i32; 3], to: [i32; 3], wanted: std::ops::RangeInclusive<u16>) -> bool {
+        let floor = self.shared.header.min_section * 16;
+        // What of a run lies in such sixteen.
+        let part = |i: usize, n: i32| (from[i].max(n * 16) - n * 16) as usize..=(to[i].min(n * 16 + 15) - n * 16) as usize;
+        !wanted.is_empty() && (from[2] >> 4..=to[2] >> 4).any(|cz| (from[0] >> 4..=to[0] >> 4).any(|cx| {
+            let Some(c) = self.column(cx, cz) else { return false };
+            (from[1].max(floor)..=to[1]).any(|y| {
+                let y = (y - floor) as usize;
+                let Some(Some(s)) = c.sections.get(y / S) else { return false };
+                part(2, cz).any(|z| {
+                    let row = index(0, y % S, z);
+                    s.blocks[row + part(0, cx).start()..=row + part(0, cx).end()].iter().any(|b| wanted.contains(b))
+                })
+            })
+        }))
+    }
     fn light(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
         let Some(c) = self.column(x >> 4, z >> 4) else { return (0, 0) };
         let y = y - self.shared.header.min_section * 16;
@@ -1122,6 +1138,18 @@ mod tests {
         assert!(s.set(40, 17, 40, 3));
         assert_eq!((s.block(40, 17, 40), s.settled((0, 0), 8)), (Some(3), true));
         assert!(s.set(40, 17, 40, 0) && !s.settled((0, 0), 8));
+    }
+    #[test]
+    fn a_block_is_found_to_be_about_in_whichever_column_it_lies() {
+        let (mut s, _) = land("any");
+        let at = [-17, 33, 16];
+        assert!(s.set(at[0], at[1], at[2], 3));
+        for (from, to, there) in [([-40, 30, -8], [8, 36, 40], true), (at, at, true), ([-16, 30, -8], [8, 36, 40], false), ([-40, 34, -8], [8, 36, 40], false), ([-40, 30, -8], [8, 36, 15], false)] {
+            assert_eq!(s.any(from, to, 2..=3), there, "{from:?} to {to:?}");
+        }
+        #[allow(clippy::reversed_empty_ranges)]
+        let none = 1..=0;
+        assert!(!s.any([-40, 0, -8], [8, 36, 40], none));
     }
     #[test]
     fn the_view_is_as_round_as_the_originals() {

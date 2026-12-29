@@ -2,7 +2,6 @@
 //! game's `CustomSpawner`s), what buildings came with, spawners, nests, and what blows leave behind.
 use super::*;
 use crate::format::BIOMES;
-use crate::blocks::SEA;
 use crate::mobs::goals::Site;
 use crate::mobs::{Class, Goes, Ill, Lying, Place, Ware, Who, flag, grow};
 
@@ -94,32 +93,9 @@ pub struct Fang {
     by: u32,
 }
 
-/// The mobs there may be of each class. The game has 70, 10, 15, 5, 5, 5 and 20 for as much land as is loaded here; there
-/// are fewer monsters and fish for the console's sake.
-const CAPS: [(Class, usize); 7] = [(Class::Monster, 36), (Class::Creature, 10), (Class::Ambient, 8), (Class::Axolotl, 4), (Class::Cave, 4), (Class::Water, 5), (Class::Fish, 14)];
-/// No more than these together, whatever happens.
-const MOST: usize = 140;
 /// Mobs further than this many columns from the player are put away until one comes back.
 const NEAR: i32 = 9;
 
-fn tag(what: Species, n: &str) -> bool {
-    use Species as S;
-    let turf = n == "grass_block";
-    let snow = matches!(n, "snow" | "snow_block");
-    match what {
-        S::Armadillo => turf || matches!(n, "red_sand" | "coarse_dirt") || n.ends_with("terracotta"),
-        S::Axolotl => n == "clay",
-        S::Camel | S::Turtle => matches!(n, "sand" | "red_sand" | "suspicious_sand"),
-        S::Fox | S::Wolf => turf || snow || matches!(n, "podzol" | "coarse_dirt"),
-        S::Frog => turf || matches!(n, "mud" | "mangrove_roots" | "muddy_mangrove_roots"),
-        S::Goat => turf || snow || matches!(n, "stone" | "packed_ice" | "gravel"),
-        S::Mooshroom => n == "mycelium",
-        S::Parrot => turf || n.ends_with("_leaves") || n.ends_with("_log") || n.ends_with("_wood"),
-        S::Rabbit => turf || snow || n == "sand",
-        S::Bat => matches!(n, "stone" | "granite" | "diorite" | "andesite" | "tuff" | "deepslate"),
-        _ => turf,
-    }
-}
 /// An item as mobs see it.
 fn ware(blocks: &Blocks, item: u16) -> Ware<'_> {
     match Thing::of(item) {
@@ -130,7 +106,7 @@ fn ware(blocks: &Blocks, item: u16) -> Ware<'_> {
         }
     }
 }
-fn name_of(b: u8) -> &'static str {
+pub(super) fn name_of(b: u8) -> &'static str {
     BIOMES.get(b as usize).copied().unwrap_or("plains")
 }
 
@@ -158,14 +134,18 @@ impl Sim {
         self.mobs.push(m);
         id
     }
-    /// `DifficultyInstance.getSpecialMultiplier` on normal difficulty: it grows with the age of the world, the moon
-    /// and the time somebody has spent about a place.
+    /// `DifficultyInstance.getSpecialMultiplier`.
     pub fn hardship(&self, at: [f64; 3]) -> f32 {
+        ((self.effective_difficulty(at) - 2.0) / 2.0).clamp(0.0, 1.0)
+    }
+    /// `DifficultyInstance.calculateDifficulty` on normal difficulty: it grows with the age of the world, the moon and
+    /// the time somebody has spent about a place.
+    pub fn effective_difficulty(&self, at: [f64; 3]) -> f32 {
         let ticks = self.days as f32 * clock::DAY as f32 + self.time as f32;
         let world = ((ticks - 72_000.0) / 1_440_000.0).clamp(0.0, 1.0) * 0.25;
         let lived = self.lived.get(&region(at)).copied().unwrap_or(0) as f32;
         let place = (lived / 3_600_000.0).min(1.0) * 0.75 + (clock::moon(self.days) * 0.25).clamp(0.0, world);
-        ((2.0 * (0.75 + world + place) - 2.0) / 2.0).clamp(0.0, 1.0)
+        2.0 * (0.75 + world + place)
     }
     /// Counts the time spent about a place, a second at a time.
     pub(super) fn dwell(&mut self) {
@@ -181,11 +161,29 @@ impl Sim {
     /// `Mob.populateDefaultEquipmentSlots` for those that may wear something.
     fn arm(&mut self, m: &mut Mob) {
         use Species as S;
-        if !matches!(m.species, S::Zombie | S::Husk | S::ZombieVillager | S::Skeleton | S::Stray | S::Bogged | S::Parched) {
-            return;
-        }
         let hard = self.hardship(m.at);
         let r = &mut self.random;
+        let bony = matches!(m.species, S::Skeleton | S::Stray | S::Bogged | S::Parched);
+        if m.species == S::Slime {
+            // `setSpawnSize`.
+            let scale = r.int(3);
+            mobs::grow(m, 1 << (scale + (scale < 2 && r.float() < 0.5 * hard) as i32));
+        }
+        if m.species.zombie() || bony {
+            m.loots = r.float() < 0.55 * hard;
+        }
+        if m.species.zombie() {
+            // `Zombie.handleAttributes`: some see far, and a few lead the others.
+            let far = r.double() as f32 * 1.5 * hard;
+            m.range *= 1.0 + if far > 1.0 { far } else { 0.0 };
+            if r.float() < 0.05 * hard {
+                m.most *= 2.0 + r.double() as f32 * 3.0;
+                m.health = m.most;
+            }
+        }
+        if !matches!(m.species, S::Zombie | S::Husk | S::ZombieVillager) && !bony {
+            return;
+        }
         if r.float() >= 0.15 * hard {
             return;
         }
@@ -211,7 +209,9 @@ impl Sim {
         let held = self.inventory.hand();
         let sight = math::forward(self.player.yaw, self.player.pitch);
         let blocks = land.blocks();
-        let prey = Prey { at: self.player.pos, eye: self.eye(), alive: !self.dead(), hunted: self.survival, holds: (!held.empty()).then(|| ware(blocks, held.item)), sneaks: self.sneaking, runs: self.sprinting, velocity: self.player.velocity, sight, swims: self.player.swimming, wet: self.player.wet, health: self.health, ills: mobs::ills(&self.ills) };
+        let (hat, worn) = (self.inventory.armor[0], self.inventory.armor.iter().filter(|s| !s.empty()).count());
+        let veil = if self.ills.has(crate::effects::INVISIBLE) { 0.7 * (worn as f64 / 4.0).max(0.1) } else { 1.0 };
+        let prey = Prey { at: self.player.pos, eye: self.eye(), alive: !self.dead(), hunted: self.survival, holds: (!held.empty()).then(|| ware(blocks, held.item)), sneaks: self.sneaking, runs: self.sprinting, velocity: self.player.velocity, sight, swims: self.player.swimming, wet: self.player.wet, health: self.health, ills: mobs::ills(&self.ills), mask: if hat.empty() { "" } else { ware(blocks, hat.item).name }, veil, sails: self.craft.is_some() || self.mount.is_some_and(|id| self.mobs.iter().any(|m| m.id == id && m.species == Species::Nautilus)) };
         let dark = clock::darkness(self.time as f32, self.weather.light());
         let rain = self.weather.rain > 0.2;
         let mut mobs = std::mem::take(&mut self.mobs);
@@ -220,16 +220,17 @@ impl Sim {
         // Those on land that is not loaded wait for it.
         let mut seen: Vec<Seen> = Vec::with_capacity(mobs.len());
         seen.extend(mobs.iter().filter(|m| m.alive() && there(m)).map(Mob::seen));
-        let lying: Vec<Lying> = self.drops.iter().filter(|d| d.age > 10).map(|d| Lying { ware: ware(blocks, d.stack.item), at: d.at }).collect();
+        let lying: Vec<Lying> = self.drops.iter().filter(|d| d.wait == 0).map(|d| Lying { ware: ware(blocks, d.stack.item), at: d.at }).collect();
         // Whoever struck the player is forgotten after five seconds.
         let (quarry, bane) = (self.quarry, self.bane.filter(|b| self.ticks.wrapping_sub(b.1) < 100));
         let hives: Vec<([i32; 3], u8)> = self.hives.iter().filter(|h| distance2(middle(*h.0), prey.at) < 128.0 * 128.0).map(|h| (*h.0, h.1.bees)).collect();
         self.sites.look(land.world(), &mobs, prey.at, self.ticks);
         let sites = std::mem::take(&mut self.sites.all);
         let time = self.time % 24000;
+        let noises = std::mem::take(&mut self.noises);
         let count = mobs.len().max(1);
         let first = self.ticks as usize % count;
-        let mut paths = 2;
+        let mut paths = mobs::PATHS;
         for i in 0..mobs.len() {
             // Another one is first each tick, so that all get their turn at looking for a way.
             let m = &mut mobs[(first + i) % count];
@@ -245,19 +246,46 @@ impl Sim {
                 }
                 m.growth -= m.growth.signum() * m.growth.abs().min(3);
             }
-            let mut cx = Cx { w: land.world(), player: &prey, others: &seen, lying: &lying, dark, rain, thunder: self.weather.thundering && rain, paths, quarry, bane, hives: &hives, sites: &sites, time, events: &mut events };
+            // One that rides another mob goes about on its legs.
+            let i = (first + i) % count;
+            let on = mobs[i].mount.and_then(|id| mobs.iter().position(|o| o.id == id && o.alive()));
+            if let Some(k) = on {
+                mobs[k].driven = true;
+                mobs[i].seated = Some((mobs[k].walker(), mobs[k].medium()));
+                mobs[i].nav = std::mem::take(&mut mobs[k].nav);
+                mobs[i].moving = mobs::Move::Wait;
+            } else if mobs[i].rider.is_none_or(|r| r == craft::PLAYER) {
+                mobs[i].driven = false;
+            }
+            let m = &mut mobs[i];
+            let mut cx = Cx { w: land.world(), player: &prey, others: &seen, lying: &lying, dark, rain, thunder: self.weather.thundering && rain, paths, quarry, bane, hives: &hives, sites: &sites, time, noises: &noises, events: &mut events };
             m.tick(&mut cx);
             paths = cx.paths;
-            // Those that belong to no place do not stay where nobody is.
-            let k = m.kind();
-            let tame = matches!(k.class, Class::Creature | Class::People) || m.is(flag::KEEP | flag::TAME) || m.species == Species::ElderGuardian;
-            if !tame {
-                let far = distance2(m.at, prey.at);
-                let gone = if k.class == Class::Fish { 64.0 } else { 128.0 };
-                m.idle = if far > 32.0 * 32.0 { m.idle + 1 } else { 0 };
-                if far > gone * gone || m.idle > 600 && self.random.int(800) == 0 {
+            if let Some(k) = on {
+                let m = &mut mobs[i];
+                let (nav, moving) = (std::mem::take(&mut m.nav), m.moving);
+                m.seated = None;
+                mobs[k].nav = nav;
+                if moving != mobs::Move::Wait {
+                    mobs[k].moving = moving;
+                }
+            }
+            let m = &mut mobs[i];
+            // `Mob.checkDespawn`. Those in the light forget sooner (`Monster.updateNoActionTime`).
+            let far = distance2(m.at, prey.at);
+            let e = m.eye().map(|v| v.floor() as i32);
+            let (sky, block) = land.light(e[0], e[1], e[2]);
+            let lit = m.hostile() && sky.saturating_sub(dark).max(block) > 12;
+            let ticks = if slow { 4 } else { 1 };
+            m.idle += ticks * if lit { 3 } else { 1 };
+            if !m.stays() && m.goes_away() {
+                let gone = if m.kind().class == Class::Fish { 64.0 } else { 128.0 };
+                if far > gone * gone || m.idle > 600 && far > 1024.0 && self.random.int(800 / ticks) == 0 {
                     (m.health, m.dying) = (0.0, 100);
                 }
+            }
+            if far < 1024.0 {
+                m.idle = 0;
             }
             if m.fire > 0 && self.random.int(3) == 0 {
                 let at = [m.at[0] + self.random.triangle() as f64 * 0.4, m.at[1] + self.random.double() * m.height() as f64, m.at[2] + self.random.triangle() as f64 * 0.4];
@@ -310,8 +338,154 @@ impl Sim {
         mobs.retain(|m| m.alive() || m.dying < 20);
         mobs.append(&mut self.mobs);
         self.mobs = mobs;
+        self.perch();
+        self.loot();
+        self.dance();
         self.carry_out(land, events);
         self.snap(land.world());
+    }
+    /// `Mob.aiStep` and `equipItemIfPossible`: some of the dead put on and take up what lies at their feet, if it is
+    /// better than what they have. Blocks they leave.
+    fn loot(&mut self) {
+        use Species as S;
+        if self.drops.is_empty() {
+            return;
+        }
+        for i in 0..self.mobs.len() {
+            let m = &self.mobs[i];
+            if !m.loots || !m.alive() {
+                continue;
+            }
+            let b = m.bounds(0.0);
+            let near = |at: [f64; 3]| at[0] > b[0] - 1.1 && at[0] < b[3] + 1.1 && at[2] > b[2] - 1.1 && at[2] < b[5] + 1.1 && at[1] > b[1] - 0.25 && at[1] < b[4];
+            let Some(k) = self.drops.iter().position(|d| d.wait == 0 && near(d.at)) else { continue };
+            let new = self.drops[k].stack;
+            let (Some(t), Some(info)) = (Thing::of(new.item), new.info()) else { continue };
+            let bony = matches!(m.species, S::Skeleton | S::Stray | S::Bogged | S::Parched);
+            if t.name() == "glow_ink_sac" || t.name().ends_with("_spear") && (bony || m.species == S::Drowned) {
+                continue;
+            }
+            let plate = |s: &Stack| s.info().and_then(|i| i.armor).map_or((0, 0.0), |a| (a.1, a.2));
+            let slot = info.armor.map(|a| a.0).filter(|&a| m.wears[a].empty() || plate(&new) > plate(&m.wears[a]));
+            let loved = match m.species {
+                S::Drowned => "trident",
+                S::Frostbite => "ice_ball",
+                _ if bony => "bow",
+                _ => "",
+            };
+            let takes = match m.held {
+                None => true,
+                Some(_) if info.armor.is_some() => false,
+                Some(h) if h.name() == loved || t.name() == loved => h.name() != loved,
+                Some(h) => t.item().damage > h.item().damage,
+            };
+            if slot.is_none() && !takes {
+                continue;
+            }
+            let one = Stack { count: 1, ..new };
+            let at = self.drops[k].at;
+            self.drops[k].stack.count -= 1;
+            if self.drops[k].stack.count == 0 {
+                self.drops.remove(k);
+            }
+            let kept = |m: &Mob, bit: u8| m.sure & bit != 0;
+            let m = &mut self.mobs[i];
+            m.set(flag::KEEP, true);
+            let old = match slot {
+                Some(a) => {
+                    let sure = kept(m, 1 << a);
+                    m.sure |= 1 << a;
+                    (std::mem::replace(&mut m.wears[a], one), sure)
+                }
+                None => {
+                    let sure = kept(m, 16);
+                    let old = m.held.map_or(Stack::default(), |h| Stack::new(h.id(), 1));
+                    m.arm_with(t.name());
+                    m.sure |= 16;
+                    (old, sure)
+                }
+            };
+            if !old.0.empty() && (old.1 || (self.random.float() - 0.1).max(0.0) < 0.085) {
+                self.drop(old.0, at);
+            }
+            self.say("entity.item.pickup", at, 0.2, 2.0);
+        }
+    }
+    /// `Ravager.blockedByItem`: a shield stuns it, or it throws back whoever holds that.
+    fn stopped(&mut self, by: u32) {
+        let me = self.player.pos;
+        let Some(m) = self.mobs.iter_mut().find(|m| m.id == by && m.species == Species::Ravager && m.count[2] == 0) else { return };
+        if self.random.int(2) == 0 {
+            m.count[1] = 40;
+            let at = m.at;
+            self.say("entity.ravager.stunned", at, 1.0, 1.0);
+        } else {
+            let d = [(me[0] - m.at[0]) as f32, (me[2] - m.at[2]) as f32];
+            let l = (d[0] * d[0] + d[1] * d[1]).max(1e-3);
+            let v = &mut self.player.velocity;
+            *v = [v[0] + d[0] / l * 4.0, v[1] + 0.2, v[2] + d[1] / l * 4.0];
+        }
+    }
+    /// `Ravager.roar`: it hurts all but its own kind, and throws them back.
+    fn roar(&mut self, events: &mut Vec<Event>, by: u32) {
+        let Some(m) = self.mobs.iter().find(|m| m.id == by) else { return };
+        let (b, at) = (m.bounds(0.0), m.at);
+        let near = |o: [f64; 6]| (0..3).all(|i| o[i] < b[i + 3] + 4.0 && o[i + 3] > b[i] - 4.0);
+        for o in self.mobs.iter_mut().filter(|o| o.id != by && o.alive() && o.species != Species::Ravager && near(o.bounds(0.0))) {
+            if !o.species.illager() {
+                o.damage(6.0, Some(at), Some(mobs::Who::Mob(by)), events);
+            }
+            let d = [(o.at[0] - at[0]) as f32, (o.at[2] - at[2]) as f32];
+            let l = (d[0] * d[0] + d[1] * d[1]).max(1e-3);
+            let v = &mut o.velocity;
+            *v = [v[0] + d[0] / l * 4.0, v[1] + 0.2, v[2] + d[1] / l * 4.0];
+        }
+        let p = self.player.pos;
+        if near([p[0] - 0.3, p[1], p[2] - 0.3, p[0] + 0.3, p[1] + 1.8, p[2] + 0.3]) {
+            self.bane = Some((by, self.ticks));
+            self.harm(6.0, Cause::Blow(at));
+        }
+    }
+    /// `setRecordPlayingNearby`: parrots dance beside a jukebox that plays, allays within ten blocks of it.
+    fn dance(&mut self) {
+        let tunes: Vec<[f64; 3]> = self.fittings.iter().filter(|f| f.1.ticks > 0 && f.1.item.info().is_some_and(|i| i.disc.is_some())).map(|f| middle(*f.0)).collect();
+        for m in self.mobs.iter_mut().filter(|m| matches!(m.species, Species::Parrot | Species::Allay)) {
+            let far: f64 = if m.species == Species::Parrot { 3.46 } else { 10.0 };
+            m.set(flag::DANCE, tunes.iter().any(|t| distance2(*t, m.at) < far * far));
+        }
+    }
+    /// `LandOnOwnersShoulderGoal` and `ServerPlayer.handleShoulderEntities`: up to two tame parrots sit on the player's
+    /// shoulders until the player falls, swims or flies.
+    fn perch(&mut self) {
+        use Species as S;
+        let p = &self.player;
+        let stands = p.on_ground && !p.wet && !p.flying && self.mount.is_none() && self.craft.is_none() && !self.dead();
+        let (me, high, r) = (p.pos, p.height() as f64, crate::player::WIDTH as f64 / 2.0);
+        if stands && self.perched.len() < 2 {
+            let meets = |m: &Mob| {
+                let b = m.bounds(0.0);
+                b[0] < me[0] + r && b[3] > me[0] - r && b[2] < me[2] + r && b[5] > me[2] - r && b[1] < me[1] + high && b[4] > me[1]
+            };
+            if let Some(i) = self.mobs.iter().position(|m| m.species == S::Parrot && m.alive() && m.is(flag::TAME) && !m.is(flag::SIT) && m.tie.is_none() && m.mount.is_none() && m.age - m.count[7] > 100 && meets(m)) {
+                let m = self.mobs.remove(i);
+                self.perched.push((m, self.ticks));
+            }
+        }
+        let leaves = self.player.fall > 0.5 || self.player.wet || self.player.flying || self.dead();
+        if leaves && self.perched.iter().all(|m| self.ticks.wrapping_sub(m.1) > 20) {
+            for (mut m, _) in std::mem::take(&mut self.perched) {
+                (m.at, m.velocity, m.count[7]) = ([me[0], me[1] + 0.7, me[2]], [0.0; 3], m.age);
+                m.settle();
+                self.mobs.push(m);
+            }
+        }
+        for i in 0..self.perched.len() {
+            if self.random.int(200) == 0 {
+                self.say("entity.parrot.ambient", self.eye(), 1.0, 1.0);
+            }
+            // They see where they are.
+            self.perched[i].0.at = me;
+        }
     }
     /// What one leaves when it is gone for good.
     fn leave(&mut self, land: &mut dyn Land, m: &Mob, events: &mut Vec<Event>) {
@@ -335,7 +509,7 @@ impl Sim {
         if matches!(m.tie, Some(Tie::Player | Tie::Post(_))) {
             self.drop_lead(at);
         }
-        if !self.survival || m.baby() && !m.hostile() || m.swell >= mobs::FUSE {
+        if m.baby() && !m.hostile() || m.swell >= mobs::FUSE {
             return;
         }
         if m.by_player {
@@ -349,6 +523,9 @@ impl Sim {
                 _ if m.hostile() => if m.baby() { 12 } else { 5 },
                 _ => 1 + self.random.int(3),
             };
+            // `Mob.getBaseExperienceReward`: more for what it wears.
+            let worn = m.wears.iter().map(|w| !w.empty()).chain([m.held.is_some()]).filter(|w| *w && m.hostile()).count();
+            let points = points + (0..worn).map(|_| 1 + self.random.int(3)).sum::<i32>();
             self.reward(points, at);
         }
         for f in self.remains(m) {
@@ -365,15 +542,17 @@ impl Sim {
             self.drop(s, at);
         }
         // `Mob.dropCustomDeathLoot`: what it wore and held, seldom, and worn out.
-        if m.by_player {
-            let held = m.held.filter(|_| m.hostile() && m.species != Species::Witch).map(|t| Stack::new(t.id(), 1));
-            for s in m.wears.into_iter().chain(held).filter(|s| !s.empty()) {
-                if self.random.float() < 0.085 + 0.01 * m.looting as f32 {
-                    let lasts = s.info().map_or(0, |i| i.lasts as i32);
-                    let worn = if lasts > 0 { let n = 1 + self.random.int((lasts - 3).max(1)); (lasts - self.random.int(n)) as u16 } else { 0 };
-                    self.drop(Stack { worn: worn.min(lasts.max(1) as u16 - 1), ..s }, at);
-                }
+        let held = m.held.filter(|_| m.hostile() && m.species != Species::Witch).map(|t| Stack::new(t.id(), 1)).unwrap_or_default();
+        for (i, s) in m.wears.into_iter().chain([held]).enumerate().filter(|s| !s.1.empty()) {
+            let sure = m.sure >> i & 1 != 0;
+            if sure || m.by_player && self.random.float() < 0.085 + 0.01 * m.looting as f32 {
+                let lasts = s.info().map_or(0, |i| i.lasts as i32);
+                let worn = if lasts > 0 && !sure { let n = 1 + self.random.int((lasts - 3).max(1)); (lasts - self.random.int(n)) as u16 } else { s.worn };
+                self.drop(Stack { worn: worn.min(lasts.max(1) as u16 - 1), ..s }, at);
             }
+        }
+        if m.sure & 32 != 0 && let Some(t) = Thing::named("nautilus_shell") {
+            self.drop(Stack::new(t.id(), 1), at);
         }
         // What an enderman carried, or a fox had in its mouth.
         if m.carries != 0 {
@@ -396,11 +575,16 @@ impl Sim {
                 Event::Hurt { who, damage, from, by, ill, push } => {
                     let struck = match who {
                         Who::Player => {
-                            if self.survival && !self.dead() && self.hurt == 0 {
+                            if self.survival && !self.dead() {
+                                let blocked = damage > 0.0 && self.hurt == 0 && self.blocks_from(from);
+                                let mut got = damage == 0.0;
                                 if damage > 0.0 {
                                     self.bane = Some((by, self.ticks));
-                                    self.harm(damage, Cause::Blow(from));
-                                    if push > 0.0 {
+                                    got = self.takes(damage, Cause::Blow(from));
+                                    if blocked {
+                                        self.stopped(by);
+                                    }
+                                    if got && push > 0.0 {
                                         // `LivingEntity.knockback` once more, as hard as this one hits.
                                         let (x, z) = ((self.player.pos[0] - from[0]) as f32, (self.player.pos[2] - from[2]) as f32);
                                         let l = x.hypot(z).max(1e-3);
@@ -408,10 +592,10 @@ impl Sim {
                                         *v = [v[0] / 2.0 + x / l * push, (v[1] / 2.0 + push).min(0.4), v[2] / 2.0 + z / l * push];
                                     }
                                 }
-                                if let Some(ill) = ill {
+                                if let Some(ill) = ill.filter(|_| got) {
                                     self.sicken(ill);
                                 }
-                                true
+                                got
                             } else {
                                 false
                             }
@@ -465,7 +649,25 @@ impl Sim {
                     }
                 }
                 Event::Shoot { shot, from, velocity, by, damage } => self.send_off(shot, from, velocity, by, damage),
-                Event::Explode { at, power } => self.explode(land, at, power),
+                Event::Explode { at, power } => {
+                    let alive: Vec<u32> = self.mobs.iter().filter(|m| m.alive()).map(|m| m.id).collect();
+                    self.explode(land, at, power);
+                    // `charged_creeper/root`: a creeper that lightning struck leaves the head of one it kills.
+                    if power == 6.0 && let Some((s, at)) = self.mobs.iter().find(|m| !m.alive() && alive.contains(&m.id) && matches!(m.species, Species::Creeper | Species::Skeleton | Species::Zombie)).map(|m| (m.species, m.at)) {
+                        let head = match s {
+                            Species::Creeper => "creeper_head",
+                            Species::Skeleton => "skeleton_skull",
+                            _ => "zombie_head",
+                        };
+                        let s = self.made(land.blocks(), head, 1, Default::default());
+                        self.drop(s, at);
+                    }
+                }
+                Event::Roar { by } => {
+                    let mut more = Vec::new();
+                    self.roar(&mut more, by);
+                    events.extend(more);
+                }
                 Event::Baby { species, at, color, look, partner } => {
                     let id = self.birth(species, at, true);
                     let other = self.mobs.iter().find(|m| m.id == partner).map(|m| (m.look, m.color));
@@ -537,7 +739,7 @@ impl Sim {
                 }
                 Event::Birth { species, at, size, look, baby, by } => {
                     // There is always room for the parts of one that came apart.
-                    if self.mobs.len() < MOST + if matches!(species, Species::Slime | Species::SulfurCube) { 60 } else { 0 } {
+                    if self.mobs.len() < spawner::MOST + if matches!(species, Species::Slime | Species::SulfurCube) { 60 } else { 0 } {
                         let id = self.birth(species, at, baby);
                         let foe = self.mobs.iter().find(|m| m.id == by).and_then(|m| m.foe);
                         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
@@ -735,198 +937,12 @@ impl Sim {
         if !self.wild {
             return;
         }
-        for _ in 0..2 {
+        for _ in 0..6 {
             self.people(land.world());
         }
         self.dens(land);
-        self.wanderers(land.world());
-        let mut counts = [0; CAPS.len()];
-        for m in self.mobs.iter().filter(|m| !m.is(flag::KEEP | flag::TAME)) {
-            if let Some(i) = CAPS.iter().position(|c| c.0 == m.kind().class) {
-                counts[i] += 1;
-            }
-        }
-        for (i, (class, cap)) in CAPS.into_iter().enumerate() {
-            let rare = class == Class::Creature;
-            // Land full of cattle still has its monsters at night.
-            let most = if class == Class::Monster { MOST + cap } else { MOST };
-            if self.mobs.len() >= most || counts[i] >= cap || class == Class::Monster && !self.survival || rare && !self.ticks.is_multiple_of(400) {
-                continue;
-            }
-            // The game tries once in every column; here a few are tried, more while there are few mobs.
-            let tries = if rare { 40 } else if class == Class::Monster { 3 + (cap - counts[i]) / 6 } else { 1 };
-            for _ in 0..tries {
-                self.pack(land.world(), class, most);
-            }
-        }
-    }
-    /// `spawnCategoryForPosition`.
-    fn pack(&mut self, w: &dyn World, class: Class, full: usize) {
-        let me = self.player.pos;
-        let sx = me[0].floor() as i32 + self.random.int(257) - 128;
-        let sz = me[2].floor() as i32 + self.random.int(257) - 128;
-        let (lo, hi) = w.heights();
-        let Some(top) = top(w, sx, sz, hi) else { return };
-        let y = lo + self.random.int(top + 2 - lo);
-        if w.info(sx, y, sz).is_none_or(|i| i.solid()) {
-            return;
-        }
-        let mut born = 0;
-        for _ in 0..3 {
-            let (mut x, mut z) = (sx, sz);
-            let mut choice: Option<(Species, i32)> = None;
-            let mut first = None;
-            let mut most = 1 + self.random.int(4);
-            let mut i = 0;
-            while i < most {
-                i += 1;
-                x += self.random.int(6) - self.random.int(6);
-                z += self.random.int(6) - self.random.int(6);
-                let at = [x as f64 + 0.5, y as f64, z as f64 + 0.5];
-                let far = distance2(at, me);
-                if far <= 24.0 * 24.0 || far > if class == Class::Fish { 64.0f64.powi(2) } else { 128.0f64.powi(2) } {
-                    continue;
-                }
-                let (s, group) = match choice {
-                    Some(c) => c,
-                    None => {
-                        let Some(c) = self.choose(w, class, [x, y, z]) else { break };
-                        most = c.1;
-                        choice = Some(c);
-                        c
-                    }
-                };
-                let _ = group;
-                if !self.may(w, s, [x, y, z]) {
-                    continue;
-                }
-                let baby = class == Class::Creature && self.random.int(20) == 0;
-                let id = self.appear(w, s, at, baby && !matches!(s.kind().young, mobs::Young::None), first);
-                first = first.or(Some(id));
-                self.company(w, id);
-                born += 1;
-                if born >= if matches!(s, Species::Cod | Species::TropicalFish | Species::Wolf) { 8 } else { 4 } || self.mobs.len() >= full {
-                    return;
-                }
-            }
-        }
-    }
-    /// One of those that live in a place, by weight, and how many come at once.
-    fn choose(&mut self, w: &dyn World, class: Class, p: [i32; 3]) -> Option<(Species, i32)> {
-        // Some buildings have inhabitants of their own, or want none.
-        match w.built(p) {
-            Some("swamp_hut") if class == Class::Monster => return Some((Species::Witch, 1)),
-            Some("swamp_hut") if class == Class::Creature => return Some((Species::Cat, 1)),
-            Some("pillager_outpost") if class == Class::Monster => return Some((Species::Pillager, 1)),
-            Some("monument") if class == Class::Monster => return Some((Species::Guardian, 2 + self.random.int(3))),
-            Some("monument") if matches!(class, Class::Axolotl | Class::Cave) => return None,
-            Some("trial_chambers" | "ancient_city") => return None,
-            _ => {}
-        }
-        let Some(pack) = crate::pack::pack() else {
-            let all: &[Species] = match class {
-                Class::Creature => &Species::ALL[..4],
-                Class::Monster => &Species::ALL[4..8],
-                _ => return None,
-            };
-            return Some((all[self.random.int(4) as usize], 4));
-        };
-        let name = name_of(w.biome(p));
-        let biome = pack.biomes.iter().find(|b| b.name == name)?;
-        let of = |m: &&(u8, u16, u8, u8)| Species::ALL[m.0 as usize].kind().class == class;
-        let whole: i32 = biome.list.iter().filter(of).map(|m| m.1 as i32).sum();
-        // Rivers have fewer fish.
-        if whole == 0 || class == Class::Fish && name.ends_with("river") && self.random.float() < 0.98 {
-            return None;
-        }
-        let mut n = self.random.int(whole);
-        let m = biome.list.iter().filter(of).find(|m| {
-            n -= m.1 as i32;
-            n < 0
-        })?;
-        Some((Species::ALL[m.0 as usize], m.2 as i32 + self.random.int(m.3 as i32 - m.2 as i32 + 1)))
-    }
-    /// `SpawnPlacements.checkSpawnRules` of each, with room for its box.
-    fn may(&mut self, w: &dyn World, s: Species, p: [i32; 3]) -> bool {
-        use Species as S;
-        let [x, y, z] = p;
-        let (Some(here), Some(below)) = (w.info(x, y, z), w.info(x, y - 1, z)) else { return false };
-        let water = |i: &crate::blocks::Info| i.fluid && !i.lava;
-        let k = s.kind();
-        let (sky, block) = w.light(x, y, z);
-        let bright = sky.max(block) > 8;
-        let now = sky.saturating_sub(clock::darkness(self.time as f32, self.weather.light())).max(block);
-        let sinks = matches!(k.goes, Goes::Fish | Goes::Squid | Goes::Swim | Goes::Guard) || matches!(s, S::Axolotl | S::Drowned);
-        if sinks {
-            if !water(here) || w.info(x, y + 1, z).is_none_or(|i| i.solid()) {
-                return false;
-            }
-        } else {
-            let stands = below.solid() && !matches!(below.block, "bedrock" | "magma_block") || matches!(s, S::Parrot | S::Ocelot) && below.kind == Kind::Leaves || s == S::PolarBear && below.block == "ice";
-            let empty = |i: Option<&crate::blocks::Info>| i.is_some_and(|i| i.boxes.is_empty() && !i.fluid && !i.block.contains("rail") && !matches!(i.block, "sweet_berry_bush" | "powder_snow" | "fire"));
-            if !stands || !empty(Some(here)) || !empty(w.info(x, y + 1, z)) {
-                return false;
-            }
-        }
-        if !mobs::room(w, s, 1.0, p) {
-            return false;
-        }
-        let ground = below.block;
-        // `Monster.isDarkEnoughToSpawn`.
-        let mut dark = || block == 0 && sky as i32 <= self.random.int(32) && now as i32 <= self.random.int(8);
-        let open = sky == 15;
-        let shallow = (SEA - 13..=SEA).contains(&y) && water(below) && w.info(x, y + 1, z).is_some_and(water);
-        match s {
-            S::Axolotl => tag(s, ground),
-            S::Cod | S::Pufferfish | S::Salmon | S::Dolphin | S::Squid => shallow,
-            S::TropicalFish => water(below) && w.info(x, y + 1, z).is_some_and(water) && (shallow || name_of(w.biome(p)) == "lush_caves"),
-            S::Nautilus => (SEA - 25..=SEA - 5).contains(&y) && water(below) && w.info(x, y + 1, z).is_some_and(water),
-            S::GlowSquid => y <= SEA - 33 && sky.max(block) == 0,
-            S::Drowned => dark() && water(below) && if name_of(w.biome(p)).ends_with("river") { self.random.int(15) == 0 } else { self.random.int(40) == 0 && y < SEA - 5 },
-            S::Guardian => (self.random.int(20) == 0 || !open) && water(below),
-            S::Bat => y < SEA + 60 && !open && self.random.int(2) == 0 && now as i32 <= self.random.int(4) && tag(s, ground),
-            S::Husk | S::Parched | S::Stray => dark() && open,
-            S::Frostbite => dark() && (open || name_of(w.biome(p)) == "ice_caves"),
-            S::Slime => {
-                if matches!(name_of(w.biome(p)), "swamp" | "mangrove_swamp") && (51..70).contains(&y) {
-                    self.random.float() < 0.5 * clock::moon(self.days) && now as i32 <= self.random.int(8)
-                } else {
-                    self.random.int(10) == 0 && y < 40 && slimes(self.seed, x >> 4, z >> 4)
-                }
-            }
-            S::SulfurCube => true,
-            S::Ocelot => self.random.int(3) != 0,
-            S::PolarBear if name_of(w.biome(p)).ends_with("frozen_ocean") => bright && ground == "ice",
-            S::Turtle => y < SEA + 4 && tag(s, ground) && bright,
-            S::Pillager => block <= 8,
-            _ if k.class == Class::Monster => dark(),
-            _ => tag(s, ground) && bright,
-        }
-    }
-    /// Riders: spiders with skeletons, chickens under small zombies, and the horses of the dead.
-    fn company(&mut self, w: &dyn World, id: u32) {
-        use Species as S;
-        let Some(m) = self.mobs.iter().find(|m| m.id == id) else { return };
-        let (s, at, baby) = (m.species, m.at, m.baby());
-        let (rides, on) = match s {
-            S::Spider if self.random.int(100) == 0 => (Some(S::Skeleton), None),
-            S::ZombieHorse => (Some(S::Zombie), None),
-            S::ZombieNautilus => (Some(S::Drowned), None),
-            S::Zombie | S::Husk | S::ZombieVillager if baby && self.random.int(20) == 0 => (None, Some(S::Chicken)),
-            S::Drowned if name_of(w.biome(at.map(|v| v.floor() as i32))).contains("ocean") && self.random.int(20) == 0 => (None, Some(S::ZombieNautilus)),
-            _ => (None, None),
-        };
-        let other = rides.or(on);
-        let Some(o) = other else { return };
-        let new = self.appear(w, o, at, false, None);
-        let (rider, mount) = if rides.is_some() { (new, id) } else { (id, new) };
-        for m in &mut self.mobs {
-            if m.id == rider {
-                m.mount = Some(mount);
-            } else if m.id == mount {
-                m.rider = Some(rider);
-            }
-        }
+        self.spawn_specially(land.world());
+        self.spawn_naturally(land.world());
     }
 
     /// New land is given its animals and the people of its buildings, a column at a time (`spawnMobsForChunkGeneration`).
@@ -937,7 +953,7 @@ impl Sim {
         let me = [self.player.pos[0].floor() as i32 >> 4, self.player.pos[2].floor() as i32 >> 4];
         let (cx, cz) = (me[0] + i % SIDE - (NEAR - 1), me[1] + i / SIDE - (NEAR - 1));
         // Not before the column is there, nor while the land is full.
-        if self.mobs.len() > MOST + 30 || w.block(cx * 16, 64, cz * 16).is_none() {
+        if self.mobs.len() > spawner::MOST || w.block(cx * 16, 64, cz * 16).is_none() {
             return;
         }
         if let Some(lines) = self.asleep.remove(&(cx, cz)) {
@@ -954,37 +970,7 @@ impl Sim {
         for d in w.dwellers(cx, cz).to_vec() {
             self.settle(w, &d.what, d.at);
         }
-        let mut n = 0;
-        // `creature_world_gen_spawn_probability`.
-        let likely = match name_of(w.biome([cx * 16 + 8, w.heights().1 - 1, cz * 16 + 8])) {
-            "badlands" | "eroded_badlands" => 0.03,
-            "wooded_badlands" => 0.04,
-            "snowy_plains" | "ice_spikes" => 0.07,
-            _ => 0.1,
-        };
-        while self.random.float() < likely && n < 3 {
-            n += 1;
-            let (mut x, mut z) = (cx * 16 + self.random.int(16), cz * 16 + self.random.int(16));
-            let hi = w.heights().1;
-            let Some(y) = top(w, x, z, hi) else { continue };
-            let Some((s, count)) = self.choose(w, Class::Creature, [x, y + 1, z]) else { continue };
-            let mut first = None;
-            for _ in 0..count {
-                for _ in 0..4 {
-                    let y = top(w, x, z, hi).unwrap_or(0) + 1;
-                    if self.may(w, s, [x, y, z]) {
-                        let baby = self.random.int(20) == 0 && !matches!(s.kind().young, mobs::Young::None);
-                        let id = self.appear(w, s, [x as f64 + 0.5, y as f64, z as f64 + 0.5], baby, first);
-                        first = first.or(Some(id));
-                        break;
-                    }
-                    x += self.random.int(5) - self.random.int(5);
-                    z += self.random.int(5) - self.random.int(5);
-                }
-                x += self.random.int(5) - self.random.int(5);
-                z += self.random.int(5) - self.random.int(5);
-            }
-        }
+        self.spawn_for_new_column(w, cx, cz);
     }
     /// One of those a building came with.
     fn settle(&mut self, w: &dyn World, what: &str, at: [i32; 3]) {
@@ -1099,7 +1085,7 @@ impl Sim {
                 l.wait = 200 + self.random.int(600);
                 let s = *s;
                 for _ in 0..4 {
-                    if self.mobs.iter().filter(|m| m.species == s && distance2(m.at, middle(l.at)) < 81.0).count() >= 6 || self.mobs.len() >= MOST {
+                    if self.mobs.iter().filter(|m| m.species == s && distance2(m.at, middle(l.at)) < 81.0).count() >= 6 || self.mobs.len() >= spawner::MOST {
                         break;
                     }
                     let p = [x + self.random.int(7) - 3, y + self.random.int(3) - 1, z + self.random.int(7) - 3];
@@ -1276,107 +1262,6 @@ impl Sim {
     }
 
     /// Those that come by themselves: phantoms, traders, patrols, cats, and the horses that lightning brings.
-    fn wanderers(&mut self, w: &dyn World) {
-        if crate::pack::pack().is_none() {
-            return;
-        }
-        let me = self.player.pos;
-        self.awake += 1;
-        let night = clock::darkness(self.time as f32, self.weather.light()) >= 5;
-        let p = me.map(|v| v.floor() as i32);
-        // `PhantomSpawner`.
-        self.waits[0] -= 1;
-        if self.waits[0] <= 0 {
-            self.waits[0] = (60 + self.random.int(60)) * 20;
-            let sleepless = self.awake > 72000 && self.random.int(self.awake) >= 72000;
-            if night && self.survival && !self.dead() && me[1] >= 63.0 && w.light(p[0], p[1] + 1, p[2]).0 == 15 && sleepless {
-                let at = [p[0] - 10 + self.random.int(21), p[1] + 20 + self.random.int(15), p[2] - 10 + self.random.int(21)];
-                if w.block(at[0], at[1], at[2]) == Some(0) {
-                    for _ in 0..1 + self.random.int(3) {
-                        let id = self.birth(Species::Phantom, middle(at), false);
-                        if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
-                            m.home = Some([at[0], at[1] + 5, at[2]]);
-                        }
-                    }
-                }
-            }
-        }
-        // `WanderingTraderSpawner`: once a day, ever likelier.
-        self.waits[1] -= 1;
-        if self.waits[1] <= 0 {
-            self.waits[1] = 24000;
-            self.luck = (self.luck + 25).clamp(25, 75);
-            if self.random.int(100) <= self.luck && self.random.int(4) == 0 && !self.mobs.iter().any(|m| m.species == Species::WanderingTrader) && let Some(at) = self.beside(w, 48) {
-                self.luck = 25;
-                let trader = self.appear(w, Species::WanderingTrader, at, false, None);
-                let to = self.sites.all.iter().find(|s| s.1 == Site::Bell).map_or(p, |s| s.0);
-                if let Some(m) = self.mobs.iter_mut().find(|m| m.id == trader) {
-                    (m.mark, m.home) = (Some(to), Some(to));
-                }
-                for d in [2.0, -2.0] {
-                    let llama = self.appear(w, Species::TraderLlama, [at[0] + d, at[1], at[2] + 1.0], false, None);
-                    if let Some(m) = self.mobs.iter_mut().find(|m| m.id == llama) {
-                        m.owner = Some(trader);
-                    }
-                }
-            }
-        }
-        // `PatrolSpawner`: from the fifth day on.
-        self.waits[2] -= 1;
-        if self.waits[2] <= 0 {
-            self.waits[2] = 12000 + self.random.int(1200);
-            if self.days >= 5 && !night && self.survival && name_of(w.biome(p)) != "mushroom_fields" && self.random.int(5) == 0 && let Some(at) = self.beside(w, 40) {
-                for i in 0..2 + self.random.int(3) {
-                    let id = self.appear(w, Species::Pillager, [at[0] + (i % 2) as f64, at[1], at[2] + (i / 2) as f64], false, None);
-                    // `PatrollingMonster.finalizeSpawn`: the first leads the others.
-                    if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
-                        m.set(flag::PATROLS, true);
-                        m.color = (i == 0) as u8;
-                        if i == 0 {
-                            m.mark = Some([p[0] - 500 + m.random.int(1000), p[1], p[2] - 500 + m.random.int(1000)]);
-                        }
-                    }
-                }
-            }
-        }
-        // `CatSpawner`: where there are people.
-        self.waits[3] -= 1;
-        if self.waits[3] <= 0 {
-            self.waits[3] = 1200;
-            let near = |m: &&Mob| distance2(m.at, me) < 48.0 * 48.0;
-            let people = self.mobs.iter().filter(near).filter(|m| m.species == Species::Villager).count();
-            let cats = self.mobs.iter().filter(near).filter(|m| m.species == Species::Cat).count();
-            if people >= 5 && cats < 5 && let Some(at) = self.beside(w, 20) {
-                self.appear(w, Species::Cat, at, false, None);
-            }
-        }
-        // One lightning in a hundred is a trap.
-        if self.weather.flash == 6 && self.random.int(100) == 0 && self.survival && let Some(at) = self.beside(w, 32) {
-            for i in 0..4 {
-                let horse = self.appear(w, Species::SkeletonHorse, [at[0] + (i % 2) as f64 * 1.5, at[1], at[2] + (i / 2) as f64 * 1.5], false, None);
-                let rider = self.appear(w, Species::Skeleton, at, false, None);
-                for m in &mut self.mobs {
-                    if m.id == rider {
-                        m.mount = Some(horse);
-                    } else if m.id == horse {
-                        m.rider = Some(rider);
-                        m.set(flag::KEEP, true);
-                    }
-                }
-            }
-        }
-    }
-    /// A place under the open sky some way from the player.
-    fn beside(&mut self, w: &dyn World, far: i32) -> Option<[f64; 3]> {
-        let me = self.player.pos.map(|v| v.floor() as i32);
-        (0..10).find_map(|_| {
-            let (x, z) = (me[0] + self.random.int(far * 2 + 1) - far, me[2] + self.random.int(far * 2 + 1) - far);
-            let y = top(w, x, z, w.heights().1)? + 1;
-            let ok = (x - me[0]).abs().max((z - me[2]).abs()) > far / 3 && w.info(x, y - 1, z).is_some_and(|i| i.solid()) && w.info(x, y, z).is_some_and(|i| i.boxes.is_empty() && !i.fluid);
-            ok.then_some([x as f64 + 0.5, y as f64, z as f64 + 0.5])
-        })
-    }
-
     /// Takes up a mob as `mob_line` wrote it.
     pub(super) fn take_mob(&mut self, blocks: &Blocks, line: &str) -> Option<()> {
         let words: Vec<&str> = line.split(' ').collect();
@@ -1410,6 +1295,9 @@ impl Sim {
             m.home = Some([n(15)? as i32, n(16)? as i32, n(17)? as i32]);
         }
         m.held = words.get(18).filter(|w| **w != "-").and_then(|w| Thing::named(w));
+        if let Some(t) = m.held.filter(|_| m.species.zombie()) {
+            m.arm_with(t.name());
+        }
         m.carries = words.get(19).filter(|w| **w != "-").and_then(|w| blocks.state(w)).unwrap_or(0);
         m.deals = words.get(20).filter(|w| !w.starts_with('+')).and_then(|w| crate::deals::Deals::read(w, blocks)).map(Box::new);
         words.iter().filter_map(|w| w.strip_prefix('+')).for_each(|w| take_more(m, w, blocks));
@@ -1458,6 +1346,16 @@ fn more_of(m: &Mob, blocks: &Blocks) -> String {
         word("ride", format!("{},{}", m.temper, m.spring));
     }
     word("ills", m.ills.text());
+    if let Some(p) = m.mark.filter(|_| m.species == Species::Villager) {
+        word("job", format!("{},{},{}", p[0], p[1], p[2]));
+    }
+    if m.count != [0; 8] && m.species == Species::Villager {
+        // What it has with it, and when it slept last, counted from now.
+        word("bag", format!("{},{},{},{},{}", m.count[0], m.count[1], m.count[4], m.count[6], if m.count[3] > 0 { (m.age - m.count[3]).min(24000) } else { -1 }));
+    }
+    if m.loots || m.sure != 0 {
+        word("loot", format!("{},{}", m.loots as u8, m.sure));
+    }
     if let Some(id) = m.mount {
         word("on", id.to_string());
     }
@@ -1487,16 +1385,31 @@ fn take_more(m: &mut Mob, word: &str, blocks: &Blocks) {
             m.spring = p.next().and_then(|v| v.parse().ok()).unwrap_or(0.5);
         }
         "ills" => m.ills = crate::effects::Effects::read(v),
+        "job" => {
+            let mut p = v.split(',').map(|v| v.parse().ok());
+            m.mark = (|| Some([p.next()??, p.next()??, p.next()??]))();
+        }
+        "bag" => {
+            let p: Vec<i32> = v.split(',').filter_map(|v| v.parse().ok()).collect();
+            if let [food, meal, wheat, seeds, slept] = p[..] {
+                (m.count[0], m.count[1], m.count[4], m.count[6]) = (food, meal, wheat, seeds);
+                if slept >= 0 {
+                    // It counts its own ticks from anew.
+                    m.age = m.age.max(slept + 1);
+                    m.count[3] = m.age - slept;
+                }
+            }
+        }
+        "loot" => {
+            let mut p = v.split(',');
+            m.loots = p.next() == Some("1");
+            m.sure = p.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        }
         "on" => m.mount = v.parse().ok(),
         "me" => m.rider = Some(craft::PLAYER),
         "head" | "chest" | "legs" | "feet" => m.wears[["head", "chest", "legs", "feet"].iter().position(|p| *p == k).unwrap_or(0)] = crate::extra::read(blocks, v).unwrap_or_default(),
         _ => {}
     }
-}
-/// The highest block of a place that is not air.
-fn top(w: &dyn World, x: i32, z: i32, hi: i32) -> Option<i32> {
-    w.block(x, 0, z)?;
-    (w.heights().0..hi).rev().find(|&y| w.block(x, y, z) != Some(0))
 }
 /// What the plans of trial chambers send.
 fn trial(plan: &str) -> Vec<Species> {
@@ -1505,7 +1418,7 @@ fn trial(plan: &str) -> Vec<Species> {
     if has("breeze") { vec![S::Breeze] } else if has("zombie") && !has("baby") { vec![S::Zombie] } else if has("husk") { vec![S::Husk] } else if has("cave_spider") { vec![S::CaveSpider] } else if has("spider") { vec![S::Spider] } else if has("silverfish") { vec![S::Silverfish] } else if has("slime") { vec![S::Slime] } else if has("stray") { vec![S::Stray] } else if has("poison_skeleton") || has("bogged") { vec![S::Bogged] } else if has("skeleton") { vec![S::Skeleton] } else { vec![S::Zombie] }
 }
 /// `WorldgenRandom.seedSlimeChunk`: one column in ten.
-fn slimes(seed: i64, x: i32, z: i32) -> bool {
+pub(super) fn slimes(seed: i64, x: i32, z: i32) -> bool {
     let s = seed.wrapping_add((x.wrapping_mul(x).wrapping_mul(4_987_142)) as i64).wrapping_add(x.wrapping_mul(5_947_611) as i64).wrapping_add((z.wrapping_mul(z)) as i64 * 4_392_871).wrapping_add(z.wrapping_mul(389_711) as i64) ^ 987_234_911;
     // One step of Java's own generator, asked for ten.
     let s = (s ^ 0x5_DEEC_E66D) & ((1 << 48) - 1);
@@ -1527,6 +1440,32 @@ mod tests {
         for _ in 0..ticks {
             s.tick(w, &Input::default(), &Act::default());
         }
+    }
+    #[test]
+    fn a_small_zombie_rides_its_chicken_to_the_player() {
+        let (mut s, mut w) = sim();
+        s.time = 14000;
+        let zombie = s.birth(Species::Zombie, [0.5, 64.0, 12.5], true);
+        let chicken = s.birth(Species::Chicken, [0.5, 64.0, 12.5], false);
+        for m in &mut s.mobs {
+            if m.id == zombie { m.mount = Some(chicken) } else { m.rider = Some(zombie) }
+        }
+        let far = |s: &Sim| s.mobs.iter().map(|m| distance2(m.at, s.player.pos)).fold(f64::MAX, f64::min).sqrt();
+        let nearest = (0..300).map(|_| { s.tick(&mut w, &Input::default(), &Act::default()); far(&s) }).fold(f64::MAX, f64::min);
+        assert!(nearest < 2.5, "{nearest}");
+    }
+    #[test]
+    fn some_zombies_take_up_a_sword_and_leave_it_when_they_die() {
+        let (mut s, mut w) = sim();
+        s.time = 14000;
+        s.birth(Species::Zombie, [0.5, 64.0, 20.5], false);
+        s.mobs[0].loots = true;
+        s.drop_at(Stack::new(Thing::named("iron_sword").unwrap().id(), 1), [0.5, 64.0, 20.5], [0.0; 3], 0);
+        (0..5).for_each(|_| s.tick(&mut w, &Input::default(), &Act::default()));
+        assert!(s.mobs[0].holds("iron_sword") && s.drops.is_empty());
+        s.mobs[0].health = 0.0;
+        (0..30).for_each(|_| s.tick(&mut w, &Input::default(), &Act::default()));
+        assert!(s.drops.iter().any(|d| d.stack.name() == "iron_sword"));
     }
     #[test]
     fn a_big_slime_comes_apart_and_the_smallest_do_not() {

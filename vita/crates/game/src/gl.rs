@@ -55,6 +55,7 @@ unsafe extern "C" {
     pub fn glDisable(cap: u32);
     pub fn glBlendFunc(s: u32, d: u32);
     pub fn glDepthMask(on: u8);
+    pub fn glColorMask(red: u8, green: u8, blue: u8, alpha: u8);
     pub fn glDepthFunc(func: u32);
     fn glCreateShader(kind: u32) -> u32;
     fn glShaderSource(s: u32, n: i32, text: *const *const c_char, len: *const i32);

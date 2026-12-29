@@ -731,6 +731,63 @@ pub fn extruded(out: &mut Vec<Vertex>, patch: Patch, f: &Frame, view: &crate::ma
     }
 }
 
+/// The edges of a picture's pixels, those of one line together: the way they look, the line, and from where to where.
+/// What lies between two edges of a line is within the thing, or a hole in the picture, which is not drawn.
+type Lines = std::sync::Arc<[[u8; 4]]>;
+fn lines(p: Patch) -> Lines {
+    static KNOWN: std::sync::Mutex<Vec<(Patch, Lines)>> = std::sync::Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap();
+    if let Some(l) = known.iter().find(|k| k.0 == p) {
+        return l.1.clone();
+    }
+    let mut all: std::collections::BTreeMap<(u8, u8), [u8; 2]> = Default::default();
+    for &([x, y], d) in rim(p).iter() {
+        let (line, at) = if d < 4 { (y, x) } else { (x, y) };
+        let to = all.entry((d, line)).or_insert([at, at + 1]);
+        *to = [to[0].min(at), to[1].max(at + 1)];
+    }
+    let l: Lines = all.into_iter().map(|((d, line), [a, b])| [d, line, a, b]).collect();
+    known.push((p, l.clone()));
+    l
+}
+/// The same as [`extruded`] with a third of its faces, for what is drawn with depth; how many they are.
+pub fn solid(out: &mut Vec<Vertex>, patch: Patch, f: &Frame, light: Vec3) -> usize {
+    const HALF: f32 = 1.0 / 32.0;
+    const LIP: f32 = 0.05 / 16.0;
+    let n = patch.2.max(1) as f32;
+    let bright: [[u8; 4]; 6] = std::array::from_fn(|d| {
+        let normal = f.0[[1, 1, 2, 2, 0, 0][d]].map(|v| if d & 1 == 0 { -v } else { v });
+        let k = if crate::pack::pack().is_some() { lit(normal) } else { 0.6 * shade(normal) + if d == 2 || d == 3 { 0.4 } else { 0.05 } };
+        tinted(light, k, 255)
+    });
+    let corner = |lo: Vec3, hi: Vec3, i: usize| f.apply([if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }]);
+    let lines = lines(patch);
+    for &[d, line, a, b] in lines.iter() {
+        let (d, line, a, b) = (d as usize, line as f32, a as f32, b as f32);
+        // Seen from behind it is hidden by the thing itself.
+        let (lo, hi, from, to) = if d < 4 {
+            let y = if d == 0 { 0.5 - (line + 1.0) / n + LIP } else { 0.5 - line / n - LIP };
+            ([a / n - 0.5 - LIP, y, -HALF], [b / n - 0.5 + LIP, y, HALF], [a, line + 0.5], [b, line + 0.5])
+        } else {
+            let x = if d == 4 { line / n - 0.5 + LIP } else { (line + 1.0) / n - 0.5 - LIP };
+            ([x, 0.5 - b / n - LIP, -HALF], [x, 0.5 - a / n + LIP, HALF], [line + 0.5, a], [line + 0.5, b])
+        };
+        for i in FACES[d] {
+            // Which end of the line the corner is at.
+            let end = if d < 4 { i & 1 != 0 } else { i & 2 == 0 };
+            let at = if end { to } else { from };
+            out.push(Vertex { pos: corner(lo, hi, i), uv: patch.uv(at[0].clamp(0.02, n - 0.02) / n, at[1].clamp(0.02, n - 0.02) / n), color: bright[d] });
+        }
+    }
+    for d in [2, 3] {
+        // The back shows the picture mirrored.
+        let u = |v: f32| if d == 2 { 1.0 - v } else { v };
+        let uv = [patch.uv(u(0.0), 0.0), patch.uv(u(0.0), 1.0), patch.uv(u(1.0), 1.0), patch.uv(u(1.0), 0.0)];
+        out.extend((0..4).map(|i| Vertex { pos: corner([-0.5, -0.5, -HALF], [0.5, 0.5, HALF], FACES[d][i]), uv: uv[i], color: bright[d] }));
+    }
+    lines.len() + 2
+}
+
 /// A picture standing in the world, seen from both sides or turned to the viewer.
 pub fn card(out: &mut Vec<Vertex>, corners: [Vec3; 4], p: Patch, color: [u8; 4]) {
     let uv = [p.uv(0.0, 0.0), p.uv(0.0, 1.0), p.uv(1.0, 1.0), p.uv(1.0, 0.0)];

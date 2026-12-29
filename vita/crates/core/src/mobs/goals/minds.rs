@@ -149,7 +149,7 @@ impl Goal for Roam {
                     m.play(1, true);
                     return true;
                 }
-                3 if self.extra == Extra::Sit && !m.wet && m.on_ground && pose_time(m) >= 400 => {
+                3 if self.extra == Extra::Sit && !m.wet && m.on_ground && m.tie.is_none() && m.rider.is_none() && pose_time(m) >= 400 => {
                     if m.is(flag::SIT) { stand_up(m, cx) } else if !m.frightened() { sit_down(m, cx) }
                     return false;
                 }

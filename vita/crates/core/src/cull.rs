@@ -118,6 +118,45 @@ fn faces_eye(d: usize, lo: Vec3) -> bool {
     }
 }
 
+/// The sections of [`Culler::seen`] in a form that is asked by place: what stands in none of them is not drawn, as
+/// `LevelRenderer.isSectionCompiledAndVisible` has it.
+#[derive(Default)]
+pub struct Open {
+    from: [i32; 3],
+    size: [i32; 3],
+    bits: Vec<u64>,
+}
+impl Open {
+    pub fn fill(&mut self, seen: &[Seen]) {
+        let mut lo = [i32::MAX; 3];
+        let mut hi = [i32::MIN; 3];
+        for s in seen {
+            for (i, v) in [s.x, s.y, s.z].into_iter().enumerate() {
+                (lo[i], hi[i]) = (lo[i].min(v), hi[i].max(v));
+            }
+        }
+        self.bits.clear();
+        self.size = if seen.is_empty() { [0; 3] } else { std::array::from_fn(|i| hi[i] - lo[i] + 1) };
+        self.from = lo;
+        self.bits.resize((self.size.iter().product::<i32>() as usize).div_ceil(64), 0);
+        for s in seen {
+            if let Some(i) = self.slot([s.x, s.y, s.z]) {
+                self.bits[i / 64] |= 1 << (i % 64);
+            }
+        }
+    }
+    fn slot(&self, p: [i32; 3]) -> Option<usize> {
+        let d: [i32; 3] = std::array::from_fn(|i| p[i].wrapping_sub(self.from[i]));
+        (0..3).all(|i| (0..self.size[i]).contains(&d[i])).then(|| ((d[1] * self.size[2] + d[2]) * self.size[0] + d[0]) as usize)
+    }
+    /// Whether anything within `far` of a place may be seen.
+    pub fn near(&self, at: [f64; 3], far: f64) -> bool {
+        let cell = |v: f64| (v / 16.0).floor() as i32;
+        let (lo, hi) = (at.map(|v| cell(v - far)), at.map(|v| cell(v + far)));
+        (lo[1]..=hi[1]).any(|y| (lo[2]..=hi[2]).any(|z| (lo[0]..=hi[0]).any(|x| self.slot([x, y, z]).is_some_and(|i| self.bits[i / 64] >> (i % 64) & 1 != 0))))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +195,14 @@ mod tests {
         let mut c = Culler::default();
         c.run([8.0, 330.0, 8.0], &Frustum::new(&m), 5, (-4, 20), |_, _, _| Some(Links(!0)));
         assert!(c.seen.iter().any(|s| s.y == 4));
+    }
+    #[test]
+    fn what_stands_in_a_closed_section_is_not_seen() {
+        // Only the camera's own row of sections is open.
+        let seen = run([8.0, 70.0, 8.0], 0.0, |x, y, _| Some(Links(if x == 0 && y == 4 { !0 } else { 0 })));
+        let mut open = Open::default();
+        open.fill(&seen);
+        assert!(open.near([8.0, 70.0, 50.0], 1.0));
+        assert!(!open.near([8.0, 30.0, 50.0], 1.0) && open.near([8.0, 30.0, 50.0], 40.0));
     }
 }

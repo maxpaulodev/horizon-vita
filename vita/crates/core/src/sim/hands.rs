@@ -536,7 +536,7 @@ impl Sim {
                 let n = 1 + self.random.int(2) + (age == 3) as i32;
                 self.change(land, p, young);
                 if let Some(t) = berries {
-                    self.drop(Stack::new(t.id(), n as u8), middle(p));
+                    self.pop(Stack::new(t.id(), n as u8), p);
                 }
                 let pitch = 0.8 + self.random.float() * 0.4;
                 self.say("block.sweet_berry_bush.pick_berries", middle(p), 1.0, pitch);
@@ -594,7 +594,6 @@ impl Sim {
             (self.time, self.slept) = (0, 20);
             self.weather.clear();
             (self.awake, self.days) = (0, self.days + 1);
-            self.mobs.retain(|m| m.kind().class != Class::Monster || m.is(flag::KEEP));
             self.morning_gift();
             "Good morning"
         }));
@@ -899,6 +898,21 @@ impl Sim {
                 m.health = (m.health + 25.0).min(m.most);
                 self.say("entity.iron_golem.repair", at, 1.0, 1.0);
                 self.swap("");
+            }
+            ("amethyst_shard", S::Allay) if m.is(flag::DANCE) && m.count[2] == 0 => {
+                // `Allay.duplicateAllay`.
+                m.count[2] = 6000;
+                let from = m.at;
+                self.say("block.amethyst_block.chime", at, 2.0, 1.0);
+                self.swap("");
+                let id = self.birth(S::Allay, from, false);
+                if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+                    m.count[2] = 6000;
+                    m.set(flag::KEEP, true);
+                }
+                for _ in 0..3 {
+                    self.puff(Bit::Heart, [at[0], at[1] + 0.3, at[2]], [0.0; 3]);
+                }
             }
             (_, S::Allay) if name != "" && m.carries == 0 => {
                 (m.held, m.carries) = (thing, held.item);

@@ -22,9 +22,19 @@ impl Mob {
         }
         let near = if width > 0.75 { width / 2.0 } else { 0.75 - width / 2.0 } as f64;
         let n = p.nodes[p.next];
-        let half = (width + 1.0).floor() as f64 * 0.5;
-        let close = (at[0] - (n[0] as f64 + half)).abs() < near && (at[2] - (n[2] as f64 + half)).abs() < near && (at[1] - n[1] as f64).abs() < 1.0;
-        if close || medium == Medium::Ground && (self.on_ground || self.wet) && turns_back(p, at) {
+        let apart: [f64; 3] = std::array::from_fn(|i| (at[i] - n[i] as f64 - if i == 1 { 0.0 } else { 0.5 }).abs());
+        let close = apart[0] < near && apart[2] < near && apart[1] < 1.0;
+        // `canCutCorner`: not beside fire or thorns, nor in a door.
+        let cuts = || turns_back(p, at) && !matches!(path::kind(w, n[0], n[1], n[2]), path::Kind::NearFire | path::Kind::NearHarm | path::Kind::Door | path::Kind::Doorway);
+        let passed = if medium != Medium::Ground {
+            close
+        } else if self.on_ground || self.wet || self.lava > 0.0 {
+            close || cuts()
+        } else {
+            // In the air it is over the one it falls to.
+            at[1] > n[1] as f64 && at[0].floor() as i32 == n[0] && at[2].floor() as i32 == n[2]
+        };
+        if passed {
             p.next += 1;
             (nav.stuck_check, nav.stuck_at) = (nav.tick, at);
         }
@@ -53,12 +63,14 @@ impl Mob {
         let n = p.nodes[p.next];
         if n == nav.node {
             nav.node_ticks += 1;
-            if nav.node_ticks > 60 + (60.0 / speed.max(0.1)) as i32 {
+            if nav.node_most > 0 && nav.node_ticks > nav.node_most {
                 nav.path = None;
                 return;
             }
         } else {
-            (nav.node, nav.node_ticks) = (n, 0);
+            // `timeoutLimit`, three times over.
+            let far = distance2(at, [n[0] as f64 + 0.5, n[1] as f64, n[2] as f64 + 0.5]).sqrt();
+            (nav.node, nav.node_ticks, nav.node_most) = (n, 0, if speed > 0.0 { (far / speed as f64 * 60.0) as i32 } else { 0 });
         }
         let mut to = p.spot(p.next, width);
         if medium == Medium::Ground {
@@ -77,7 +89,7 @@ impl Mob {
     }
     /// `MoveControl.tick`, each after its own fashion.
     pub(super) fn steer(&mut self, cx: &mut Cx) {
-        let own = self.pace * self.ills.pace() * if self.slowed() { 0.4 } else { 1.0 } * if self.baby() && self.hostile() { 1.5 } else { 1.0 };
+        let own = (self.pace * self.ills.pace() * if self.slowed() { 0.4 } else { 1.0 } * if self.baby() && self.hostile() { 1.5 } else { 1.0 } - 0.05 * self.frozen as f32 / 140.0).max(0.0);
         match self.kind().goes {
             Goes::Walk => self.walk(cx.w, own),
             Goes::Hop => {
@@ -213,10 +225,11 @@ impl Mob {
             Move::Strafe(ahead, side) => {
                 self.speed_now = 0.25 * own;
                 let (s, c) = self.yaw.to_radians().sin_cos();
-                let step = [side * c - ahead * s, ahead * c + side * s];
+                let k = self.speed_now / (ahead * ahead + side * side).sqrt().max(1.0);
+                let step = [(ahead * c - side * s) * k, (side * c + ahead * s) * k];
                 let to = [self.at[0] + step[0] as f64, self.at[1], self.at[2] + step[1] as f64].map(|v| v.floor() as i32);
                 let safe = path::kind(w, to[0], to[1], to[2]) == path::Kind::Walkable;
-                (self.ahead, self.side) = if safe { (ahead, side) } else { (0.0, 0.0) };
+                (self.ahead, self.side) = if safe { (ahead, side) } else { (1.0, 0.0) };
                 self.moving = Move::Wait;
             }
             Move::To(to) => {
@@ -233,7 +246,7 @@ impl Mob {
                 let feet = self.at.map(|v| v.floor() as i32);
                 let step = if self.is_tall_stepper() { 1.0 } else { 0.6 };
                 let ledge = d[1] > step && d[0] * d[0] + d[2] * d[2] < (self.width().max(1.0) as f64);
-                let inside = w.info(feet[0], feet[1], feet[2]).is_some_and(|i| i.way != crate::blocks::Way::Fence && i.boxes.iter().any(|b| self.at[1] < feet[1] as f64 + b[4] as f64 - 1e-3));
+                let inside = w.info(feet[0], feet[1], feet[2]).is_some_and(|i| !matches!(i.way, crate::blocks::Way::Fence | crate::blocks::Way::Door | crate::blocks::Way::Doorway) && i.boxes.iter().any(|b| self.at[1] < feet[1] as f64 + b[4] as f64 - 1e-3));
                 if (ledge || inside) && self.kind().goes != Goes::Hop {
                     self.jump = true;
                     self.moving = Move::Jumping;
@@ -242,7 +255,7 @@ impl Mob {
             Move::Jumping => {
                 self.speed_now = self.speed * own;
                 self.ahead = self.speed_now;
-                if self.on_ground || self.wet {
+                if self.on_ground || self.wades || self.lava > 0.0 {
                     self.moving = Move::Wait;
                 }
             }
@@ -268,7 +281,10 @@ impl Mob {
                     let climbs = to[1] > self.at[1] + 0.5;
                     self.velocity[1] = if climbs || self.bumped { 0.5 } else if self.speed <= 0.6 { 0.2 } else { 0.3 } * 0.42 / 0.42;
                     let (s, c) = self.yaw.to_radians().sin_cos();
-                    let push = if self.velocity[0].powi(2) + self.velocity[2].powi(2) < 0.01 { 0.1 } else { 0.0 };
+                    // `Rabbit.jumpFromGround`: from a stand it pushes itself off, up as well as forward.
+                    let stands = self.velocity[0].powi(2) + self.velocity[2].powi(2) < 0.01;
+                    let (push, up) = if !stands { (0.0, 0.0) } else if self.baby() { (0.089, 0.045) } else { (0.0555, 0.083) };
+                    self.velocity[1] += up;
                     (self.velocity[0], self.velocity[2]) = (self.velocity[0] - s * push, self.velocity[2] + c * push);
                     self.on_ground = false;
                     self.play(0, true);
@@ -411,6 +427,7 @@ impl Mob {
             Species::ZombieHorse => 0.6,
             _ => 0.42,
         };
+        self.velocity[1] = self.velocity[1] * self.footing + 0.1 * self.ills.level(crate::effects::JUMP) as f32;
         self.on_ground = false;
     }
 
@@ -480,9 +497,11 @@ impl Mob {
     }
 
     /// Mobs do not stand inside each other.
-    pub(super) fn push(&mut self, others: &[Seen]) {
-        if matches!(self.kind().goes, Goes::Flutter | Goes::Ghost | Goes::Swoop) {
-            return;
+    /// How many it stands in.
+    pub(super) fn push(&mut self, others: &[Seen]) -> usize {
+        let mut count = 0;
+        if matches!(self.kind().goes, Goes::Flutter | Goes::Ghost | Goes::Swoop) || self.climbing || self.is(flag::SLEEP) {
+            return count;
         }
         let (width, height) = (self.width(), self.height());
         for o in others {
@@ -494,16 +513,22 @@ impl Mob {
             let z = (self.at[2] - o.at[2]) as f32;
             let reach = (width + o.width) / 2.0;
             if x.abs() < reach && z.abs() < reach {
-                let l = x.abs().max(z.abs()).max(0.01).sqrt();
-                let k = 0.05 * (1.0 / l).min(1.0) / l;
+                count += 1;
+                let l = x.abs().max(z.abs());
+                if l < 0.01 || self.rider.is_some() {
+                    continue;
+                }
+                // Both push each other, each in its turn.
+                let k = 0.1 * (1.0 / l.sqrt()).min(1.0) / l.sqrt();
                 self.velocity[0] += x * k;
                 self.velocity[2] += z * k;
             }
         }
+        count
     }
 
     /// `Entity.moveRelative`: adds a push the way it faces.
-    fn go(&mut self, speed: f32) {
+    pub(super) fn go(&mut self, speed: f32) {
         let mut i = [self.side, self.up, self.ahead].map(|v| v * 0.98);
         let l = i.iter().map(|v| v * v).sum::<f32>().sqrt();
         if l > 1.0 {
@@ -513,6 +538,27 @@ impl Mob {
         self.velocity[0] += (i[0] * c - i[2] * s) * speed;
         self.velocity[1] += i[1] * speed;
         self.velocity[2] += (i[2] * c + i[0] * s) * speed;
+    }
+    /// `LivingEntity.jumpOutOfFluid`: over the edge, where there is room beyond it.
+    fn leave_fluid(&self, w: &dyn World, v: &mut [f32; 3], rose: f32) {
+        if !self.springs && !self.rode || !self.bumped {
+            return;
+        }
+        let r = self.width() as f64 / 2.0;
+        let lo = [self.at[0] + v[0] as f64 - r, self.at[1] + (v[1] + 0.6 - rose) as f64, self.at[2] + v[2] as f64 - r];
+        let hi = [lo[0] + 2.0 * r, lo[1] + self.height() as f64, lo[2] + 2.0 * r];
+        let (a, b) = (lo.map(|v| v.floor() as i32), hi.map(|v| v.floor() as i32));
+        let free = (a[0]..=b[0]).all(|x| {
+            (a[1]..=b[1]).all(|y| {
+                (a[2]..=b[2]).all(|z| {
+                    let p = [x, y, z].map(f64::from);
+                    w.info(x, y, z).is_none_or(|i| !i.fluid && !i.boxes.iter().any(|b| (0..3).all(|k| p[k] + (b[k] as f64) < hi[k] - 1e-6 && p[k] + b[k + 3] as f64 > lo[k] + 1e-6)))
+                })
+            })
+        });
+        if free {
+            v[1] = 0.3;
+        }
     }
     /// `LivingEntity.travel` on the ground, in the air and in water.
     pub(super) fn travel(&mut self, w: &dyn World) {
@@ -535,14 +581,33 @@ impl Mob {
                 _ => self.speed_now,
             }),
             Goes::Fly if self.species == Species::Allay => self.go(self.speed_now),
-            _ => self.go(if self.wet { 0.02 } else if !self.on_ground { if self.rode { self.speed_now * 0.1 } else { 0.02 } } else { self.speed_now * 0.216 / slip.powi(3) }),
+            _ => self.go(if self.wades || self.lava > 0.0 { 0.02 } else if !self.on_ground { if self.rode { self.speed_now * 0.1 } else { 0.02 } } else { self.speed_now * 0.216 / slip.powi(3) }),
         }
         let size = [self.width(), self.height()];
+        let climbs = matches!(self.species, Species::Spider | Species::CaveSpider);
+        // `LivingEntity.handleOnClimbable`.
+        self.climbing = !matches!(k.goes, Goes::Fly | Goes::Flutter | Goes::Swoop | Goes::Ghost | Goes::Squid) && if climbs { self.bumped } else { ladder(w, self.at) };
+        let holds = self.climbing && !self.wades && self.lava == 0.0;
+        if holds {
+            self.velocity = [self.velocity[0].clamp(-0.15, 0.15), self.velocity[1].max(-0.15), self.velocity[2].clamp(-0.15, 0.15)];
+        }
         // `makeStuckInBlock`: webs, bushes and loose snow hold most of them back.
         let held = inside.0.hold[0] > 0.0
-            && !matches!((inside.1, self.species), ("cobweb", Species::Spider | Species::CaveSpider) | ("powder_snow", Species::Frostbite | Species::Fox | Species::Rabbit | Species::Silverfish) | ("sweet_berry_bush", Species::Fox | Species::Bee));
+            && !(inside.1 == "powder_snow" && super::ways::light_footed(self.species))
+            && !matches!((inside.1, self.species), ("cobweb", Species::Spider | Species::CaveSpider) | ("sweet_berry_bush", Species::Fox | Species::Bee));
         let want: [f32; 3] = if held { std::array::from_fn(|i| self.velocity[i] * inside.0.hold[i]) } else { self.velocity };
         let mut got = if k.goes == Goes::Ghost { want } else { sweep(self.at, want, size, w) };
+        // `PowderSnowBlock.canEntityWalkOnPowderSnow`: these stand on it, and climb out of it.
+        let mut snow = false;
+        if super::ways::light_footed(self.species) {
+            let p = [self.at[0].floor() as i32, (self.at[1] + got[1] as f64).floor() as i32, self.at[2].floor() as i32];
+            let is = |y: i32| w.info(p[0], y, p[2]).is_some_and(|i| i.block == "powder_snow");
+            snow = is(p[1]);
+            if snow && got[1] < 0.0 && self.at[1] >= p[1] as f64 + 1.0 - 1e-4 {
+                got[1] = ((p[1] + 1) as f64 - self.at[1]) as f32;
+                snow = false;
+            }
+        }
         if self.on_ground && (got[0] != want[0] || got[2] != want[2]) {
             // Up half steps without a jump, as all walkers.
             let step = if self.is_tall_stepper() { 1.0 } else { 0.6 };
@@ -571,6 +636,11 @@ impl Mob {
                 "hay_block" | "honey_block" => 0.2,
                 "slime_block" => 0.0,
                 n if n.ends_with("_bed") => 0.5,
+                // `PointedDripstoneBlock.fallOn`.
+                "pointed_dripstone" => {
+                    self.fall += 2.5;
+                    2.0
+                }
                 _ => 1.0,
             };
             self.thud = ((self.fall + 1e-6 - safe).max(0.0) * soft * part).floor() - less;
@@ -578,14 +648,19 @@ impl Mob {
                 self.swell = (self.swell + (self.fall * 1.5) as i32).min(super::FUSE - 5);
             }
         }
-        self.fall = if landed || self.wet || held || k.light || matches!(k.goes, Goes::Ghost) { 0.0 } else { self.fall - got[1].min(0.0) };
+        self.fall = if landed || self.wades || held || holds || k.light || self.ills.has(crate::effects::SLOW_FALLING) || matches!(k.goes, Goes::Ghost) { 0.0 } else { self.fall * if self.lava > 0.0 { 0.5 } else { 1.0 } - got[1].min(0.0) };
         let mut v = if held { [0.0; 3] } else { self.velocity };
         (0..3).filter(|&i| got[i] != want[i] && (i == 1 || got[i].abs() < want[i].abs())).for_each(|i| v[i] = 0.0);
-        let climbs = matches!(self.species, Species::Spider | Species::CaveSpider);
-        if climbs && self.bumped {
+        if landed && self.velocity[1] < -0.1 && under.0.bounce > 0.0 {
+            // `SlimeBlock.updateEntityMovementAfterFallOn`, and that of beds.
+            v[1] = -self.velocity[1] * under.0.bounce;
+        }
+        self.footing = if inside.0.jump != 1.0 { inside.0.jump } else { under.0.jump };
+        if snow || (self.bumped || self.springs) && (holds || climbs && self.bumped || self.wades && self.climbing) {
             v[1] = 0.2;
             self.fall = 0.0;
         }
+        let falls = if v[1] <= 0.0 && self.ills.has(crate::effects::SLOW_FALLING) { 0.01 } else { 0.08 };
         // Most sink slowly where they have nobody in mind.
         let sinks = match self.species {
             Species::Frog | Species::Axolotl | Species::Nautilus | Species::ZombieNautilus | Species::Drowned => false,
@@ -615,23 +690,27 @@ impl Mob {
                 }
             }
             Goes::Fly if self.afloat => v.iter_mut().for_each(|a| *a *= 0.91),
-            _ if self.wet => {
+            _ if self.wades => {
                 let drag = match self.species {
                     Species::PolarBear => 0.98,
                     Species::SkeletonHorse => 0.96,
                     _ => 0.8,
                 };
                 v = [v[0] * drag, v[1] * 0.8 - 0.005, v[2] * drag];
-                if self.bumped {
-                    v[1] = 0.3;
-                }
+                self.leave_fluid(w, &mut v, got[1]);
             }
-            _ if self.is(flag::SOARS) && !self.on_ground => v[1] -= 0.08,
+            // `LivingEntity.travelInLava`.
+            _ if self.lava > 0.0 => {
+                v = [v[0] * 0.5, if self.lava > 0.4 { v[1] * 0.5 } else { v[1] * 0.8 - 0.005 } - 0.02, v[2] * 0.5];
+                self.leave_fluid(w, &mut v, got[1]);
+            }
+            _ if self.is(flag::SOARS) && !self.on_ground => v[1] -= falls,
             _ => {
                 let factor = if inside.0.speed != 1.0 { inside.0.speed } else { under.0.speed };
                 v[0] *= slip * 0.91 * factor;
                 v[2] *= slip * 0.91 * factor;
-                v[1] = (v[1] - 0.08) * 0.98;
+                let lift = self.ills.level(crate::effects::LEVITATION) as f32;
+                v[1] = if lift > 0.0 { v[1] + (0.05 * lift - v[1]) * 0.2 } else { v[1] - falls } * 0.98;
                 if matches!(self.species, Species::Parrot | Species::Chicken) && !self.on_ground && v[1] < 0.0 {
                     v[1] *= 0.6;
                 }
@@ -649,6 +728,17 @@ impl Mob {
         self.limb += self.limb_speed;
         self.step += if self.on_ground { moved } else { 0.0 };
     }
+}
+
+/// `LivingEntity.onClimbable`: a ladder or the like, or an open trapdoor that goes on from one.
+fn ladder(w: &dyn World, at: [f64; 3]) -> bool {
+    let p = at.map(|v| v.floor() as i32);
+    let Some(id) = w.block(p[0], p[1], p[2]).filter(|b| *b != 0) else { return false };
+    let i = w.blocks().get(id);
+    i.climbs
+        || i.block.ends_with("_trapdoor")
+            && w.blocks().property(id, "open") == Some("true")
+            && w.block(p[0], p[1] - 1, p[2]).is_some_and(|b| w.blocks().get(b).block == "ladder" && w.blocks().property(b, "facing") == w.blocks().property(id, "facing"))
 }
 
 /// Whether the next node lies the other way from this one: then this one has been passed.

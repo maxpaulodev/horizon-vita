@@ -152,6 +152,8 @@ pub enum Event {
     /// `push` is how hard it is thrown back besides.
     Hurt { who: Who, damage: f32, from: [f64; 3], by: u32, ill: Option<Ill>, push: f32 },
     Shoot { shot: Shot, from: [f64; 3], velocity: Vec3, by: u32, damage: f32 },
+    /// A ravager roars.
+    Roar { by: u32 },
     Explode { at: [f64; 3], power: f32 },
     /// `partner` rests too.
     Baby { species: Species, at: [f64; 3], color: u8, look: u8, partner: u32 },
@@ -233,6 +235,24 @@ pub struct Prey<'a> {
     pub health: f32,
     /// As `Seen::ills`.
     pub ills: u8,
+    /// What it wears on the head, and what being invisible leaves to see of it.
+    pub mask: &'a str,
+    pub veil: f64,
+    /// It steers a boat or a nautilus.
+    pub sails: bool,
+}
+impl Prey<'_> {
+    /// `LivingEntity.getVisibilityPercent`.
+    pub fn seen_by(&self, s: Species) -> f64 {
+        use Species as S;
+        let fooled = match self.mask {
+            "skeleton_skull" => matches!(s, S::Skeleton | S::Stray | S::Bogged | S::Parched),
+            "zombie_head" => matches!(s, S::Zombie | S::ZombieVillager | S::Husk | S::Drowned | S::Frostbite),
+            "creeper_head" => s == S::Creeper,
+            _ => false,
+        };
+        self.veil * if self.sneaks { 0.8 } else { 1.0 } * if fooled { 0.5 } else { 1.0 }
+    }
 }
 /// Another mob as mobs see it.
 #[derive(Clone, Copy, Debug)]
@@ -265,6 +285,10 @@ pub struct Seen {
     pub ills: u8,
     pub home: Option<[i32; 3]>,
     pub mark: Option<[i32; 3]>,
+    /// A villager's: the workplace it goes to, its trade, and whether it sleeps.
+    pub claim: Option<[i32; 3]>,
+    pub trade: u8,
+    pub sleeps: bool,
     /// Villagers: fed well enough for a child, hungry, and ready to call for a golem.
     pub willing: bool,
     pub hungry: bool,
@@ -305,6 +329,7 @@ pub struct Nav {
     stuck_at: [f64; 3],
     node: [i32; 3],
     node_ticks: i32,
+    node_most: i32,
 }
 #[derive(Clone, Copy, Debug, Default)]
 struct Look {
@@ -389,6 +414,9 @@ pub struct Mob {
     pub home: Option<[i32; 3]>,
     /// Another place it has in mind: a bee's flower, where a turtle travels, what a dolphin leads to.
     pub mark: Option<[i32; 3]>,
+    /// A workplace a villager is on its way to (`POTENTIAL_JOB_SITE`), and its age when it heard a bell; 0 if it did not.
+    pub claim: Option<[i32; 3]>,
+    pub bell: i32,
     /// Where those fly or push themselves that follow no path.
     pub aim: [f64; 3],
     /// A block it carries, and an item in its hand or mouth.
@@ -445,8 +473,30 @@ pub struct Mob {
     jump_wait: i32,
     /// The rider moves it now.
     rode: bool,
+    /// Another mob rides it and goes its own way with it (`Mob.getControlledVehicle`).
+    pub driven: bool,
+    /// What it rides finds the way in its stead: how that walks, and through what.
+    pub seated: Option<(Walker, Medium)>,
     /// It hangs in the air and does not fall.
     afloat: bool,
+    /// It stands in water however shallow, how deep it is in lava, and whether it holds on to a ladder or a vine.
+    wades: bool,
+    lava: f32,
+    climbing: bool,
+    /// It tries to jump in this tick (`LivingEntity.jumping`).
+    springs: bool,
+    /// `lastHurt`: only what is worse than the last blow gets through before that is over.
+    last_hurt: f32,
+    /// It swims at the surface, or it walks on the bottom.
+    floats: bool,
+    /// How well one jumps from what it stands on.
+    footing: f32,
+    /// `canPickUpLoot`: whether it takes what lies about.
+    pub loots: bool,
+    /// What it is sure to drop, because it found it: a bit for each piece it wears and 16 for its hand.
+    pub sure: u8,
+    /// `ticksFrozen`, in loose snow.
+    frozen: i32,
     /// It was small a tick ago.
     small: bool,
     /// Drowned: it swims, and does not walk on the bottom.
@@ -490,8 +540,9 @@ pub fn ahead(yaw: f32, pitch: f32) -> Vec3 {
     [-s * cp, -sp, c * cp]
 }
 
-/// Blocks a search looks at before it takes the best way so far. Minecraft allows a pig as many, a zombie twice that.
-const NODES: usize = 192;
+/// Places that searches for ways may look at in one tick before the rest of the mobs have to wait for the next; the last
+/// search may go beyond it.
+pub const PATHS: u32 = 400;
 /// Ticks a baby takes to grow up, and a parent to be ready again.
 pub const CHILDHOOD: i32 = 24000;
 const REST: i32 = 6000;
@@ -553,6 +604,8 @@ impl Mob {
             home: None,
             mark: None,
             aim: at,
+            claim: None,
+            bell: 0,
             carries: 0,
             held: None,
             deals: None,
@@ -592,7 +645,19 @@ impl Mob {
             jump: false,
             jump_wait: 0,
             rode: false,
+            driven: false,
+            seated: None,
             afloat: false,
+            wades: false,
+            lava: 0.0,
+            climbing: false,
+            springs: false,
+            last_hurt: 0.0,
+            floats: false,
+            footing: 1.0,
+            loots: false,
+            sure: 0,
+            frozen: 0,
             small: false,
             glides: false,
             look_at: Look::default(),
@@ -609,6 +674,7 @@ impl Mob {
             goals: Goals::of(species),
             last: Shown::default(),
         };
+        m.floats = m.goals.floats();
         ways::born(&mut m);
         m.last = m.now();
         m
@@ -667,6 +733,20 @@ impl Mob {
             self.clock[i] = self.age;
         }
     }
+    /// `isPersistenceRequired` and `requiresCustomPersistence`: it never vanishes, and is not counted among its kind.
+    pub fn stays(&self) -> bool {
+        self.is(flag::KEEP) || self.mount.is_some() || self.tie.is_some() || self.species == Species::Enderman && self.carries != 0 || self.species == Species::Nautilus && self.is(flag::TAME)
+    }
+    /// `removeWhenFarAway`.
+    pub fn goes_away(&self) -> bool {
+        use Species as S;
+        match self.species {
+            S::Cat | S::Ocelot => !self.is(flag::TAME) && self.age > 2400,
+            S::Chicken => self.rider.is_some(),
+            S::Warden | S::ElderGuardian => false,
+            _ => !matches!(self.kind().class, Class::Creature | Class::People),
+        }
+    }
     pub fn alive(&self) -> bool {
         self.health > 0.0
     }
@@ -692,7 +772,10 @@ impl Mob {
         let k = self.kind();
         match k.young {
             Young::Of(w, h, e) if self.baby() => [w, h, e],
-            _ => [k.width, k.height, k.eye].map(|v| v * self.scale()),
+            _ => {
+                let s = self.scale();
+                [k.width * s, k.height * s, k.eye * s]
+            }
         }
     }
     pub fn width(&self) -> f32 {
@@ -720,12 +803,16 @@ impl Mob {
     }
     /// Its box, a little larger for the pointer's sake when `grow` is.
     pub fn bounds(&self, grow: f64) -> [f64; 6] {
-        let h = self.width() as f64 / 2.0 + grow;
-        [self.at[0] - h, self.at[1] - grow, self.at[2] - h, self.at[0] + h, self.at[1] + self.height() as f64 + grow, self.at[2] + h]
+        let [wide, mut high, _] = self.body();
+        if self.species == Species::Camel {
+            high = self.height();
+        }
+        let h = wide as f64 / 2.0 + grow;
+        [self.at[0] - h, self.at[1] - grow, self.at[2] - h, self.at[0] + h, self.at[1] + high as f64 + grow, self.at[2] + h]
     }
     pub fn seen(&self) -> Seen {
         let [width, height, eye] = self.body();
-        Seen { id: self.id, species: self.species, at: self.at, width, height, eye, baby: self.baby(), in_love: self.love > 0, tame: self.is(flag::TAME), wet: self.wet, size: self.size, foe: self.foe, velocity: self.velocity, panics: self.frightened(), sits: self.is(flag::POSE), led: self.owner.is_some() && self.species == Species::TraderLlama, leader: self.leader, struck: self.struck.map(|w| (w, self.struck_at)), wronged: self.species == Species::Villager && self.count[5] >= 100, color: self.color, health: self.health, ills: ills(&self.ills), home: self.home, mark: self.mark, willing: self.willing(), hungry: self.count[0] < 12, wants_golem: self.wants_golem() }
+        Seen { id: self.id, species: self.species, at: self.at, width, height, eye, baby: self.baby(), in_love: self.love > 0, tame: self.is(flag::TAME), wet: self.wet, size: self.size, foe: self.foe, velocity: self.velocity, panics: self.frightened(), sits: self.is(flag::POSE), led: self.tie.is_some() || self.owner.is_some() && self.species == Species::TraderLlama, leader: self.leader, struck: self.struck.map(|w| (w, self.struck_at)), wronged: self.species == Species::Villager && self.count[5] >= 100, color: self.color, health: self.health, ills: ills(&self.ills), home: self.home, mark: self.mark, claim: self.claim, trade: self.second, sleeps: self.is(flag::SLEEP), willing: self.willing(), hungry: self.count[0] < 12, wants_golem: self.wants_golem() }
     }
     pub fn hostile(&self) -> bool {
         self.kind().hostile()
@@ -741,14 +828,17 @@ impl Mob {
     /// Takes a hit; `from` is where it came from, if from anywhere. Returns whether it counted.
     pub fn damage(&mut self, amount: f32, from: Option<[f64; 3]>, by: Option<Who>, events: &mut Vec<Event>) -> bool {
         // Half a second's grace between hits, as every living thing has.
-        if !self.alive() || self.hurt > 0 {
+        if !self.alive() || self.hurt > 0 && amount <= self.last_hurt {
             return false;
         }
+        let again = self.hurt > 0;
         // With a block inside nothing that strikes it hurts it.
         if self.is_ball() && (by.is_some() || from.is_some()) {
             return false;
         }
         let Some(amount) = ways::struck(self, amount, by, events) else { return false };
+        let whole = std::mem::replace(&mut self.last_hurt, amount);
+        let amount = if again { (amount - whole).max(0.0) } else { amount };
         // `CombatRules.getDamageAfterAbsorb`, and then what the armour is enchanted with.
         let plates = self.wears.iter().filter_map(|s| s.info()?.armor);
         let (points, tough) = plates.fold((0.0, 0.0), |a, p| (a.0 + p.1 as f32, a.1 + p.2));
@@ -756,7 +846,17 @@ impl Mob {
         let stands = from.is_some() || by.is_some();
         let left = if armor > 0.0 && stands { amount * (1.0 - (armor - amount / (2.0 + tough / 4.0)).clamp(armor * 0.2, 20.0) / 25.0) } else { amount };
         self.health -= if stands && points > 0.0 { crate::enchant::shielded(left, &self.wears, crate::enchant::Harm::Plain) } else { left };
+        self.idle = 0;
+        if again {
+            // `tookFullDamage`: the first blow has been felt already.
+            self.by_player |= by == Some(Who::Player);
+            if !self.alive() {
+                events.push(self.cry(Cry::Death));
+            }
+            return true;
+        }
         (self.hurt, self.hurt_at, self.love) = (10, self.age, 0);
+        self.talk = -self.kind().talk;
         self.by_player |= by == Some(Who::Player);
         if by.is_some() || from.is_some() {
             self.scare(false);
@@ -788,9 +888,18 @@ impl Mob {
         }
         match e.kind {
             fx::HEALTH | fx::DAMAGE if (e.kind == fx::HEALTH) != undead => self.health = (self.health + ((4 << e.amp) as f32 * part + 0.5).floor()).min(self.most),
-            fx::HEALTH | fx::DAMAGE => _ = self.damage(((6 << e.amp) as f32 * part + 0.5).floor(), None, None, events),
+            fx::HEALTH | fx::DAMAGE => {
+                // `Witch.getDamageAfterMagicAbsorb`.
+                let hard = ((6 << e.amp) as f32 * part + 0.5).floor() * if self.species == Species::Witch { 0.15 } else { 1.0 };
+                self.damage(hard, None, None, events);
+            }
             _ => self.ills.add(e),
         }
+    }
+    /// Puts something in its hand, with what that does to its blows.
+    pub fn arm_with(&mut self, name: &str) {
+        self.held = Thing::named(name);
+        self.might = self.kind().damage + self.held.map_or(0.0, |t| t.item().damage - 1.0).max(0.0);
     }
     pub fn slowed(&self) -> bool {
         self.ills.has(effects::FREEZING)
@@ -995,13 +1104,34 @@ impl Mob {
     pub fn swing_arm(&mut self) {
         self.swing = 6;
     }
+    /// `Mob.setPathfindingMalus` of each.
     pub fn costs(&self) -> Costs {
         use Species as S;
+        use path::Kind as K;
+        let c = Costs::default();
+        let tame = |c: Costs| c.with(K::NearFire, 16.0).with(K::Fire, -1.0);
         match self.species {
-            S::Chicken => Costs { water: 0.0, border: 8.0 },
-            S::Enderman | S::Bee => Costs { water: -1.0, border: 8.0 },
-            S::IronGolem | S::Drowned | S::PolarBear => Costs { water: 0.0, border: 0.0 },
-            _ => Costs { water: 8.0, border: 8.0 },
+            S::Chicken => tame(c).with(K::Water, 0.0),
+            S::Enderman => c.with(K::Water, -1.0),
+            S::Bee => tame(c).with(K::Water, -1.0).with(K::WaterBorder, 16.0),
+            S::Parrot => tame(c).with(K::NearFire, -1.0),
+            S::Frog => tame(c).with(K::Water, 4.0).with(K::Trap, -1.0),
+            S::Fox => tame(c).with(K::NearHarm, 0.0).with(K::Harm, 0.0),
+            S::Wolf | S::Goat => tame(c).with(K::OverSnow, -1.0),
+            S::Turtle => tame(c).with(K::Water, 0.0).with(K::Doorway, -1.0),
+            S::Axolotl | S::Nautilus | S::ZombieNautilus => tame(c).with(K::Water, 0.0),
+            S::Drowned | S::Guardian | S::ElderGuardian => c.with(K::Water, 0.0),
+            S::Ravager => c.with(K::Leaves, 0.0),
+            S::Breeze => c.with(K::OverTrap, -1.0).with(K::Fire, -1.0),
+            S::Frostbite => c.with(K::Snow, 0.0),
+            S::Creaking | S::Warden => {
+                let c = [K::Harm, K::Snow, K::Lava].into_iter().fold(c, |c, k| c.with(k, 8.0)).with(K::Fire, 0.0).with(K::NearFire, 0.0);
+                if self.species == S::Warden { c.with(K::RailAcross, 0.0) } else { c }
+            }
+            _ if matches!(self.kind().goes, Goes::Fish | Goes::Squid | Goes::Swim) => c.with(K::Water, 0.0),
+            S::Villager | S::WanderingTrader => tame(c),
+            _ if self.kind().class == Class::Creature => tame(c),
+            _ => c,
         }
     }
     pub fn medium(&self) -> Medium {
@@ -1024,24 +1154,27 @@ impl Mob {
             self.nav.speed = speed;
             return true;
         }
-        let medium = self.medium();
+        let (walker, medium) = self.seated.unwrap_or_else(|| (self.walker(), self.medium()));
         let able = match medium {
-            Medium::Ground => self.on_ground || self.wet || self.mount.is_some(),
+            _ if self.seated.is_some() => true,
+            Medium::Ground => self.on_ground || self.wet,
             Medium::Water => self.wet,
             Medium::Both => self.on_ground || self.wet,
             Medium::Air => true,
         };
-        if !able || cx.paths == 0 || self.mount.is_some() {
+        if !able || cx.paths == 0 || self.mount.is_some() && self.seated.is_none() {
             return false;
         }
-        cx.paths -= 1;
-        let walker = self.walker();
-        let range = self.range.max(16.0);
-        let p = if medium == Medium::Ground { path::find(cx.w, &walker, to, reach, range, NODES) } else { path::float(cx.w, &walker, medium, to, reach, range, NODES) };
+        let range = self.reach();
+        // `PathFinder.maxVisitedNodes`.
+        let nodes = (range * 16.0) as usize;
+        let to = if medium == Medium::Ground { path::surface(cx.w, to) } else { to };
+        let p = if medium == Medium::Ground { path::find(cx.w, &walker, to, reach, range, nodes) } else { path::float(cx.w, &walker, medium, to, reach, range, nodes) };
+        cx.paths = cx.paths.saturating_sub(p.as_ref().map_or(32, |p| p.cost.max(8)) as u32);
         // `GroundPathNavigation.trimPath`: by day a skeleton in the shade goes no farther than that.
         let p = p.map(|mut p| {
             let open = |n: &[i32; 3]| cx.w.light(n[0], n[1], n[2]).0 == 15;
-            if matches!(self.species, Species::Skeleton | Species::Stray | Species::Bogged | Species::Parched) && cx.day() && !open(&self.at.map(|v| (v + 0.5).floor() as i32)) {
+            if matches!(self.species, Species::Skeleton | Species::Stray | Species::Bogged | Species::Parched) && self.wears[0].empty() && cx.day() && !open(&self.at.map(|v| (v + 0.5).floor() as i32)) {
                 if let Some(i) = p.nodes.iter().position(open) {
                     p.nodes.truncate(i);
                 }
@@ -1054,14 +1187,32 @@ impl Mob {
     pub fn stop(&mut self) {
         self.nav.path = None;
     }
+    /// `PathNavigation.getMaxPathLength`: as far as it notices anybody, and some farther.
+    fn reach(&self) -> f32 {
+        let least = match self.species {
+            Species::Villager | Species::Bee | Species::Allay => 48.0,
+            Species::Llama | Species::TraderLlama => 40.0,
+            Species::Fox => 32.0,
+            _ => 16.0,
+        };
+        self.range.clamp(least, 48.0)
+    }
+    /// Whether there is a way that ends within `reach` of a place (`Path.canReach`).
+    fn finds(&self, cx: &mut Cx, to: [i32; 3], reach: i32) -> bool {
+        let range = self.reach();
+        let p = path::find(cx.w, &self.walker(), to, reach, range, (range * 16.0) as usize);
+        cx.paths = cx.paths.saturating_sub(p.as_ref().map_or(32, |p| p.cost.max(8)) as u32);
+        p.is_some_and(|p| p.reached)
+    }
     /// `TargetGoal.canReach`: whether a way ends beside it. Too late in the tick it says no.
     fn reaches(&self, cx: &mut Cx, at: [f64; 3]) -> bool {
         if cx.paths == 0 || self.medium() != Medium::Ground {
             return false;
         }
-        cx.paths -= 1;
         let to = at.map(|v| v.floor() as i32);
-        let p = path::find(cx.w, &self.walker(), to, 0, self.range.max(16.0), NODES);
+        let range = self.reach();
+        let p = path::find(cx.w, &self.walker(), to, 0, range, (range * 16.0) as usize);
+        cx.paths = cx.paths.saturating_sub(p.as_ref().map_or(32, |p| p.cost.max(8)) as u32);
         p.and_then(|p| p.nodes.last().copied()).is_some_and(|n| (n[0] - to[0]).pow(2) + (n[2] - to[2]).pow(2) <= 2)
     }
     /// `Mob.getMaxFallDistance`: with somebody to catch it takes some harm.
@@ -1073,8 +1224,8 @@ impl Mob {
         };
         3 + risk as i32
     }
-    fn walker(&self) -> Walker {
-        Walker { at: self.at, width: self.width(), height: self.height(), on_ground: self.on_ground, costs: self.costs(), drop: self.leaps_down(), doors: self.species == Species::Villager }
+    pub fn walker(&self) -> Walker {
+        Walker { at: self.at, width: self.width(), height: self.height(), on_ground: self.on_ground, floats: self.floats, costs: self.costs(), drop: self.leaps_down(), doors: self.species == Species::Villager }
     }
     pub fn idle_nav(&self) -> bool {
         self.nav.path.as_ref().is_none_or(Path::done)
@@ -1109,13 +1260,15 @@ impl Mob {
         }
         self.small |= self.growth < 0;
         self.love = (self.love - 1).max(0);
+        if self.love > 0 && self.love % 10 == 0 {
+            let (w, h) = (self.width() as f64, self.height() as f64);
+            let at = [self.at[0] + (self.random.double() * 2.0 - 1.0) * w, self.at[1] + self.random.double() * h + 0.5, self.at[2] + (self.random.double() * 2.0 - 1.0) * w];
+            cx.events.push(Event::Dust { dust: Bit::Heart, at, spread: 0.0, count: 1 });
+        }
         self.graze = (self.graze - 1).max(0);
-        let feet = self.at.map(|v| v.floor() as i32);
-        let water = |y: f64| cx.w.info(feet[0], y.floor() as i32, feet[2]).is_some_and(|i| i.fluid && !i.lava);
-        let was = self.wet;
-        self.wet = water(self.at[1] + (self.height() as f64 * 0.5).min(0.4));
-        self.under = water(self.eye()[1] - 0.1);
-        if self.wet && !was && self.velocity[1] < -0.3 {
+        let was = self.wades;
+        self.bathe(cx.w);
+        if self.wades && !was && self.velocity[1] < -0.3 {
             cx.events.push(Event::Dust { dust: Bit::Splash, at: self.at, spread: self.width(), count: 6 });
             self.say("entity.generic.splash", cx.events);
         }
@@ -1145,19 +1298,27 @@ impl Mob {
             // `LivingEntity.isImmobile`: neither thinks nor goes.
             (self.ahead, self.side, self.up, self.jump, self.moving) = (0.0, 0.0, 0.0, false, Move::Wait);
         } else {
-            if (self.age as u32).wrapping_add(self.id).is_multiple_of(often) { goals.tick(self, cx) } else { goals.tick_running(self, cx, false) }
-            self.follow(cx.w);
+            if self.driven {
+                // `updateControlFlags`: whoever rides it thinks for it.
+            } else if (self.age as u32).wrapping_add(self.id).is_multiple_of(often) {
+                goals.tick(self, cx)
+            } else {
+                goals.tick_running(self, cx, false)
+            }
+            if self.mount.is_none() {
+                self.follow(cx.w);
+            }
         }
         self.goals = goals;
         if self.species == Species::Villager {
             ways::doors(self, cx);
         }
-        if !fixed {
+        if !fixed && self.mount.is_none() {
             self.steer(cx);
         }
         self.turn_head();
         if self.jump {
-            if self.wet {
+            if self.wet || self.wades && !self.on_ground || self.lava > if self.on_ground { 0.4 } else { 0.0 } {
                 self.velocity[1] += 0.04;
             } else if self.on_ground && self.jump_wait == 0 {
                 self.leap();
@@ -1167,14 +1328,46 @@ impl Mob {
             self.jump_wait = 0;
         }
         self.jump_wait = (self.jump_wait - 1).max(0);
-        self.jump = false;
+        self.springs = std::mem::take(&mut self.jump);
         if self.mount.is_none() {
-            self.push(cx.others);
+            if self.push(cx.others) >= 24 && self.random.int(4) == 0 {
+                // `maxEntityCramming`.
+                self.damage(6.0, None, None, cx.events);
+            }
             if self.is_ball() { self.roll(cx.w) } else { self.travel(cx.w) }
         }
         self.turn_body();
         ways::live(self, cx);
         self.voice(cx);
+    }
+
+    /// What it is in, and where that carries it (`Entity.updateFluidInteraction`).
+    fn bathe(&mut self, w: &dyn World) {
+        use Species as S;
+        let feet = self.at.map(|v| v.floor() as i32);
+        let fluid = |y: f64| w.info(feet[0], y.floor() as i32, feet[2]).filter(|i| i.fluid).map(|i| i.lava);
+        let waist = self.at[1] + (self.height() as f64 * 0.5).min(0.4);
+        self.under = fluid(self.eye()[1] - 0.1) == Some(false);
+        let (low, mid) = (fluid(self.at[1]), fluid(waist));
+        (self.wades, self.wet) = (low == Some(false) || mid == Some(false), mid == Some(false));
+        self.lava = if mid == Some(true) { 1.0 } else if low == Some(true) { 0.2 } else { 0.0 };
+        // `isPushedByFluid`: those at home in water are not.
+        let own = matches!(self.kind().goes, Goes::Fish | Goes::Squid | Goes::Swim) || matches!(self.species, S::Turtle | S::Frog | S::Axolotl | S::Nautilus | S::ZombieNautilus) || self.glides;
+        if (low.is_some() || mid.is_some()) && !own && self.mount.is_none() {
+            let b = crate::currents::bath(w, self.at, [self.width(), self.height()], self.velocity.map(f64::from));
+            let deep = if self.eye()[1] - self.at[1] < 0.4 { 0.0 } else { 0.4 };
+            (self.wades, self.wet, self.lava) = (b.water > 0.0, b.water > deep, b.lava as f32);
+            (0..3).for_each(|i| self.velocity[i] += b.by[i] as f32);
+        }
+    }
+    /// `Entity.isInWall`: whether its head is in something it cannot breathe in.
+    fn walled(&self, w: &dyn World) -> bool {
+        let (e, r) = (self.eye(), self.width() as f64 * 0.4);
+        [[-r, -r], [r, -r], [-r, r], [r, r]].iter().any(|d| {
+            let p = [e[0] + d[0], e[1], e[2] + d[1]];
+            let b = p.map(|v| v.floor() as i32);
+            w.info(b[0], b[1], b[2]).is_some_and(|i| i.opaque && !i.block.ends_with("_leaves") && i.boxes.iter().any(|b| *b == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]))
+        })
     }
 
     /// Sunlight burns the undead, water drowns those that breathe, falls hurt, the void kills.
@@ -1183,7 +1376,8 @@ impl Mob {
         let e = self.eye().map(|v| v.floor() as i32);
         let open = cx.w.light(e[0], e[1], e[2]).0 == 15;
         let rained = cx.rain && open && crate::sim::falls(cx.w.grass(e[0], e[2])) == crate::sim::Falls::Rain;
-        if rained || self.wet {
+        let proof = matches!(self.species, S::Warden | S::Vex);
+        if rained || self.wades || proof {
             self.fire = 0;
         }
         let burns = matches!(self.species, S::Zombie | S::Skeleton | S::Stray | S::Bogged | S::Drowned | S::Frostbite | S::ZombieVillager | S::Phantom | S::ZombieHorse | S::ZombieNautilus);
@@ -1220,15 +1414,18 @@ impl Mob {
             self.air = 0;
             self.damage(2.0, None, None, cx.events);
         }
-        if matches!(self.species, S::Enderman) && (self.wet || rained) {
+        if matches!(self.species, S::Enderman) && (self.wades || rained) {
             self.damage(1.0, None, None, cx.events);
         }
-        let feet = self.at.map(|v| (v + 0.1).floor() as i32);
-        if self.age % 10 == 0 && cx.w.info(feet[0], feet[1], feet[2]).is_some_and(|i| i.lava) {
+        if self.lava > 0.0 && !proof {
             self.fire = self.fire.max(300);
-            if self.damage(4.0, None, None, cx.events) {
+            if self.hurt == 0 && self.damage(4.0, None, None, cx.events) {
                 self.scare(true);
             }
+        }
+        // Looked at as often as it can hurt.
+        if self.age % 10 == 0 && !self.is(flag::SLEEP) && self.kind().goes != Goes::Ghost && self.walled(cx.w) {
+            self.damage(1.0, None, None, cx.events);
         }
         if self.age % 5 == 0 {
             self.touch(cx);
@@ -1236,6 +1433,12 @@ impl Mob {
         if self.thud > 0.0 {
             let thud = std::mem::take(&mut self.thud);
             self.damage(thud, None, None, cx.events);
+        }
+        // `LivingEntity.aiStep`: loose snow freezes most of them, and slows them before it does.
+        let chilly = !(k.undead || self.species == S::PolarBear || self.fire > 0);
+        self.frozen = if chilly && cx.block(self.at.map(|v| (v + 0.1).floor() as i32)) == "powder_snow" { (self.frozen + 1).min(140) } else { (self.frozen - 2).max(0) };
+        if self.frozen == 140 && self.age % 40 == 0 {
+            self.damage(1.0, None, None, cx.events);
         }
         if self.fire > 0 {
             self.fire -= 1;
@@ -1270,7 +1473,9 @@ impl Mob {
             flames |= i.kind == Kind::Fire && y >= feet;
             floor |= i.block == "magma_block" && y < self.at[1].ceil() as i32 && self.on_ground && !matches!(self.species, S::Frostbite);
         }
-        if flames && !self.wet {
+        let proof = matches!(self.species, S::Warden | S::Vex);
+        let (flames, floor) = (flames && !proof, floor && !proof);
+        if flames && !self.wades {
             self.fire = self.fire.max(160);
         }
         if (thorns || flames || floor) && self.damage(1.0, None, None, cx.events) {

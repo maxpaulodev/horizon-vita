@@ -1,7 +1,7 @@
 //! Draws the sky, the terrain, everything that moves, the hand and the overlay.
 use crate::gl::*;
 use crate::stream::{At, Map};
-use horizon_vita_core::cull::{Culler, Frustum};
+use horizon_vita_core::cull::{Culler, Frustum, Open};
 use horizon_vita_core::format::{CELL, FRAME, GUTTER, Header, Moving as Strip};
 use horizon_vita_core::math::{self, Vec3};
 use horizon_vita_core::mesh::{CUTOUT_GROUP, GROUPS, Links, MAX_QUADS, Mesh, PLANT_GROUP, TRANSLUCENT_GROUP, Vertex, origin};
@@ -112,6 +112,8 @@ pub struct Moving {
     /// Solid, from the art sheet and from the block atlas.
     pub art: Vec<Corner>,
     pub atlas: Vec<Corner>,
+    /// Not seen themselves: no water is drawn behind them.
+    pub lids: Vec<Corner>,
     /// Blended, over everything.
     pub glass: Vec<Corner>,
     /// In the hand: in front of all, in eye space.
@@ -167,7 +169,7 @@ pub struct Renderer {
     charts: Vec<(u32, u32, u32)>,
     /// One for each list of moving things and the sky. vitaGL keeps an attribute's place in a buffer in 16 bits, so
     /// what is drawn has to start at a buffer's beginning.
-    moving_buffers: [u32; 6],
+    moving_buffers: [u32; 7],
     pub moving: Moving,
     sky: Vec<Corner>,
     quads: u32,
@@ -182,6 +184,10 @@ pub struct Renderer {
     culler: Culler,
     /// Looks all around, for what is held back.
     scout: Culler,
+    /// Where the culler has been, and how it looked.
+    pub open: Open,
+    projection: math::Mat4,
+    fog: (f32, f32),
     /// Where it last looked from, and whether anything has changed since.
     scouted: ([i32; 3], bool),
     frame: u32,
@@ -292,12 +298,12 @@ impl Renderer {
         let font = texture(&[font::sheet()], [font::side(); 2], NEAREST);
         let art = texture(&[art::sheet()], art::size(), NEAREST);
         crate::platform::log("start: textures");
-        let (mut hud_buffer, mut moving_buffers) = (0, [0; 6]);
+        let (mut hud_buffer, mut moving_buffers) = (0, [0; 7]);
         unsafe {
             glGenBuffers(1, &mut hud_buffer);
-            glGenBuffers(6, moving_buffers.as_mut_ptr());
+            glGenBuffers(7, moving_buffers.as_mut_ptr());
         }
-        Ok(Self { passes, hud, models, models_at, atlas, atlas_size: h.atlas_size as usize, moves: h.moves.clone(), shown: vec![(0, 0); h.moves.len()], stirring: 0, font, art, charts: Vec::new(), moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), late: Default::default(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), scout: Culler::default(), scouted: ([i32::MAX; 3], true), frame: 0, wanted: Vec::new(), min_section: h.min_section, sections: h.sections as i32 })
+        Ok(Self { passes, hud, models, models_at, atlas, atlas_size: h.atlas_size as usize, moves: h.moves.clone(), shown: vec![(0, 0); h.moves.len()], stirring: 0, font, art, charts: Vec::new(), moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), late: Default::default(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), scout: Culler::default(), open: Open::default(), projection: math::moved([0.0; 3]), fog: (0.0, 1.0), scouted: ([i32::MAX; 3], true), frame: 0, wanted: Vec::new(), min_section: h.min_section, sections: h.sections as i32 })
     }
 
     /// The place of a map on the art sheet, whose lowest rows are kept for them; sixteen at most are there at once.
@@ -511,9 +517,23 @@ impl Renderer {
         }
     }
 
-    pub fn draw(&mut self, s: &Scene) -> Stats {
+    /// What will be seen of the land in a frame: things that are nowhere in it need not be gathered.
+    pub fn look(&mut self, s: &Scene) {
         self.upload();
         let far = (s.radius * 16) as f32;
+        let fog = if s.under_water { (2.0, 1.0 / 22.0) } else { (far * 0.72, 1.0 / (far * 0.26)) };
+        let whole = s.eye.map(|v| v as f32);
+        let m = math::mul(&math::perspective((70.0 * s.wide).to_radians(), WIDTH as f32 / HEIGHT as f32, 0.05, far * 1.8 + 64.0), &math::mul(&s.sway, &math::view(s.yaw, s.pitch)));
+        let (lo, n) = (self.min_section, self.sections);
+        let columns = &self.columns;
+        self.culler.run(whole, &Frustum::new(&m), s.radius, (lo, lo + n), |x, y, z| columns.get(&(x, z)).map(|c| c.links[(y - lo) as usize]));
+        self.culler.within(whole, fog.0 + 1.0 / fog.1);
+        self.open.fill(&self.culler.seen);
+        (self.projection, self.fog) = (m, fog);
+        self.tend(whole);
+    }
+    /// Draws what [`Self::look`] found and what has been gathered since.
+    pub fn draw(&mut self, s: &Scene) -> Stats {
         let day = 0.05 + 0.95 * s.daylight;
         let dusk = horizon_vita_core::clock::dusk(s.time);
         let mut color = if s.under_water { [0.05 * day, 0.16 * day, 0.35 * day] } else { [0.62 * day, 0.77 * day, 0.98 * day] };
@@ -530,17 +550,12 @@ impl Renderer {
             let k = (-math::forward(s.yaw, 0.0)[0] * sun.sin()).max(0.0) * d[3] * 0.6;
             (0..3).for_each(|i| color[i] += (d[i] - color[i]) * k);
         }
-        let fog = if s.under_water { (2.0, 1.0 / 22.0) } else { (far * 0.72, 1.0 / (far * 0.26)) };
+        let (m, fog) = (self.projection, self.fog);
         // Single precision holds from the section grid's point of view: the eye is kept to its own 512-block cell.
         let base = s.eye.map(|v| origin(v.floor() as i32));
         let eye: Vec3 = std::array::from_fn(|i| (s.eye[i] - base[i] as f64) as f32);
         let whole = s.eye.map(|v| v as f32);
-        let m = math::mul(&math::perspective((70.0 * s.wide).to_radians(), WIDTH as f32 / HEIGHT as f32, 0.05, far * 1.8 + 64.0), &math::mul(&s.sway, &math::view(s.yaw, s.pitch)));
-        let (lo, n) = (self.min_section, self.sections);
-        let columns = &self.columns;
-        self.culler.run(whole, &Frustum::new(&m), s.radius, (lo, lo + n), |x, y, z| columns.get(&(x, z)).map(|c| c.links[(y - lo) as usize]));
-        self.culler.within(whole, fog.0 + 1.0 / fog.1);
-        self.tend(whole);
+        let lo = self.min_section;
         let mut stats = Stats { sections: self.culler.seen.len() as u32, ..Default::default() };
         unsafe {
             glViewport(0, 0, WIDTH, HEIGHT);
@@ -558,7 +573,7 @@ impl Renderer {
             sky(&mut self.sky, s.time, color, dusk, day, s.rain);
         }
         let mv = &self.moving;
-        let lists = [&self.sky, &mv.art, &mv.atlas, &mv.glass, &mv.hand_art, &mv.hand_atlas];
+        let lists = [&self.sky, &mv.art, &mv.atlas, &mv.glass, &mv.hand_art, &mv.hand_atlas, &mv.lids];
         let counts = lists.map(Vec::len);
         for (list, id) in lists.into_iter().zip(self.moving_buffers) {
             if !list.is_empty() {
@@ -595,6 +610,11 @@ impl Renderer {
                     self.batch(1, counts[1], Sheet::Art);
                     glDepthFunc(LESS);
                     self.batch(2, counts[2], Sheet::Atlas);
+                    if counts[6] > 0 {
+                        glColorMask(0, 0, 0, 0);
+                        self.batch(6, counts[6], Sheet::Art);
+                        glColorMask(1, 1, 1, 1);
+                    }
                     glEnableVertexAttribArray(3);
                     glBindTexture(TEXTURE_2D, self.atlas);
                     glUseProgram(t.program.0);
@@ -691,7 +711,7 @@ impl Renderer {
         }
         stats.quads += (counts.iter().sum::<usize>() / 4) as u32;
         let mv = &mut self.moving;
-        [&mut mv.art, &mut mv.atlas, &mut mv.glass, &mut mv.hand_art, &mut mv.hand_atlas].into_iter().for_each(Vec::clear);
+        [&mut mv.art, &mut mv.atlas, &mut mv.lids, &mut mv.glass, &mut mv.hand_art, &mut mv.hand_atlas].into_iter().for_each(Vec::clear);
         stats
     }
 

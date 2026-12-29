@@ -506,9 +506,8 @@ impl Goal for Fetch {
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         self.wait = (self.wait - 2).max(0);
-        let p = distance2(m.at, cx.player.at);
-        let liked = m.is(flag::TAME) && cx.player.alive && p < 4096.0;
-        m.carries != 0 && (self.seeks(m, cx).is_some() || m.count[1] > 0 && liked) || liked && p > 256.0
+        let to = Self::giver(m, cx);
+        m.carries != 0 && (self.seeks(m, cx).is_some() || m.count[1] > 0 && to.is_some()) || to.is_some_and(|to| distance2(m.at, to) > 256.0)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         self.can_use(m, cx)
@@ -528,7 +527,7 @@ impl Goal for Fetch {
             }
             return;
         }
-        let eye = cx.player.eye;
+        let Some(eye) = Self::giver(m, cx) else { return };
         m.look_at(eye, 10.0, 40.0);
         if m.count[1] > 0 && distance2(m.eye(), eye) < 9.0 {
             m.count[1] -= 1;
@@ -544,6 +543,11 @@ impl Goal for Fetch {
     }
 }
 impl Fetch {
+    /// `AllayAi.getItemDepositPosition`: over the note block it heard within the last half minute, or else to the player.
+    fn giver(m: &Mob, cx: &Cx) -> Option<[f64; 3]> {
+        let note = m.home.filter(|h| m.count[3] > 0 && distance2(m.at, middle(*h)) < 1024.0 * 1024.0 && cx.block(*h) == "note_block");
+        note.map(|h| [h[0] as f64 + 0.5, h[1] as f64 + 1.5, h[2] as f64 + 0.5]).or_else(|| (m.is(flag::TAME) && cx.player.alive && distance2(m.at, cx.player.at) < 4096.0).then_some(cx.player.eye))
+    }
     /// `GoToWantedItem`: the nearest that is the same as what it holds.
     fn seeks(&self, m: &Mob, cx: &Cx) -> Option<[f64; 3]> {
         if self.wait > 0 || m.carries == 0 || m.count[1] >= 64 {

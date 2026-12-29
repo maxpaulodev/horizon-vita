@@ -3,6 +3,7 @@
 use crate::hud::{self, YELLOW};
 use crate::hear::Speaker;
 use crate::making::Recipe;
+use crate::pace::RATES;
 use crate::platform::{self, Pad};
 use crate::render::{Renderer, Scene, Stats};
 use crate::store::Store;
@@ -86,10 +87,16 @@ pub enum Entry {
     Bobbing,
     Blasts,
     Plants,
+    /// Whether things on the ground that are no blocks have depth.
+    Lying,
+    /// How many frames a second there are at most.
+    Rate,
+    /// How many animals, fish and monsters come.
+    Density,
     Back,
 }
-pub const MENU: [Entry; 13] = [Entry::Resume, Entry::Save, Entry::Autosave, Entry::Mode, Entry::Fresh, Entry::Graphics, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Volume, Entry::Music, Entry::Help, Entry::Bench];
-pub const GRAPHICS: [Entry; 9] = [Entry::Distance, Entry::Bright, Entry::Moving, Entry::Particles, Entry::Plants, Entry::Bobbing, Entry::Blasts, Entry::Numbers, Entry::Back];
+pub const MENU: [Entry; 14] = [Entry::Resume, Entry::Save, Entry::Autosave, Entry::Mode, Entry::Fresh, Entry::Graphics, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Density, Entry::Volume, Entry::Music, Entry::Help, Entry::Bench];
+pub const GRAPHICS: [Entry; 11] = [Entry::Distance, Entry::Rate, Entry::Bright, Entry::Moving, Entry::Particles, Entry::Plants, Entry::Lying, Entry::Bobbing, Entry::Blasts, Entry::Numbers, Entry::Back];
 
 /// The menu's first page with the pointer on an entry.
 fn menu_at(e: Entry) -> Screen {
@@ -115,6 +122,10 @@ pub struct App {
     pub bobbing: bool,
     /// How far plants are drawn, `render::PLANTS`.
     pub plants: u8,
+    /// Things on the ground are flat pictures that face the player; blocks stay blocks.
+    pub simple: bool,
+    /// One of `pace::RATES`.
+    pub limit: u8,
     /// Ticks the moving textures have gone on for.
     beat: u32,
     pub screen: Screen,
@@ -349,6 +360,7 @@ impl App {
             blind: false,
             radius: 8,
             numbers: false,
+            limit: 60,
             screen: Screen::Play,
             hint: 14.0,
             named: 0.0,
@@ -369,6 +381,7 @@ impl App {
             moving: true,
             bobbing: true,
             plants: 2,
+            simple: false,
             beat: 0,
             speaker,
             music: 5,
@@ -385,6 +398,8 @@ impl App {
             echoes: Vec::new(),
             report: Vec::new(),
         };
+        // As many mobs as the game has cost a Vita too much of its time.
+        app.sim.density = 50;
         app.load_settings();
         Ok(app)
     }
@@ -403,6 +418,9 @@ impl App {
                 "bobbing" => self.bobbing = v != 0,
                 "blasts" => self.at_once = v != 0,
                 "autosave" => self.autosave = v as u32,
+                "simple" => self.simple = v != 0,
+                "limit" => self.limit = RATES.into_iter().find(|r| *r as i32 == v).unwrap_or(60),
+                "density" => self.sim.density = v.clamp(25, 100) as u8,
                 "plants" => self.plants = v.clamp(0, 2) as u8,
                 "particles" => self.sim.dust = v.clamp(0, 2) as u8,
                 _ => {}
@@ -410,12 +428,21 @@ impl App {
         }
     }
     fn save_settings(&self) {
-        let text = format!("radius {}\nvolume {}\nmusic {}\nbright {}\nnumbers {}\nmoving {}\nbobbing {}\nblasts {}\nautosave {}\nplants {}\nparticles {}\n", self.radius, self.volume, self.music, self.bright, self.numbers as u8, self.moving as u8, self.bobbing as u8, self.at_once as u8, self.autosave, self.plants, self.sim.dust);
+        let text = format!("radius {}\nvolume {}\nmusic {}\nbright {}\nnumbers {}\nmoving {}\nbobbing {}\nblasts {}\nautosave {}\nplants {}\nparticles {}\nsimple {}\nlimit {}\ndensity {}\n", self.radius, self.volume, self.music, self.bright, self.numbers as u8, self.moving as u8, self.bobbing as u8, self.at_once as u8, self.autosave, self.plants, self.sim.dust, self.simple as u8, self.limit, self.sim.density);
         if let Err(e) = std::fs::write(format!("{}/{SETTINGS}", platform::folder()), text) {
             platform::log(&format!("settings not saved: {e}"));
         }
     }
 
+    /// How many frames a second to show at most: a benchmark shows all it can, and while the land loads nothing waits.
+    #[cfg(target_os = "vita")]
+    pub fn rate(&self) -> u8 {
+        match (&self.bench, self.ready) {
+            (Some(_), _) => 0,
+            (_, false) => 60,
+            _ => self.limit,
+        }
+    }
     pub fn center(&self) -> (i32, i32) {
         (self.sim.player.pos[0].floor() as i32 >> 4, self.sim.player.pos[2].floor() as i32 >> 4)
     }
@@ -510,16 +537,17 @@ impl App {
         let seen = 1.0 - self.sim.blinded() * 0.85;
         let night = self.sim.sees_at_night(part);
         let daylight = (daylight + (1.0 - daylight) * night * 0.9) * seen;
+        let still = self.bench.is_some() || self.sim.player.flying || !self.bobbing;
+        let sway = if still { math::moved([0.0; 3]) } else { self.sway.view(part) };
+        let p = &self.sim.player;
+        let scene = Scene { eye, yaw: self.sim.view_yaw(part), pitch: p.pitch, radius: self.radius, daylight, bright: (self.bright as f32 / 10.0).max(night) * seen, plants: crate::render::PLANTS[self.plants as usize], time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
+        self.render.look(&scene);
         let begin = std::time::Instant::now();
         self.gather(eye, part, daylight, (self.bright as f32 / 10.0).max(night));
         if weather.rain > 0.0 {
             self.shower(eye, part, daylight);
         }
         let things = begin.elapsed().as_secs_f32();
-        let still = self.bench.is_some() || self.sim.player.flying || !self.bobbing;
-        let sway = if still { math::moved([0.0; 3]) } else { self.sway.view(part) };
-        let p = &self.sim.player;
-        let scene = Scene { eye, yaw: p.yaw, pitch: p.pitch, radius: self.radius, daylight, bright: (self.bright as f32 / 10.0).max(night) * seen, plants: crate::render::PLANTS[self.plants as usize], time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
         let begin = std::time::Instant::now();
         let beat = self.beat;
         self.beat = self.sim.ticks as u32;
@@ -792,6 +820,12 @@ impl App {
                 let at = AUTOSAVE.iter().position(|m| *m == self.autosave).unwrap_or(0) as i32;
                 self.autosave = AUTOSAVE[(at + step).rem_euclid(AUTOSAVE.len() as i32) as usize];
             }
+            Entry::Lying => self.simple = !self.simple,
+            Entry::Rate => {
+                let at = RATES.iter().position(|r| *r == self.limit).unwrap_or(0) as i32;
+                self.limit = RATES[(at + step).rem_euclid(RATES.len() as i32) as usize];
+            }
+            Entry::Density => s.density = ((s.density as i32 / 25 - 1 + step).rem_euclid(4) * 25 + 25) as u8,
             Entry::Plants => self.plants = (self.plants as i32 + step).rem_euclid(3) as u8,
             Entry::Particles => {
                 s.dust = (s.dust as i32 + step).rem_euclid(3) as u8;
@@ -804,7 +838,7 @@ impl App {
             _ => {}
         }
         self.click();
-        if matches!(e, Entry::Distance | Entry::Bright | Entry::Volume | Entry::Music | Entry::Numbers | Entry::Moving | Entry::Bobbing | Entry::Blasts | Entry::Autosave | Entry::Plants | Entry::Particles) {
+        if matches!(e, Entry::Distance | Entry::Bright | Entry::Volume | Entry::Music | Entry::Numbers | Entry::Moving | Entry::Bobbing | Entry::Blasts | Entry::Autosave | Entry::Plants | Entry::Lying | Entry::Particles | Entry::Rate | Entry::Density) {
             self.save_settings();
         }
     }
@@ -984,7 +1018,7 @@ impl App {
     /// All that is not terrain, as triangles.
     fn gather(&mut self, eye: [f64; 3], part: f32, daylight: f32, bright: f32) {
         let charts = self.charts(eye);
-        let mv = &mut self.render.moving;
+        let (mv, open) = (&mut self.render.moving, &self.render.open);
         let (w, sim, look) = (&self.stream, &self.sim, &self.models);
         let from_eye = |last: [f64; 3], at: [f64; 3]| -> Vec3 { std::array::from_fn(|i| (last[i] + (at[i] - last[i]) * part as f64 - eye[i]) as f32) };
         let light = |at: [f64; 3]| {
@@ -994,11 +1028,12 @@ impl App {
             let l = if w.info(b[0], b[1], b[2]).is_some_and(|i| i.opaque || !i.boxes.is_empty()) { let up = w.light(b[0], b[1] + 1, b[2]); (there.0.max(up.0), there.1.max(up.1)) } else { there };
             glow(l, daylight, bright)
         };
-        let ahead = math::forward(sim.player.yaw, sim.player.pitch);
+        let gaze = sim.view_yaw(part);
+        let ahead = math::forward(gaze, sim.player.pitch);
         // Behind one's back, or lost in the haze.
         let shows = |at: Vec3, size: f32| {
             let far = (self.radius * 16) as f32;
-            math::dot(at, ahead) > -size && at[0] * at[0] + at[2] * at[2] < far * far
+            math::dot(at, ahead) > -size && at[0] * at[0] + at[2] * at[2] < far * far && open.near(std::array::from_fn(|i| eye[i] + at[i] as f64), size as f64)
         };
         for m in &sim.mobs {
             // `Entity.shouldRenderAtSqrDistance`: the smaller, the nearer it has to be.
@@ -1035,36 +1070,6 @@ impl App {
             [[1.0; 3], f(t[0]), f(t[1]), f(t[2])]
         };
         let uv = |tile: u16, uv: [u8; 2]| look.uv(tile, uv).map(|v| v as f32 / 65535.0);
-        for d in &sim.drops {
-            let mut at = from_eye(d.last, d.at);
-            if !shows(at, 1.0) {
-                continue;
-            }
-            let age = d.age as f32 + part;
-            // `ItemEntityRenderer`: it bobs and turns, plants and tools at half their size, blocks at a quarter.
-            let block = self.blocks.get(if Thing::of(d.stack.item).is_some() { 0 } else { d.stack.item }).block;
-            let layers = art::layers(&d.stack, block, art::State { dial: sim.dial(&d.stack, Some((d.at, std::f32::consts::PI - d.age as f32 / 20.0))), ..Default::default() });
-            let flat = layers.first();
-            let view = match Thing::of(d.stack.item) {
-                Some(t) => View::of(t.name(), Where::Ground, false),
-                None => View::of(&self.blocks.get(d.stack.item).block, Where::Ground, flat.is_none()),
-            };
-            at[1] += (age / 10.0).sin() * 0.1 + 0.1 + view.at[1] / 16.0 + if flat.is_some() { 0.185 } else { 0.0 };
-            let l = light(d.at);
-            let f = |size| Frame::EYE.at(at, [0.0, -age / 20.0, 0.0], size);
-            match flat {
-                // Near ones have depth; from afar a picture will do.
-                Some(_) if math::dot(at, at) < 144.0 => layers.iter().for_each(|(p, c)| models::extruded(&mut mv.art, p, &f(0.5), &math::moved([0.0; 3]), models::mixed(l, c))),
-                Some(_) => {
-                    let c = models::facing(at, sim.player.yaw, 0.0, 0.5);
-                    layers.iter().for_each(|(p, t)| models::card(&mut mv.art, c, p, models::tinted(models::mixed(l, t), 1.0, 255)));
-                }
-                None => models::block(&mut mv.atlas, &look.states[self.blocks.shown(d.stack.item) as usize].quads, uv, tints(d.at), &f(view.size), l),
-            }
-            if block.ends_with("_banner") {
-                things::held_banner(&mut mv.art, &d.stack, &f(view.size), l);
-            }
-        }
         // What an enderman carries, a panda eats, an allay gathers, and the block in a cube of sulfur.
         for m in sim.mobs.iter().filter(|m| m.carries != 0 && m.held.is_none() && m.alive()) {
             let s = m.shown(part);
@@ -1087,7 +1092,7 @@ impl App {
             let f = Frame::EYE.at(at, [nod, turn, 0.0], size);
             let l = light(s.at);
             match art::flat(&self.blocks.get(m.carries).block) {
-                Some(p) => models::extruded(&mut mv.art, p, &f, &math::moved([0.0; 3]), l),
+                Some(p) => _ = models::solid(&mut mv.art, p, &f, l),
                 None => models::block(&mut mv.atlas, &look.states[self.blocks.shown(m.carries) as usize].quads, uv, tints(s.at), &f, l),
             }
         }
@@ -1101,7 +1106,7 @@ impl App {
             let t = (o.age as f32 + part) / 2.0;
             let glow = |off: f32, most: f32| (((t + off).sin() + 1.0) * most * 255.0) as u8;
             let color = [glow(0.0, 0.5), 255, glow(4.187_861, 0.1), 200];
-            let c = models::facing(at, sim.player.yaw, sim.player.pitch, 0.3);
+            let c = models::facing(at, gaze, sim.player.pitch, 0.3);
             let sheet = art::picture(Picture::Orbs);
             let n = o.size() as u16;
             let quarter = sheet.2 / 4;
@@ -1162,7 +1167,7 @@ impl App {
             };
             if let Some(t) = icon {
                 let s = if a.what.empty() { Thing::named(t).map_or_else(Default::default, |t| items::Stack::new(t.id(), 1)) } else { a.what };
-                let c = models::facing(at, sim.player.yaw, sim.player.pitch, 0.5);
+                let c = models::facing(at, gaze, sim.player.pitch, 0.5);
                 for (p, t) in art::layers(&s, "", art::State::default()).iter() {
                     models::card(&mut mv.art, c, p, models::tinted(models::mixed(light(a.at), t), 1.0, 255));
                 }
@@ -1185,7 +1190,7 @@ impl App {
                 models::card(&mut mv.art, c, p, models::tinted(light(a.at), 1.0, 255));
             }
         }
-        things::Stage { mv: &mut *mv, w, sim, blocks: &self.blocks, look, eye, part, far: (self.radius * 16) as f32, light: &light, tints: &tints, charts: &charts, faces: 0.0 }.all();
+        things::Stage { mv: &mut *mv, w, sim, blocks: &self.blocks, look, eye, part, far: (self.radius * 16) as f32, light: &light, tints: &tints, charts: &charts, faces: 0.0, ahead, yaw: gaze, simple: self.simple, open }.all();
         for p in &sim.particles {
             let at = from_eye(p.last, p.at);
             if !shows(at, 0.5) {
@@ -1194,7 +1199,7 @@ impl App {
             let c = p.shade(part);
             let turn = p.roll[0] + (p.roll[1] - p.roll[0]) * part;
             let half = p.half(part);
-            let corners = if p.ring() { models::laid(at, half) } else { models::facing_turned(at, sim.player.yaw, sim.player.pitch, half * 2.0, turn) };
+            let corners = if p.ring() { models::laid(at, half) } else { models::facing_turned(at, gaze, sim.player.pitch, half * 2.0, turn) };
             let l = p.lit(light(p.at), part);
             let color = |t: Vec3| std::array::from_fn(|i| if i < 3 { (c[i] * l[i] * t[i] * 255.0).clamp(0.0, 255.0) as u8 } else { (c[3] * 255.0).clamp(0.0, 255.0) as u8 });
             match p.kind {
@@ -1241,7 +1246,7 @@ impl App {
         let l = light(eye);
         let swing = sim.swing.at(part).clamp(0.0, 1.0);
         let lowered = self.sway.lowered(part);
-        let (pitch, yaw) = (sim.player.pitch.to_degrees(), sim.player.yaw.to_degrees());
+        let (pitch, yaw) = (sim.player.pitch.to_degrees(), sim.view_yaw(part).to_degrees());
         let view = if self.bobbing { self.sway.view(part) } else { math::moved([0.0; 3]) };
         let hand = math::mul(&view, &self.sway.hand(part, pitch, yaw));
         let scoped = sim.zoom() < 0.5;
@@ -1327,7 +1332,7 @@ impl App {
             // A spear is longer in the hand than in the bag.
             let long = if name.ends_with("_spear") { art::named(&format!("item/{name}_in_hand")) } else { None };
             let f = Frame::EYE.then(&math::mul(&hold, &View::of(&name, Where::Hand, false).all()));
-            let lamp = math::view(sim.player.yaw, sim.player.pitch);
+            let lamp = math::view(sim.view_yaw(part), sim.player.pitch);
             match long {
                 Some(p) => models::extruded(&mut mv.hand_art, p, &f, &lamp, l),
                 None => layers.iter().for_each(|(p, c)| models::extruded(&mut mv.hand_art, p, &f, &lamp, models::mixed(l, c))),
@@ -1367,7 +1372,6 @@ impl App {
             csv: "scene,frame_ms,cpu_ms,tick_ms,sections,draws,quads,land_ms,things_ms,drawing_ms,second_half\n".into(),
             before,
         });
-        platform::vsync(false);
     }
 
     /// A game where mobs hunt, but nothing they do lasts.
@@ -1696,7 +1700,6 @@ impl App {
         self.lag = 0.0;
         self.stream.undo();
         self.stream.keep = true;
-        platform::vsync(true);
         if !finished {
             self.report.clear();
             return;
@@ -1709,7 +1712,7 @@ impl App {
             Ok(path) => format!("Saved {path}"),
             Err(e) => format!("Not saved: {e}"),
         };
-        self.report.insert(0, format!("Benchmark, {} chunks", self.radius));
+        self.report.insert(0, format!("Benchmark, {} chunks, {}% of the mobs", self.radius, self.sim.density));
         self.report.push(saved);
         self.report.push("Circle closes".into());
         self.screen = Screen::Report;

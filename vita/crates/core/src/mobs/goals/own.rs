@@ -112,7 +112,7 @@ impl Goals {
                 g.add(7, Melee::after(1.2));
                 g.add(7, FoxSleep(0));
                 g.add(8, FollowParent::new(1.25));
-                g.add(9, ThroughVillage::new(200));
+                g.add(9, ThroughVillage(200));
                 g.add(10, Errand::new(Task::Berries, 1.2, 12, 1));
                 g.add(10, Leap(0.4));
                 g.add(11, Stroll::new(1.0, 120));
@@ -329,6 +329,7 @@ impl Goals {
                 g.add(6, Melee::after(1.2));
                 g.add(7, Toys(0));
                 g.add(8, Toss);
+                g.add(8, Escort::default());
                 g.add(9, Avoid::new(|m, cx| danger(m, cx, 8.0, false, |s| matches!(s.species, S::Guardian | S::ElderGuardian)), 1.0, 1.0));
                 g.add(1, Revenge::calling().sparing(|s| matches!(s, S::Guardian | S::ElderGuardian)));
             }
@@ -348,14 +349,7 @@ impl Goals {
             S::Bat => {}
             S::Villager => {
                 g.add(0, Float);
-                g.add(1, village::Flee);
-                g.add(2, village::Bed::default());
-                g.add(3, village::Settle::new());
-                g.add(4, village::Routine::new());
-                g.add(5, LookAt { chance: 0.05, ..LookAt::others(8.0, |_, s| s.species == S::Cat) });
-                g.add(6, LookAt::others(8.0, |_, s| s.species == S::Villager));
-                g.add(6, LookAt::player(8.0));
-                g.add(7, LookAt { chance: 0.01, ..LookAt::others(8.0, |_, _| true) });
+                g.add(1, villager::Brain::new());
             }
             S::WanderingTrader => {
                 g.add(0, Float);
@@ -411,7 +405,7 @@ impl Goals {
                     }
                     _ => {
                         g.add(3, Melee { zombie: true, ..Melee::new(1.0) });
-                        g.add(6, ThroughVillage::new(10));
+                        g.add(6, Haunt::default());
                         g.add(7, Stroll::new(1.0, 120));
                         g.add(1, Revenge::calling());
                         g.add(2, Hunt::player());
@@ -537,6 +531,8 @@ impl Goals {
                         g.add(1, Avoid::new(shuns, 1.0, 1.2));
                         g.add(4, HoldGround);
                         g.add(5, Melee::new(1.0));
+                        // `VindicatorJohnnyAttackGoal`.
+                        g.add(4, Hunt { reach: true, every: 1, ..Hunt::of(|m, s| &*m.name == "Johnny" && !s.species.raider(), 1) });
                         g.add(9, LookAt { chance: 1.0, ..LookAt::player(3.0) });
                         g.add(10, LookAt::others(8.0, |_, _| true));
                     }
@@ -630,7 +626,7 @@ impl Goal for Caravan {
         MOVE
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if m.leader.is_some() || m.owner.is_some() {
+        if m.leader.is_some() || m.owner.is_some() || m.tie.is_some() {
             return false;
         }
         let free = |o: &Seen| matches!(o.species, Species::Llama | Species::TraderLlama) && (o.at[1] - m.at[1]).abs() < 5.9 && !cx.others.iter().any(|t| t.leader == Some(o.id));
@@ -818,6 +814,10 @@ impl Errand {
     /// `findNearestBlock`: ring by ring, up and down by turns.
     fn find(&mut self, m: &Mob, cx: &Cx) -> bool {
         let o = m.at.map(|v| v.floor() as i32);
+        // Most zombies have none about, and there are many zombies.
+        if self.task == Task::Eggs && !cx.w.any([o[0] - self.h, o[1] - self.v - 1, o[2] - self.h], [o[0] + self.h, o[1] + self.v, o[2] + self.h], cx.w.blocks().eggs.clone()) {
+            return false;
+        }
         let mut y = self.from;
         while y <= self.v {
             for r in 0..self.h {
@@ -863,7 +863,7 @@ impl Goal for Errand {
         if cx.paths == 0 {
             return false;
         }
-        cx.paths -= 1;
+        cx.paths = cx.paths.saturating_sub(100);
         let found = self.find(m, cx);
         self.wait = match self.task {
             Task::Bed => 40,
@@ -1005,15 +1005,12 @@ impl Errand {
         }
     }
 }
-/// `StrollThroughVillageGoal` and `MoveThroughVillageGoal`: at night, to where there are people.
+/// `StrollThroughVillageGoal`: a fox goes nearer to a village at night.
 #[derive(Clone, Debug)]
-struct ThroughVillage {
-    every: i32,
-    speed: f32,
-}
+struct ThroughVillage(i32);
 impl ThroughVillage {
-    fn new(every: i32) -> Self {
-        Self { every, speed: 1.0 }
+    fn may(m: &Mob) -> bool {
+        !m.is(flag::SLEEP | flag::SIT | flag::DEFENDS) && m.foe.is_none()
     }
 }
 impl Goal for ThroughVillage {
@@ -1022,21 +1019,53 @@ impl Goal for ThroughVillage {
         MOVE
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if cx.day() || m.random.int(reduced(self.every)) != 0 {
+        if cx.day() || m.random.int(reduced(self.0)) != 0 || cx.paths == 0 || !Self::may(m) || village::sections(cx, m.at.map(|v| v.floor() as i32)) > 6 {
             return false;
         }
-        let n = m.random.int(4);
-        let some = cx.others.iter().filter(|o| o.species == Species::Villager && (256.0..6400.0).contains(&distance2(o.at, m.at))).nth(n as usize).or_else(|| cx.nearest(m, 80.0, |o| o.species == Species::Villager && distance2(o.at, m.at) > 256.0));
-        let Some(v) = some else { return false };
-        // Part of the way.
-        let l = distance2(v.at, m.at).sqrt();
-        let to = v.at;
-        let k = (12.0 / l).min(1.0);
-        let towards: [f64; 3] = std::array::from_fn(|i| 2.0 * m.at[i] - (m.at[i] + (to[i] - m.at[i]) * k));
-        somewhere(m, cx, 15, 7, Some(towards)).is_some_and(|to| m.go_to(cx, to, 1, self.speed))
+        somewhere_by(m, cx, 15, 7, |_, p| -village::sections(cx, p) as f32).is_some_and(|to| m.go_to(cx, to, 0, 1.0))
     }
     fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        !m.idle_nav()
+        !m.idle_nav() && Self::may(m)
+    }
+    fn start(&mut self, m: &mut Mob, _: &mut Cx) {
+        clear_fox(m);
+    }
+}
+/// `MoveThroughVillageGoal`: the dead go from one bed, bell and workplace to the next at night.
+#[derive(Clone, Debug, Default)]
+struct Haunt {
+    to: [i32; 3],
+    visited: Vec<[i32; 3]>,
+}
+impl Goal for Haunt {
+    copy!();
+    fn flags(&self) -> u8 {
+        MOVE
+    }
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        if self.visited.len() > 15 {
+            self.visited.remove(0);
+        }
+        let here = m.at.map(|v| v.floor() as i32);
+        if cx.day() || cx.paths == 0 || village::sections(cx, here) > 6 {
+            return false;
+        }
+        let new: Vec<[i32; 3]> = village::used(cx).filter(|p| !self.visited.contains(p)).collect();
+        let apart = |a: [i32; 3], b: [i32; 3]| (0..3).map(|i| (a[i] - b[i]).pow(2)).sum::<i32>();
+        let near = |p: [i32; 3]| new.iter().copied().filter(|q| apart(p, *q) <= 100).min_by_key(|q| apart(p, *q));
+        let way = somewhere_by(m, cx, 15, 7, |_, p| near(p).filter(|_| village::sections(cx, p) <= 1).map_or(f32::NEG_INFINITY, |q| -apart(q, here) as f32));
+        let Some(to) = way.and_then(|p| near(p.map(|v| v.floor() as i32))) else { return false };
+        self.to = to;
+        m.go_to(cx, middle(to), 0, 1.0) || ahead_to(m, cx, 10, 7, middle(to), PI / 2.0).is_some_and(|p| m.go_to(cx, p, 0, 1.0))
+    }
+    fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
+        !m.idle_nav() && distance2(m.at, middle(self.to)) > (m.width() as f64 + 4.0).powi(2)
+    }
+    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+        if m.idle_nav() || distance2(m.at, middle(self.to)) < 16.0 {
+            self.visited.push(self.to);
+        }
+        m.stop();
     }
 }
 
@@ -1210,7 +1239,7 @@ impl Goal for Shelter {
                 return false;
             }
             self.0 = 100;
-            if !cx.day() || !open_sky(cx, p) || cx.nearest(m, 32.0, |o| o.species == Species::Villager).is_some() {
+            if !cx.day() || !open_sky(cx, p) || village::is_village(cx, m.at) {
                 return false;
             }
         }
@@ -1385,10 +1414,10 @@ impl Goal for FollowOwner {
         MOVE | LOOK
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        m.is(flag::TAME) && !m.is(flag::SIT) && m.mount.is_none() && cx.player.alive && distance2(m.at, cx.player.at) >= self.far * self.far
+        m.is(flag::TAME) && !m.is(flag::SIT) && m.mount.is_none() && m.tie.is_none() && cx.player.alive && distance2(m.at, cx.player.at) >= self.far * self.far
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        !m.idle_nav() && !m.is(flag::SIT) && distance2(m.at, cx.player.at) > self.near * self.near
+        !m.idle_nav() && !m.is(flag::SIT) && m.mount.is_none() && m.tie.is_none() && distance2(m.at, cx.player.at) > self.near * self.near
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.wait = 0;
@@ -2035,6 +2064,51 @@ impl Goal for SwimAlong {
         }
     }
 }
+/// `FollowPlayerRiddenEntityGoal`: dolphins catch up with a boat and swim before it.
+#[derive(Clone, Debug, Default)]
+struct Escort {
+    wait: i32,
+    leads: bool,
+}
+impl Escort {
+    fn sails(cx: &Cx) -> bool {
+        let v = cx.player.velocity;
+        cx.player.alive && cx.player.sails && v[0] * v[0] + v[2] * v[2] > 1e-5
+    }
+}
+impl Goal for Escort {
+    copy!();
+    fn flags(&self) -> u8 {
+        0
+    }
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        let r = m.width() as f64 / 2.0 + 5.7;
+        Self::sails(cx) && (0..3).all(|i| (cx.player.at[i] - m.at[i]).abs() < r)
+    }
+    fn can_continue(&mut self, _: &mut Mob, cx: &mut Cx) -> bool {
+        Self::sails(cx)
+    }
+    fn start(&mut self, _: &mut Mob, _: &mut Cx) {
+        *self = Self::default();
+    }
+    fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
+        m.go(if self.leads { 0.01 } else { 0.015 });
+        self.wait -= 1;
+        if self.wait > 0 || cx.paths == 0 {
+            return;
+        }
+        self.wait = reduced(10);
+        let (p, v) = (cx.player.at, cx.player.velocity);
+        // Along the axis it goes.
+        let way = if v[0].abs() > v[2].abs() { [v[0].signum() as f64, 0.0] } else { [0.0, v[2].signum() as f64] };
+        let far = distance2(m.at, p).sqrt();
+        let by = if self.leads { 10.0 } else { -1.0 };
+        m.go_to(cx, [p[0] + way[0] * by, p[1] - 1.0, p[2] + way[1] * by], 1, 1.0);
+        if if self.leads { far > 12.0 } else { far < 4.0 } {
+            (self.wait, self.leads) = (0, !self.leads);
+        }
+    }
+}
 /// `DolphinJumpGoal`: the flag tells whether it has been in the water since it took off.
 #[derive(Clone, Debug)]
 struct DolphinJump(bool);
@@ -2521,10 +2595,6 @@ impl Goal for Towards {
         !m.idle_nav() && m.foe.is_some()
     }
 }
-/// Whether there are people about: what comes nearest to `ServerLevel.isVillage`.
-fn in_village(m: &Mob, cx: &Cx) -> bool {
-    cx.nearest(m, 40.0, |o| o.species == Species::Villager).is_some() || at_home(m, 32.0)
-}
 /// `MoveBackToVillageGoal`.
 #[derive(Clone, Debug)]
 struct BackToVillage;
@@ -2534,10 +2604,12 @@ impl Goal for BackToVillage {
         MOVE
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if m.random.int(reduced(10)) != 0 || in_village(m, cx) || cx.paths == 0 {
+        let here = m.at.map(|v| v.floor() as i32);
+        if m.random.int(reduced(10)) != 0 || cx.paths == 0 || !(2..=8).contains(&village::sections(cx, here)) {
             return false;
         }
-        let to = cx.nearest(m, 80.0, |o| o.species == Species::Villager).map(|o| o.at).or(m.home.map(middle));
+        // `findSectionClosestToVillage`: two sections nearer.
+        let to = village::used(cx).min_by(|a, b| distance2(middle(*a), m.at).total_cmp(&distance2(middle(*b), m.at))).map(middle);
         to.and_then(|to| ahead_to(m, cx, 10, 7, to, PI / 2.0)).is_some_and(|to| m.go_to(cx, to, 0, 0.6))
     }
     fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
@@ -2558,9 +2630,14 @@ impl Goal for Patrol {
         }
         let mut to = None;
         if m.random.float() >= 0.3 {
-            let people: Vec<[f64; 3]> = cx.others.iter().filter(|o| o.species == Species::Villager && distance2(o.at, m.at) < 1024.0).map(|o| o.at).collect();
-            if !people.is_empty() {
-                let t = people[m.random.int(people.len() as i32) as usize];
+            // To one who would like a golem about, or to a place of theirs; whichever comes first of the two.
+            let here = m.at.map(|v| v.floor() as i32);
+            let people: Vec<[f64; 3]> = cx.others.iter().filter(|o| o.species == Species::Villager && o.wants_golem && (0..3).all(|i| (o.at[i] - m.at[i]).abs() < 33.0)).map(|o| o.at).collect();
+            let places: Vec<[f64; 3]> = village::used(cx).filter(|p| (0..3).all(|i| ((p[i] >> 4) - (here[i] >> 4)).abs() <= 2)).map(middle).collect();
+            let (first, then) = if m.random.float() < 0.7 { (people, places) } else { (places, people) };
+            let all = if first.is_empty() { then } else { first };
+            if !all.is_empty() {
+                let t = all[m.random.int(all.len() as i32) as usize];
                 to = ahead_to(m, cx, 10, 7, t, PI / 2.0);
             }
         }
@@ -2711,7 +2788,7 @@ struct Stared {
 }
 impl Stared {
     fn provoked(m: &Mob, cx: &Cx) -> bool {
-        cx.player.alive && cx.player.hunted && (m.angry_at == Some(Who::Player) || stared_at(m, cx, 64.0, 0.025))
+        cx.player.alive && cx.player.hunted && (m.angry_at == Some(Who::Player) || cx.player.mask != "carved_pumpkin" && stared_at(m, cx, 64.0, 0.025))
     }
 }
 impl Goal for Stared {
@@ -2807,13 +2884,15 @@ impl Goal for TakeBlock {
         false
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let e = m.eye();
         let p = [m.at[0] - 2.0 + m.random.double() * 4.0, m.at[1] + m.random.double() * 3.0, m.at[2] - 2.0 + m.random.double() * 4.0].map(|v| v.floor() as i32);
         let Some(id) = cx.w.block(p[0], p[1], p[2]) else { return };
-        if portable(cx.block(p)) && crate::blocks::clear(cx.w, [e[0], p[1] as f64 + 1.1, e[2]], [p[0] as f64 + 0.5, p[1] as f64 + 1.1, p[2] as f64 + 0.5]) {
+        // The first thing on the way there, at its own height.
+        let from = [m.at[0].floor() + 0.5, p[1] as f64 + 0.5, m.at[2].floor() + 0.5];
+        let to = p.map(|v| v as f64 + 0.5);
+        let first = (0..=16).map(|i| std::array::from_fn(|k| (from[k] + (to[k] - from[k]) * i as f64 / 16.0).floor() as i32)).find(|q: &[i32; 3]| cx.w.info(q[0], q[1], q[2]).is_some_and(|i| !i.reach.is_empty()));
+        if portable(cx.block(p)) && first == Some(p) {
             m.carries = id;
-            m.set(flag::KEEP, true);
-            cx.events.push(Event::Put { at: p, name: "air".into(), loud: true });
+            cx.events.push(Event::Put { at: p, name: "air".into(), loud: false });
         }
     }
 }
@@ -2835,8 +2914,7 @@ impl Goal for LeaveBlock {
         if cx.w.block(p[0], p[1], p[2]) == Some(0) && cx.w.info(p[0], p[1] - 1, p[2]).is_some_and(|i| i.solid() && i.block != "bedrock") && !cx.others.iter().any(|o| o.id != m.id && o.at.map(|v| v.floor() as i32) == p) {
             let name = cx.w.blocks().names[m.carries as usize].clone();
             m.carries = 0;
-            m.set(flag::KEEP, false);
-            cx.events.push(Event::Put { at: p, name: name.to_string(), loud: true });
+            cx.events.push(Event::Put { at: p, name: name.to_string(), loud: false });
         }
     }
 }
@@ -2920,7 +2998,7 @@ impl Goal for CubeFloat {
         JUMP | MOVE
     }
     fn can_use(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        m.wet
+        m.wet || m.lava > 0.0
     }
     fn every_tick(&self) -> bool {
         true
@@ -2969,7 +3047,7 @@ impl Goal for CubeTurn {
         LOOK
     }
     fn can_use(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        m.foe.is_none() && (m.on_ground || m.wet)
+        m.foe.is_none() && (m.on_ground || m.wet || m.lava > 0.0)
     }
     fn tick(&mut self, m: &mut Mob, _: &mut Cx) {
         self.0 -= 1;
@@ -3239,6 +3317,8 @@ impl Goal for Beam {
     fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
         m.count[0] = 0;
         m.foe = None;
+        // `randomStrollGoal.trigger`.
+        m.count[1] = 1;
     }
     fn every_tick(&self) -> bool {
         true

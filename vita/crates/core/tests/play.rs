@@ -1,6 +1,7 @@
 //! What the player's things do: mounts, boats, carts, leads, maps, compasses, bundles, spears and the like.
 #[macro_use]
 mod scene;
+use horizon_vita_core::art;
 use horizon_vita_core::blocks::World;
 use horizon_vita_core::items::{Stack, Thing};
 use horizon_vita_core::mobs::{Species, flag};
@@ -150,7 +151,93 @@ fn a_boat_floats_and_rows_eight_blocks_a_second() {
     let from = s.sim.player.pos;
     s.go(ahead(), 20);
     let far = flat(s.sim.player.pos, from);
-    assert!((far - 8.0).abs() < 0.4 && (s.sim.crafts[0].at[1] - 63.5).abs() < 0.3, "{far} {:?}", s.sim.crafts[0].at);
+    // `floatBoat`: it rests where its lift is 0.65, that much of its height under the water.
+    assert!((far - 8.0).abs() < 0.4 && (s.sim.crafts[0].at[1] - (63.0 + 8.0 / 9.0 - 0.65 * 0.5625)).abs() < 0.01, "{far} {:?}", s.sim.crafts[0].at);
+}
+#[test]
+fn who_sits_in_a_boat_turns_with_it_without_a_jump() {
+    let mut s = scene!();
+    for x in -20..20 {
+        for z in -20..20 {
+            s.land.set.insert([x, 63, z], s.land.blocks().exactly("water[level=0]").unwrap());
+        }
+    }
+    s.sim.player.pos = [0.5, 64.0, 0.5];
+    s.use_on("oak_boat", [0, 63, 2], [0.5, 0.5, 0.5]);
+    let at = s.sim.crafts[0].at;
+    s.aim([at[0], at[1] + 0.3, at[2]]);
+    s.act(USE);
+    let start = s.sim.player.yaw;
+    for _ in 0..30 {
+        let before = s.sim.view_yaw(1.0);
+        s.go(Input { walk: [1.0, 1.0], ..Default::default() }, 1);
+        assert!((s.sim.view_yaw(0.0) - before).abs() < 1e-5);
+    }
+    assert!(s.sim.view_yaw(1.0) - start > 1.0);
+}
+#[test]
+fn what_lies_about_joins_its_like() {
+    let mut s = scene!();
+    s.sim.player.pos = [20.5, 64.0, 20.5];
+    for i in 0..8 {
+        let at = [2.2 + (i % 3) as f64 * 0.3, 64.3, 2.2 + (i / 3) as f64 * 0.3];
+        s.sim.drop(s.thing("cobblestone", 1), at);
+    }
+    s.sim.drop(s.thing("stick", 1), [2.5, 64.3, 2.5]);
+    s.sim.drops.iter_mut().for_each(|d| d.velocity = [0.0; 3]);
+    s.wait(90);
+    let mut left: Vec<(&str, u8)> = s.sim.drops.iter().map(|d| (if d.stack == s.thing("stick", d.stack.count) { "stick" } else { "stone" }, d.stack.count)).collect();
+    left.sort_unstable();
+    assert_eq!(left, [("stick", 1), ("stone", 8)]);
+    // Two that are more than a stack together stay two.
+    s.sim.drops.clear();
+    for n in [40, 40] {
+        s.sim.drop(s.thing("cobblestone", n), [2.5, 64.3, 2.5]);
+    }
+    s.wait(90);
+    assert_eq!(s.sim.drops.len(), 2);
+}
+#[test]
+fn a_blast_leaves_its_loot_in_heaps() {
+    let mut s = scene!();
+    s.sim.player.pos = [30.5, 64.0, 30.5];
+    for x in -4..5 {
+        for z in -4..5 {
+            s.put([x, 64, z], "leaf_litter[facing=north,segment_amount=4]");
+        }
+    }
+    s.sim.explode(&mut s.land, [0.5, 64.5, 0.5], 4.0);
+    while s.sim.drops.is_empty() {
+        s.wait(1);
+    }
+    let litter = s.thing("leaf_litter", 1);
+    let heaps: Vec<u8> = s.sim.drops.iter().filter(|d| d.stack.like(&litter)).map(|d| d.stack.count).collect();
+    // `ServerExplosion.addOrAppendStack`: sixteen to a heap, and one that is not full.
+    assert!(heaps.iter().map(|n| *n as i32).sum::<i32>() > 40 && heaps.iter().filter(|n| **n < 16).count() <= 1, "{heaps:?}");
+}
+#[test]
+fn lava_takes_what_fire_can_and_a_stream_carries() {
+    let mut s = scene!();
+    s.sim.player.pos = [30.5, 64.0, 30.5];
+    s.land.set.insert([3, 63, 3], s.land.blocks().exactly("lava[level=0]").unwrap());
+    s.sim.drop(s.thing("stick", 1), [3.5, 63.6, 3.5]);
+    s.sim.drop(s.thing("netherite_ingot", 1), [3.5, 63.6, 3.5]);
+    s.wait(20);
+    assert_eq!(s.sim.drops.iter().map(|d| d.stack).collect::<Vec<_>>(), [s.thing("netherite_ingot", 1)]);
+    // Water that runs south from a spring between two walls.
+    s.sim.drops.clear();
+    for z in 0..7 {
+        s.land.set.insert([10, 64, z], s.land.blocks().exactly(&format!("water[level={z}]")).unwrap());
+        for x in [9, 11] {
+            for y in [64, 65] {
+                s.land.set.insert([x, y, z], s.land.blocks().exactly("stone").unwrap());
+            }
+        }
+    }
+    s.sim.drop(s.thing("stick", 1), [10.5, 64.5, 1.5]);
+    s.wait(60);
+    let d = &s.sim.drops[0];
+    assert!(d.at[2] > 4.0 && (d.at[0] - 10.5).abs() < 0.4, "{:?}", d.at);
 }
 #[test]
 fn a_cart_rolls_on_powered_rails_and_keeps_to_the_bend() {
@@ -252,7 +339,12 @@ fn compasses_point_home_and_clocks_tell_the_time() {
     let front = s.sim.dial(&compass, None).unwrap();
     s.sim.player.yaw = std::f32::consts::PI;
     let back = s.sim.dial(&compass, None).unwrap();
-    assert_eq!((front, back), (0, 16));
+    // `items/compass.json`: the needle of picture 16 points up, that of picture 0 down.
+    let shown = |s: &Scene| art::layers(&compass, "", art::State { dial: s.sim.dial(&compass, None), ..Default::default() }).first();
+    let picture = |n: &str| art::named(&format!("item/compass_{n}"));
+    assert_eq!((front, back, shown(&s)), (0, 16, picture("00")));
+    s.sim.player.yaw = 0.0;
+    assert_eq!(shown(&s), picture("16"));
     let clock = s.thing("clock", 1);
     let shows = |s: &mut Scene, t: u64| {
         s.sim.time = t as _;

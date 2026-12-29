@@ -4,6 +4,7 @@
 use crate::render::Moving;
 use horizon_vita_core::art::{self, Patch, Picture};
 use horizon_vita_core::blocks::{Blocks, World};
+use horizon_vita_core::cull::Open;
 use horizon_vita_core::font;
 use horizon_vita_core::items::{Stack, Thing};
 use horizon_vita_core::looks;
@@ -13,7 +14,7 @@ use horizon_vita_core::mobs::Species;
 use horizon_vita_core::models::{self, Frame, Vertex};
 use horizon_vita_core::pack::{View, Where};
 use horizon_vita_core::random::Random;
-use horizon_vita_core::sim::{Craft, Fitting, Fixture, Make, Map, Mark, Sim, Tie, What};
+use horizon_vita_core::sim::{Craft, Drop, Fitting, Fixture, Make, Map, Mark, Sim, Tie, What};
 
 pub struct Stage<'a> {
     pub mv: &'a mut Moving,
@@ -31,7 +32,15 @@ pub struct Stage<'a> {
     pub charts: &'a [(u32, Patch)],
     /// Which way what holds a compass looks, radians.
     pub faces: f32,
+    /// Where the player looks, and whether what lies about is only pictures.
+    pub ahead: Vec3,
+    pub yaw: f32,
+    pub simple: bool,
+    /// Where there is anything to be seen.
+    pub open: &'a Open,
 }
+/// How many faces a frame has for the depth of what lies about: some twenty things.
+const SOLID: usize = 900;
 /// The blocks a fitting is drawn on are only looked at so near.
 const CLOSE: f32 = 32.0;
 
@@ -89,7 +98,8 @@ pub fn chart(out: &mut Vec<Vertex>, f: &Frame, map: Option<Patch>, marks: &[Mark
             let (x, y) = (x * 4.0 - 0.5, y * 4.0 + 0.5);
             Vertex { pos: f.apply([at[0] + x * cos - y * sin, at[1] + x * sin + y * cos, z]), uv: p.uv(u, v), color: color(light) }
         };
-        out.extend([corner(-1.0, -1.0, 0.0, 0.0), corner(-1.0, 1.0, 0.0, 1.0), corner(1.0, 1.0, 1.0, 1.0), corner(1.0, -1.0, 1.0, 0.0)]);
+        // `MapRenderer`: a mark's top is down on the map until it is turned, for nought is south.
+        out.extend([corner(-1.0, -1.0, 0.0, 1.0), corner(-1.0, 1.0, 0.0, 0.0), corner(1.0, 1.0, 1.0, 0.0), corner(1.0, -1.0, 1.0, 1.0)]);
     }
 }
 
@@ -99,6 +109,10 @@ impl Stage<'_> {
     }
     fn near(&self, at: Vec3, reach: f32) -> bool {
         math::dot(at, at) < reach * reach
+    }
+    /// The same for what is `size` large, if it is not shut away.
+    fn shows(&self, at: Vec3, reach: f32, size: f64) -> bool {
+        self.near(at, reach) && self.open.near(std::array::from_fn(|i| self.eye[i] + at[i] as f64), size)
     }
     /// A block of a name, small or whole, around the middle of a frame.
     fn block(&mut self, state: &str, f: &Frame, at: [f64; 3], light: Vec3) {
@@ -124,7 +138,7 @@ impl Stage<'_> {
         for (i, (p, c)) in l.iter().enumerate() {
             let light = times(light, rgb(c));
             if near && i == 0 {
-                models::extruded(&mut self.mv.art, p, f, &math::moved([0.0; 3]), light);
+                models::solid(&mut self.mv.art, p, f, light);
                 continue;
             }
             // From both sides, each layer a hair before the last.
@@ -136,23 +150,109 @@ impl Stage<'_> {
         }
     }
 
+    /// `ItemEntityRenderer`: all that lies about, the nearest first. Only those have depth, as many as [`SOLID`] allows;
+    /// of the others one sees the picture, which turns all the same.
+    fn lying(&mut self) {
+        let sim = self.sim;
+        // `shouldRenderAtSqrDistance`: sixty-four times its size, more with a wide view.
+        let far = 16.0 * (self.far / 128.0).clamp(1.0, 2.5);
+        let mut all: Vec<(f32, Vec3, &Drop, i32)> = Vec::with_capacity(sim.drops.len() + sim.picked_up.len());
+        for d in &sim.drops {
+            let at = self.from_eye(d.last, d.at);
+            if self.shows(at, far, 0.6) && math::dot(at, self.ahead) > -0.5 {
+                all.push((math::dot(at, at), at, d, 0));
+            }
+        }
+        // `ItemPickupParticle`: it flies to the player in three ticks.
+        for (d, since) in &sim.picked_up {
+            let k = ((*since as f32 + self.part) / 3.0).min(1.0).powi(2) as f64;
+            let feet = [self.eye[0], self.eye[1] - 0.81, self.eye[2]];
+            let at: Vec3 = std::array::from_fn(|i| (d.at[i] + (feet[i] - d.at[i]) * k - self.eye[i]) as f32);
+            all.push((0.0, at, d, 1));
+        }
+        all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut left = SOLID;
+        for (far, mut at, d, taken) in all {
+            let (item, age) = (d.stack.item, d.ticks as f32 + self.part);
+            let block = self.blocks.get(if Thing::of(item).is_some() { 0 } else { item }).block;
+            self.faces = std::f32::consts::PI - d.spin(0.0);
+            let layers = art::layers(&d.stack, block, art::State { dial: sim.dial(&d.stack, Some((d.at, self.faces))), ..Default::default() });
+            let flat = layers.first().is_some();
+            let view = match Thing::of(item) {
+                Some(t) => View::of(t.name(), Where::Ground, false),
+                None => View::of(block, Where::Ground, !flat),
+            };
+            if taken == 0 {
+                at[1] += (age / 10.0 + d.phase).sin() * 0.1 + 0.1;
+            }
+            at[1] += view.at[1] / 16.0 + if flat { 0.1875 } else { 0.0 };
+            let light = (self.light)(d.at);
+            let light = if layers.foil { times(light, [1.05, 0.9, 1.25]) } else { light };
+            // `ItemClusterRenderState.getRenderedAmount`: a few stand for the stack.
+            let copies = match d.stack.count { 0..=1 => 1, 2..=16 => 2, 17..=32 => 3, 33..=48 => 4, _ => 5 };
+            let mut random = Random::new(item as u64 + d.stack.worn as u64);
+            let mut off = || (random.float() * 2.0 - 1.0) * 0.15;
+            let f = Frame::EYE.at(at, [0.0, -d.spin(self.part), 0.0], 1.0);
+            if !flat {
+                let (look, tints) = (self.look, (self.tints)(d.at));
+                let quads = &look.states[self.blocks.shown(item) as usize].quads;
+                for i in 0..copies {
+                    let g = if i == 0 { f.sized([view.size; 3]) } else { f.shift([off(), off(), off()]).sized([view.size; 3]) };
+                    models::block(&mut self.mv.atlas, quads, |t, uv| look.uv(t, uv).map(|v| v as f32 / 65535.0), tints, &g, light);
+                    if block.ends_with("_banner") {
+                        held_banner(&mut self.mv.art, &d.stack, &g, light);
+                    }
+                }
+                continue;
+            }
+            const APART: f32 = 1.5 / 32.0;
+            for i in 0..copies {
+                let z = APART * (i as f32 - (copies - 1) as f32 / 2.0);
+                let by = if i == 0 { [0.0, 0.0, z] } else { [off() / 2.0, off() / 2.0, z] };
+                let g = f.shift(by).sized([0.5; 3]);
+                for (n, (p, c)) in layers.iter().enumerate() {
+                    let light = models::mixed(light, c);
+                    if n == 0 && !self.simple && left > 0 && far < 100.0 {
+                        left = left.saturating_sub(models::solid(&mut self.mv.art, p, &g, light));
+                        continue;
+                    }
+                    let color = models::tinted(light, 1.0, 255);
+                    if self.simple {
+                        // As the game once drew them without fancy graphics: a picture that looks at the player.
+                        let (sin, cos) = self.yaw.sin_cos();
+                        let near = z + n as f32 * 2e-3;
+                        let place = [at[0] - cos * by[0] + sin * near, at[1] + by[1], at[2] - sin * by[0] - cos * near];
+                        models::card(&mut self.mv.art, models::facing(place, self.yaw, 0.0, 0.5), p, color);
+                    } else {
+                        let up = 1.0 / 32.0 + n as f32 * 0.002;
+                        if n > 0 {
+                            sheet(&mut self.mv.art, &g, [-0.5, 0.5], [0.5, -0.5], -up, [p.uv(0.0, 0.0), p.uv(1.0, 1.0)], color);
+                        }
+                        sheet(&mut self.mv.art, &g, [-0.5, 0.5], [0.5, -0.5], up, [p.uv(0.0, 0.0), p.uv(1.0, 1.0)], color);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn all(&mut self) {
         let sim = self.sim;
+        self.lying();
         for c in &sim.crafts {
             let at = self.from_eye(c.last, c.at);
-            if self.near(at, self.far.min(112.0)) {
+            if self.shows(at, self.far.min(112.0), 2.0) {
                 self.craft(c, at);
             }
         }
         for f in &sim.fixtures {
             let at = self.from_eye(f.at, f.at);
-            if self.near(at, self.far.min(64.0)) {
+            if self.shows(at, self.far.min(64.0), 2.5) {
                 self.fixture(f, at);
             }
         }
         for (p, f) in &sim.fittings {
             let at: Vec3 = std::array::from_fn(|i| (p[i] as f64 + 0.5 - self.eye[i]) as f32);
-            if self.near(at, CLOSE) {
+            if self.shows(at, CLOSE, 1.5) {
                 self.fitting(*p, f, at);
             }
         }
@@ -187,6 +287,11 @@ impl Stage<'_> {
             let skin = format!("{}/{wood}", if chest { "chest_boat" } else { "boat" });
             let oars = c.oars;
             models::thing(&mut self.mv.art, &format!("{skin}#main"), &skin, &f, light, |p| models::oars(p, oars));
+            // `BoatModel.createWaterPatch`: a lid that no water is seen through. Rafts have no inside.
+            if !c.name.starts_with("bamboo") && !c.under_water() {
+                let uv = art::picture(Picture::White).uv(0.5, 0.5);
+                self.mv.lids.extend([[-14.0, -8.0], [-14.0, 8.0], [14.0, 8.0], [14.0, -8.0]].map(|[x, z]| Vertex { pos: f.apply([x, -3.0, z]), uv, color: [255; 4] }));
+            }
             return;
         }
         let tilt = c.last_pitch + (c.pitch - c.last_pitch) * self.part;
@@ -489,7 +594,7 @@ impl Stage<'_> {
     }
     /// A place beside the eye: to the left, up and ahead.
     fn hand(&self, [left, up, ahead]: Vec3) -> [f64; 3] {
-        let (yaw, pitch) = (self.sim.player.yaw, self.sim.player.pitch);
+        let (yaw, pitch) = (self.yaw, self.sim.player.pitch);
         let (sin, cos) = yaw.sin_cos();
         let (nod, level) = pitch.sin_cos();
         let (up, ahead) = (up * level - ahead * nod, up * nod + ahead * level);
@@ -501,7 +606,7 @@ impl Stage<'_> {
         let at = self.from_eye(h.last, h.at);
         let light = (self.light)(h.at);
         if let Some(p) = art::named("entity/fishing/fishing_hook") {
-            let c = models::facing([at[0], at[1] + 0.25, at[2]], self.sim.player.yaw, self.sim.player.pitch, 0.5);
+            let c = models::facing([at[0], at[1] + 0.25, at[2]], self.yaw, self.sim.player.pitch, 0.5);
             models::card(&mut self.mv.art, c, p, models::tinted(light, 1.0, 255));
         }
         // The line goes to the rod's tip, wherever that hand is.

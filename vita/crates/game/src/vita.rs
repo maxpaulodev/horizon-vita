@@ -1,5 +1,6 @@
 //! The console: buttons and sticks, clocks, vitaGL, files and the log.
 use crate::app::App;
+use crate::pace::Pace;
 use horizon_vita_core::sound::{Mixer, OUT};
 use std::ffi::{CString, c_char, c_int};
 use std::io::Write;
@@ -44,7 +45,7 @@ unsafe extern "C" {
     fn vglSetParamBufferSize(size: u32);
     fn vglInitExtended(pool: c_int, w: c_int, h: c_int, ram_threshold: c_int, msaa: c_int) -> u8;
     fn vglSwapBuffers(dialog: u8);
-    fn vglWaitVblankStart(on: u8);
+    fn eglSwapInterval(display: *const c_char, interval: c_int) -> u8;
     fn shark_init(path: *const c_char) -> c_int;
 }
 
@@ -94,8 +95,35 @@ pub fn save(name: &str, bytes: &[u8]) -> std::io::Result<String> {
     std::fs::write(&path, bytes)?;
     Ok(path)
 }
-pub fn vsync(on: bool) {
-    unsafe { vglWaitVblankStart(on as u8) };
+/// Waits until the next frame is due, at so many a second.
+fn hold(pace: &mut Pace, last: &mut u8, rate: u8) {
+    // How many times the screen shows one frame, at the least.
+    let shown = match rate {
+        0 => 0,
+        20 => 3,
+        30 => 2,
+        _ => 1,
+    };
+    unsafe {
+        if *last != rate {
+            (*last, *pace) = (rate, Pace::default());
+            eglSwapInterval(std::ptr::null(), shown);
+        }
+        match rate {
+            // By the screen's own beat, so that each frame shows equally long. Waiting here rather than for the queue
+            // of finished frames keeps the buttons quick.
+            20 | 30 => (0..pace.wait(sceDisplayGetVcount() as u64, shown as u64, 0)).for_each(|_| _ = sceDisplayWaitVblankStart()),
+            // The screen's sixty are no multiple of these: some frames show twice, others once.
+            40..60 => {
+                let step = 1_000_000 / rate as u64;
+                let left = pace.wait(sceKernelGetProcessTimeWide(), step, step);
+                if left > 0 {
+                    sceKernelDelayThread(left as u32);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 /// The game runs on the first core, the two workers on the others.
 pub fn pin_worker(i: usize) {
@@ -295,7 +323,6 @@ pub fn run() {
             message("libshacccg.suprx was not found.\n\nInstall it with the ShaRKBR33D app, then start Horizon Vita again.");
             return;
         }
-        vglWaitVblankStart(1);
     }
     // Each stage is logged, so that a crash says how far the start got.
     log("start: vitaGL and the shader compiler");
@@ -305,6 +332,7 @@ pub fn run() {
     };
     let now = || unsafe { sceKernelGetProcessTimeWide() };
     let (mut last, mut cpu, mut awake) = (now(), 0.0, 0);
+    let (mut pace, mut rate) = (Pace::default(), 60);
     loop {
         let start = now();
         let dt = (start - last) as f32 * 1e-6;
@@ -325,5 +353,6 @@ pub fn run() {
                 sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
             }
         }
+        hold(&mut pace, &mut rate, app.rate());
     }
 }

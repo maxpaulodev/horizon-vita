@@ -561,7 +561,7 @@ impl Sim {
                 done.push(self.book.cook[2].get(&raw.item).map_or(raw, |c| c.0));
             }
         }
-        done.into_iter().for_each(|s| self.drop(s, middle(p)));
+        done.into_iter().for_each(|s| self.pop(s, p));
         if lit && self.random.int(20) == 0 && self.stores.get(&p).is_some_and(|s| s.items.iter().any(|i| !i.empty())) {
             self.puff(Bit::Smoke, [p[0] as f64 + 0.5, p[1] as f64 + 0.6, p[2] as f64 + 0.5], [0.0; 3]);
         }
@@ -933,7 +933,7 @@ impl Sim {
     pub(super) fn clear_out(&mut self, p: [i32; 3], block: &str) {
         if let Some(f) = self.fittings.remove(&p) {
             if !f.item.empty() {
-                self.drop(f.item, middle(p));
+                self.pop(f.item, p);
                 if block == "jukebox" {
                     self.sounds.push(Heard { sound: Sound::Hush, at: middle(p), volume: 0.0, pitch: 1.0 });
                 }

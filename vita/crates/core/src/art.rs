@@ -146,7 +146,8 @@ pub fn layers(s: &crate::items::Stack, block: &str, state: State) -> Layers {
             out.put(find(&["firework_star_overlay"]), c);
         }
         "compass" | "recovery_compass" | "clock" => {
-            let n = state.dial.unwrap_or(0);
+            // `items/compass.json`: its first picture, of a needle ahead, is the sixteenth; a clock's is the first.
+            let n = if name == "clock" { state.dial.unwrap_or(0) } else { (state.dial.unwrap_or(0) + 16) % 32 };
             let digits = [(b'0' + n as u8 / 10) as char, (b'0' + n as u8 % 10) as char];
             let mut b = [0; 2];
             digits.iter().enumerate().for_each(|(i, c)| b[i] = *c as u8);

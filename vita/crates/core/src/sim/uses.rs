@@ -37,12 +37,9 @@ impl Sim {
         let turn = self.random.float() * std::f32::consts::TAU;
         let far = 0.02 * self.random.float();
         let up = (self.random.float() - self.random.float()) * 0.1;
-        if self.drops.len() >= 96 {
-            self.drops.remove(0);
-        }
         let at = [eye[0], eye[1] - 0.3, eye[2]];
         let velocity = [dir[0] * 0.3 + turn.cos() * far, dir[1] * 0.3 + 0.1 + up, dir[2] * 0.3 + turn.sin() * far];
-        self.drops.push(Drop { stack: what, at, last: at, velocity, age: -30 });
+        self.drop_at(what, at, velocity, 40);
     }
     /// Something out of a window is thrown away.
     pub fn throw(&mut self, what: Stack) {

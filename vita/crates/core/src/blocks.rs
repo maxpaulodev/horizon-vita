@@ -113,7 +113,7 @@ pub fn kind(n: &str) -> Kind {
     }
 }
 
-/// What a mob makes of a block on its way (Horizon's `PathType`, the ones these worlds need).
+/// What a mob makes of a block on its way: `WalkNodeEvaluator.getPathTypeFromState`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Way {
     #[default]
@@ -122,6 +122,44 @@ pub enum Way {
     Water,
     Lava,
     Fence,
+    /// A trapdoor, a lily pad or a big dripleaf.
+    Trap,
+    /// Loose snow.
+    Snow,
+    Rail,
+    /// Fire, magma, a campfire.
+    Burning,
+    /// A cactus, a berry bush.
+    Harm,
+    /// An open door, and one of wood that is shut.
+    Doorway,
+    Door,
+    Leaves,
+    Sticky,
+    /// Wither roses and pointed stones.
+    Careful,
+}
+impl Way {
+    fn of(i: &Info, name: &str, properties: &str, tall: bool, boxes: &[[f32; 6]]) -> Self {
+        let open = properties.contains("open=true");
+        match i.block {
+            "powder_snow" => Way::Snow,
+            "lily_pad" | "big_dripleaf" => Way::Trap,
+            "cactus" | "sweet_berry_bush" => Way::Harm,
+            "honey_block" => Way::Sticky,
+            "wither_rose" | "pointed_dripstone" | "sulfur_spike" => Way::Careful,
+            n if n.ends_with("_trapdoor") => Way::Trap,
+            n if n.ends_with("rail") => Way::Rail,
+            n if n.ends_with("_leaves") => Way::Leaves,
+            _ if i.lava && i.fluid => Way::Lava,
+            "fire" | "soul_fire" | "magma_block" | "lava_cauldron" => Way::Burning,
+            "campfire" | "soul_campfire" if properties.contains("lit=true") => Way::Burning,
+            n if i.kind == Kind::Door => if open { Way::Doorway } else if n == "iron_door" { Way::Blocked } else { Way::Door },
+            _ if matches!(i.kind, Kind::Fence(_) | Kind::Wall) || i.kind == Kind::Gate && !open || tall => Way::Fence,
+            _ if i.kind == Kind::Carpet || matches!(name, "snow[layers=1]" | "snow[layers=2]" | "snow[layers=3]" | "snow[layers=4]") || boxes.is_empty() || i.kind == Kind::Gate => if i.fluid { Way::Water } else { Way::Open },
+            _ => Way::Blocked,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -184,6 +222,8 @@ pub struct Blocks {
     pub info: Vec<Info>,
     pub names: Vec<Arc<str>>,
     kin: HashMap<&'static str, Kin>,
+    /// The numbers turtle eggs have, for whoever is after them.
+    pub eggs: std::ops::RangeInclusive<u16>,
     by_block: HashMap<&'static str, u16>,
     /// The state each block is given out as, in the order of the world file.
     pub items: Vec<u16>,
@@ -367,7 +407,9 @@ impl Blocks {
         let (dirt, grass) = (named("dirt"), named("grass_block"));
         let by_block = best.iter().map(|b| (*b.0, b.1.1)).collect();
         crate::items::acquaint(&info);
-        let mut all = Self { shows, lives, info, names: states.iter().map(|s| s.name.clone()).collect(), kin, by_block, items, water: [0; 9], lava: [0; 9], dirt, grass, whole };
+        let egg = |i: &Info| i.block == "turtle_egg";
+        let eggs = info.iter().position(egg).unwrap_or(1) as u16..=info.iter().rposition(egg).unwrap_or(0) as u16;
+        let mut all = Self { shows, lives, eggs, info, names: states.iter().map(|s| s.name.clone()).collect(), kin, by_block, items, water: [0; 9], lava: [0; 9], dirt, grass, whole };
         for lava in [false, true] {
             let name = if lava { "lava" } else { "water" };
             let of = std::array::from_fn(|i| all.exactly(&format!("{name}[level={}]", if i == 0 { 8 } else { 8 - i })).unwrap_or(0));
@@ -513,7 +555,7 @@ impl Info {
             amount: if !fluid { 0 } else if level == 0 || level >= 8 { 8 } else { 8 - level },
             falling: fluid && level >= 8,
             gives_way: if whole { s.flags & YIELDS != 0 } else { old_gives_way },
-            way: if matches!(self.kind, Kind::Door | Kind::Gate) && properties.contains("open=true") { Way::Open } else if self.kind == Kind::Cactus || self.kind == Kind::Fire { Way::Blocked } else if fluid { if self.lava { Way::Lava } else { Way::Water } } else if tall { Way::Fence } else if boxes.is_empty() { Way::Open } else { Way::Blocked },
+way: Way::of(&Self { fluid, ..self.clone() }, &s.name, properties, tall, &boxes),
             site: crate::mobs::goals::Site::of(&s.name),
             boxes,
             ..self
@@ -546,6 +588,10 @@ pub trait World {
                 each(p, id);
             }
         }
+    }
+    /// Whether any of the blocks from one corner to the other is one of `wanted`, numbers that follow each other.
+    fn any(&self, from: [i32; 3], to: [i32; 3], wanted: std::ops::RangeInclusive<u16>) -> bool {
+        (from[1]..=to[1]).any(|y| (from[2]..=to[2]).any(|z| (from[0]..=to[0]).any(|x| self.block(x, y, z).is_some_and(|b| wanted.contains(&b)))))
     }
     /// The colour of grass there, which tells the climate.
     fn grass(&self, _x: i32, _z: i32) -> Option<[u8; 3]> {
@@ -808,6 +854,7 @@ pub mod tests {
         }
         all.push(part("oak_slab[type=top]".into(), vec![[0, 16, 0, 32, 32, 32]]));
         all.push(cube("oak_slab[type=double]"));
+        all.push(cube("magma_block"));
         all.extend((0..9).map(|l| cube(&format!("composter[level={l}]"))));
         for f in ["north", "east", "south", "west"] {
             all.push(State { flags: CUTOUT, ..part(format!("vine[{f}=true]"), vec![]) });

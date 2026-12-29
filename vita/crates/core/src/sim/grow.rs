@@ -157,7 +157,7 @@ impl Sim {
             Kind::Tall => {
                 let item = land.blocks().item(&i.block);
                 if let Some(item) = item.filter(|_| !matches!(i.block, "tall_grass" | "large_fern")) {
-                    self.drop(Stack::new(item, 1), middle(p));
+                    self.pop(Stack::new(item, 1), p);
                 }
                 item.is_some()
             }

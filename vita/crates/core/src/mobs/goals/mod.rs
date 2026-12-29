@@ -31,6 +31,8 @@ pub struct Cx<'a> {
     pub sites: &'a [([i32; 3], Site)],
     /// The time of day.
     pub time: u32,
+    /// Where something happened that can be felt.
+    pub noises: &'a [[f64; 3]],
     pub events: &'a mut Vec<Event>,
 }
 impl Cx<'_> {
@@ -57,7 +59,7 @@ impl Cx<'_> {
     pub fn day(&self) -> bool {
         self.dark < 4
     }
-    fn block(&self, p: [i32; 3]) -> &str {
+    pub(super) fn block(&self, p: [i32; 3]) -> &str {
         self.w.info(p[0], p[1], p[2]).map_or("", |i| i.block)
     }
 }
@@ -73,6 +75,7 @@ mod deep;
 pub(super) mod minds;
 mod own;
 mod village;
+mod villager;
 pub(super) use deep::{disturb, enrage};
 pub(super) use own::frightens;
 pub use village::Site;
@@ -92,6 +95,10 @@ trait Goal: std::fmt::Debug + Send {
     fn stop(&mut self, _: &mut Mob, _: &mut Cx) {}
     fn tick(&mut self, _: &mut Mob, _: &mut Cx) {}
     fn every_tick(&self) -> bool {
+        false
+    }
+    /// It swims at the surface.
+    fn floats(&self) -> bool {
         false
     }
     fn copy(&self) -> Box<dyn Goal>;
@@ -116,6 +123,7 @@ impl Clone for Held {
 #[derive(Clone, Debug, Default)]
 pub struct Goals {
     all: Vec<Held>,
+    floats: bool,
     locked: [Option<usize>; 4],
 }
 
@@ -123,6 +131,7 @@ type Is = fn(&Mob, &Seen) -> bool;
 
 impl Goals {
     fn add(&mut self, priority: i32, goal: impl Goal + 'static) {
+        self.floats |= goal.floats();
         self.all.push(Held { priority, goal: Box::new(goal), running: false });
     }
     pub fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -160,6 +169,10 @@ impl Goals {
         }
         self.tick_running(m, cx, true);
     }
+    /// `NodeEvaluator.canFloat`.
+    pub fn floats(&self) -> bool {
+        self.floats
+    }
     pub fn tick_running(&mut self, m: &mut Mob, cx: &mut Cx, all: bool) {
         for g in self.all.iter_mut().filter(|g| g.running) {
             if all || g.goal.every_tick() {
@@ -191,31 +204,41 @@ fn worth(m: &Mob, cx: &Cx, p: [i32; 3]) -> f32 {
         _ => light(),
     }
 }
+/// `PathNavigation.isStableDestination`: a whole block is under it.
+fn stable(cx: &Cx, p: [i32; 3]) -> bool {
+    cx.w.info(p[0], p[1] - 1, p[2]).is_some_and(|i| i.opaque)
+}
+/// `RandomPos.moveUpOutOfSolid`.
+fn rise(cx: &Cx, p: &mut [i32; 3]) {
+    while p[1] < cx.w.heights().1 && cx.w.info(p[0], p[1], p[2]).is_some_and(|i| !i.fluid && !i.boxes.is_empty() && i.kind != crate::blocks::Kind::Carpet) {
+        p[1] += 1;
+    }
+}
 /// `LandRandomPos` and its kin: the best of ten places within `h` and `v` blocks, in the half away from `flee`.
 fn somewhere(m: &mut Mob, cx: &Cx, h: i32, v: i32, flee: Option<[f64; 3]>) -> Option<[f64; 3]> {
+    if let Some(f) = flee {
+        let to = std::array::from_fn(|i| 2.0 * m.at[i] - f[i]);
+        return ahead_to(m, cx, h, v, to, PI / 2.0);
+    }
+    somewhere_by(m, cx, h, v, |m, p| worth(m, cx, p))
+}
+/// `LandRandomPos.getPos` with a weight of its own; what weighs nothing at all (`f32::NEG_INFINITY`) is not taken.
+fn somewhere_by(m: &mut Mob, cx: &Cx, h: i32, v: i32, weight: impl Fn(&Mob, [i32; 3]) -> f32) -> Option<[f64; 3]> {
+    let costs = m.costs();
     let mut best: Option<(f32, [i32; 3])> = None;
     for _ in 0..10 {
         let d = [m.random.int(2 * h + 1) - h, m.random.int(2 * v + 1) - v, m.random.int(2 * h + 1) - h];
-        if let Some(f) = flee
-            && d[0] as f64 * (m.at[0] - f[0]) + d[2] as f64 * (m.at[2] - f[2]) < 0.0
-        {
-            continue;
-        }
         let mut p: [i32; 3] = std::array::from_fn(|i| m.at[i].floor() as i32 + d[i]);
-        let solid = |p: [i32; 3]| cx.w.info(p[0], p[1], p[2]).is_none_or(|i| i.way == crate::blocks::Way::Blocked);
-        if !solid([p[0], p[1] - 1, p[2]]) {
+        if !stable(cx, p) {
             continue;
         }
-        for _ in 0..v + 2 {
-            if solid(p) {
-                p[1] += 1;
-            }
-        }
-        if !matches!(path::kind(cx.w, p[0], p[1], p[2]), path::Kind::Walkable) {
+        rise(cx, &mut p);
+        let k = path::kind(cx.w, p[0], p[1], p[2]);
+        if k == path::Kind::Water || costs.of(k) != 0.0 {
             continue;
         }
-        let w = worth(m, cx, p);
-        if best.is_none_or(|b| w > b.0) {
+        let w = weight(m, p);
+        if w > best.map_or(f32::NEG_INFINITY, |b| b.0) {
             best = Some((w, p));
         }
     }
@@ -224,7 +247,7 @@ fn somewhere(m: &mut Mob, cx: &Cx, h: i32, v: i32, flee: Option<[f64; 3]>) -> Op
 
 /// `RandomPos.getPosTowards`: some place within `h` and `v` blocks, no more than `cone` off the way to `to`.
 fn ahead_to(m: &mut Mob, cx: &Cx, h: i32, v: i32, to: [f64; 3], cone: f32) -> Option<[f64; 3]> {
-    let medium = m.medium();
+    let (medium, costs) = (m.medium(), m.costs());
     let from = m.at.map(|v| v.floor() as i32);
     let way = ((to[2] - m.at[2]) as f32).atan2((to[0] - m.at[0]) as f32);
     let mut best: Option<(f32, [i32; 3])> = None;
@@ -236,15 +259,15 @@ fn ahead_to(m: &mut Mob, cx: &Cx, h: i32, v: i32, to: [f64; 3], cone: f32) -> Op
             continue;
         }
         let mut p = [from[0] + x.floor() as i32, from[1] + m.random.int(2 * v + 1) - v, from[2] + z.floor() as i32];
-        let solid = |p: [i32; 3]| cx.w.info(p[0], p[1], p[2]).is_none_or(|i| i.way == crate::blocks::Way::Blocked);
         if medium == Medium::Ground {
-            if !solid([p[0], p[1] - 1, p[2]]) {
+            if !stable(cx, p) {
                 continue;
             }
-            (0..v + 2).for_each(|_| p[1] += solid(p) as i32);
+            rise(cx, &mut p);
         }
         let fits = match (medium, path::kind(cx.w, p[0], p[1], p[2])) {
-            (Medium::Ground | Medium::Both, path::Kind::Walkable) | (Medium::Water | Medium::Both, path::Kind::Water) | (Medium::Air, path::Kind::Open | path::Kind::Walkable) => true,
+            (Medium::Ground, k) => k != path::Kind::Water && costs.of(k) == 0.0,
+            (Medium::Both, path::Kind::Walkable) | (Medium::Water | Medium::Both, path::Kind::Water) | (Medium::Air, path::Kind::Open | path::Kind::Walkable) => true,
             (Medium::Both, path::Kind::WaterBorder) => true,
             _ => false,
         };
@@ -295,7 +318,7 @@ fn danger(m: &Mob, cx: &Cx, range: f64, shy: bool, is: impl Fn(&Seen) -> bool) -
 /// The same for a player of any mode.
 fn by_player(m: &Mob, cx: &Cx, range: f64) -> Option<[f64; 3]> {
     let p = cx.player;
-    let range = if p.sneaks { range * 0.8 } else { range };
+    let range = (range * p.seen_by(m.species)).max(2.0);
     let level = p.at[1] < m.at[1] + m.height() as f64 + 3.0 && p.at[1] + 1.8 > m.at[1] - 3.0;
     (p.alive && level && distance2(m.at, p.at) < range * range && crate::blocks::clear(cx.w, m.eye(), p.eye)).then_some(p.at)
 }
@@ -360,9 +383,12 @@ impl Goal for Float {
         JUMP
     }
     fn can_use(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        m.wet
+        m.wet || m.lava > 0.0
     }
     fn every_tick(&self) -> bool {
+        true
+    }
+    fn floats(&self) -> bool {
         true
     }
     fn tick(&mut self, m: &mut Mob, _: &mut Cx) {
@@ -449,7 +475,7 @@ impl Goal for Stroll {
         if m.idle >= 100 || m.random.int(reduced(self.every)) != 0 || m.species == Species::Turtle && (m.wet || m.is(flag::HOMING | flag::EGG)) {
             return false;
         }
-        let to = if m.wet { somewhere(m, cx, 15, 7, None) } else { somewhere(m, cx, 10, 7, None) };
+        let to = if m.wet { somewhere(m, cx, 15, 7, None).or_else(|| through(m, cx, 10, 7, None)) } else { somewhere(m, cx, 10, 7, None) };
         to.is_some_and(|to| m.go_to(cx, to, 0, self.speed))
     }
     fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
@@ -472,7 +498,7 @@ impl Goal for Paddle {
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         // Fish that follow another swim as it does; a guardian that has been struck does not stay.
-        let stirred = matches!(m.species, Species::Guardian | Species::ElderGuardian) && m.hurt > 8;
+        let stirred = matches!(m.species, Species::Guardian | Species::ElderGuardian) && (m.hurt > 8 || std::mem::take(&mut m.count[1]) > 0);
         if !stirred && (m.idle >= 100 || m.random.int(reduced(self.every)) != 0) || m.leader.is_some() {
             return false;
         }
@@ -679,10 +705,16 @@ impl Goal for Tempt {
             }
         }
         m.look_at(cx.player.eye, 95.0, 40.0);
-        if distance2(m.at, cx.player.at) < 6.25 {
+        // `FollowTemptation`'s distances, and how fast an axolotl gets on out of the water.
+        let near: f64 = match (m.species, m.baby()) {
+            (Species::Camel | Species::Nautilus | Species::ZombieNautilus, false) => 3.5,
+            (Species::Armadillo, small) => if small { 1.0 } else { 2.0 },
+            _ => 2.5,
+        };
+        if distance2(m.at, cx.player.at) < near * near {
             m.stop();
         } else {
-            m.go_to(cx, cx.player.at, 1, self.speed);
+            m.go_to(cx, cx.player.at, 1, if m.species == Species::Axolotl && !m.wet { 0.15 } else { self.speed });
         }
     }
 }
@@ -781,6 +813,10 @@ impl Goal for FollowParent {
     }
 }
 
+/// `edible_for_sheep`.
+fn fodder(name: &str) -> bool {
+    matches!(name, "short_grass" | "short_dry_grass" | "tall_dry_grass" | "fern")
+}
 /// `EatBlockGoal`: a sheep crops the grass, which gives a shorn one its wool back.
 #[derive(Clone, Debug)]
 struct Graze(i32);
@@ -791,7 +827,7 @@ impl Goal for Graze {
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         let p = m.at.map(|v| v.floor() as i32);
-        m.random.int(reduced(if m.baby() { 50 } else { 1000 })) == 0 && cx.w.block(p[0], p[1] - 1, p[2]) == Some(cx.w.blocks().grass)
+        m.random.int(reduced(if m.baby() { 50 } else { 1000 })) == 0 && (fodder(cx.block(p)) || cx.w.block(p[0], p[1] - 1, p[2]) == Some(cx.w.blocks().grass))
     }
     fn can_continue(&mut self, _: &mut Mob, _: &mut Cx) -> bool {
         self.0 > 0
@@ -805,8 +841,9 @@ impl Goal for Graze {
         if self.0 == reduced(4) {
             let p = m.at.map(|v| v.floor() as i32);
             let below = [p[0], p[1] - 1, p[2]];
-            if cx.w.block(below[0], below[1], below[2]) == Some(cx.w.blocks().grass) {
-                cx.events.push(Event::Graze { at: below });
+            let plant = fodder(cx.block(p));
+            if plant || cx.w.block(below[0], below[1], below[2]) == Some(cx.w.blocks().grass) {
+                cx.events.push(if plant { Event::Put { at: p, name: "air".into(), loud: true } } else { Event::Graze { at: below } });
                 m.set(flag::SHORN, false);
                 if m.baby() {
                     m.growth = (m.growth + 1200).min(0);
@@ -917,7 +954,7 @@ impl Goal for Hunt {
             && cx.player.alive
             && cx.player.hunted
         {
-            let far = (if cx.player.sneaks { range * 0.8 } else { range }).max(2.0);
+            let far = (range * cx.player.seen_by(m.species)).max(2.0);
             if distance2(m.at, cx.player.at) <= far * far && when(m, cx) && cx.foe(Who::Player).is_some_and(|f| m.sees(cx.w, &f)) {
                 found = Some(Who::Player);
             }
@@ -1626,7 +1663,7 @@ mod tests {
     impl Pen {
         fn new(species: &[(Species, [f64; 3])]) -> Self {
             let mobs = species.iter().enumerate().map(|(i, s)| Mob::new(i as u32 + 1, s.0, s.1, 0.0, 5)).collect();
-            let mut p = Self { w: Field::new(), mobs, player: Prey { at: [100.0, 64.0, 100.0], eye: [100.0, 65.6, 100.0], alive: true, hunted: true, holds: None, sneaks: false, runs: false, velocity: [0.0; 3], sight: [0.0, 0.0, 1.0], swims: false, wet: false, health: 20.0, ills: 0 }, dark: 0, time: 5000, sites: Vec::new(), lying: Vec::new(), events: Vec::new() };
+            let mut p = Self { w: Field::new(), mobs, player: Prey { at: [100.0, 64.0, 100.0], eye: [100.0, 65.6, 100.0], alive: true, hunted: true, holds: None, sneaks: false, runs: false, velocity: [0.0; 3], sight: [0.0, 0.0, 1.0], swims: false, wet: false, health: 20.0, ills: 0, mask: "", veil: 1.0, sails: false }, dark: 0, time: 5000, sites: Vec::new(), lying: Vec::new(), events: Vec::new() };
             p.stand([100.0, 64.0, 100.0]);
             p
         }
@@ -1638,7 +1675,7 @@ mod tests {
                 let seen: Vec<Seen> = self.mobs.iter().filter(|m| m.alive()).map(Mob::seen).collect();
                 for i in 0..self.mobs.len() {
                     let from = self.events.len();
-                    self.mobs[i].tick(&mut Cx { w: &self.w, player: &self.player, others: &seen, lying: &self.lying, dark: self.dark, rain: false, thunder: false, paths: 9, quarry: None, bane: None, hives: &[], sites: &self.sites, time: self.time, events: &mut self.events });
+                    self.mobs[i].tick(&mut Cx { w: &self.w, player: &self.player, others: &seen, lying: &self.lying, dark: self.dark, rain: false, thunder: false, paths: crate::mobs::PATHS, quarry: None, bane: None, hives: &[], sites: &self.sites, time: self.time, noises: &[], events: &mut self.events });
                     for e in &self.events[from..] {
                         if let Event::Baby { partner, .. } = e {
                             self.mobs.iter_mut().filter(|m| m.id == *partner).for_each(Mob::rested);
@@ -1856,9 +1893,45 @@ mod tests {
             p.mobs.iter_mut().filter(|_| slept).for_each(|m| m.count[3] = 1);
             p.dark = 11;
             p.w.sky = 0;
-            p.run(300);
+            // They ask each other once in five seconds, here before they have run apart.
+            p.mobs.iter_mut().for_each(|m| m.age = 70);
+            p.run(40);
             assert_eq!(p.count(|e| matches!(e, Event::Birth { species: Species::IronGolem, .. })) > 0, slept);
         }
+    }
+    #[test]
+    fn a_stream_carries_a_cow_and_not_a_turtle() {
+        for (species, goes) in [(Species::Cow, true), (Species::Turtle, false)] {
+            let mut p = Pen::new(&[(species, [2.5, 64.0, 0.5])]);
+            for x in 0..8 {
+                (-3..=3).for_each(|z| p.w.put([x, 64, z], &format!("water[level={x}]")));
+            }
+            // Only what the water does.
+            p.mobs[0].busy = true;
+            p.run(60);
+            assert_eq!(p.mobs[0].at[0] > 4.0, goes, "{species:?} at {:?}", p.mobs[0].at);
+        }
+    }
+    #[test]
+    fn a_ladder_slows_a_fall_and_a_wall_takes_the_breath() {
+        let mut p = Pen::new(&[(Species::Zombie, [0.5, 76.0, 0.5]), (Species::Cow, [8.5, 64.0, 0.5])]);
+        (64..80).for_each(|y| p.w.put([0, y, 0], "ladder[facing=north,waterlogged=false]"));
+        (64..67).for_each(|y| p.w.put([8, y, 0], "stone"));
+        let health = p.mobs[1].health;
+        p.dark = 11;
+        p.mobs.iter_mut().for_each(|m| m.busy = true);
+        p.run(40);
+        assert!(p.mobs[0].at[1] > 69.0 && p.mobs[0].health == p.mobs[0].most, "at {:?}", p.mobs[0].at);
+        assert!(p.mobs[1].health < health);
+    }
+    #[test]
+    fn a_worse_blow_counts_for_what_it_is_worse() {
+        let mut m = Mob::new(1, Species::Cow, [0.5, 64.0, 0.5], 0.0, 5);
+        let whole = m.health;
+        assert!(m.damage(2.0, None, None, &mut Vec::new()));
+        assert!(!m.damage(1.0, None, None, &mut Vec::new()));
+        assert!(m.damage(5.0, None, None, &mut Vec::new()));
+        assert_eq!(m.health, whole - 5.0);
     }
     #[test]
     fn an_armadillo_rolls_up_before_whoever_runs() {

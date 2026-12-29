@@ -95,7 +95,10 @@ impl Sim {
             }
             match m.species {
                 Species::Creeper => m.set(flag::CHARGED, true),
-                Species::Villager => m.becomes = Some(Species::Witch),
+                Species::Villager => {
+                    m.becomes = Some(Species::Witch);
+                    m.set(flag::KEEP, true);
+                }
                 Species::Pig => m.becomes = Species::by_name("zombified_piglin"),
                 Species::Mooshroom => m.look ^= 1,
                 Species::Turtle => m.health = 0.0,

@@ -254,21 +254,28 @@ impl Sim {
     }
 
     pub fn harm(&mut self, damage: f32, cause: Cause) {
-        if !self.survival || self.dead() || self.hurt > 0 {
-            return;
+        self.takes(damage, cause);
+    }
+    /// `LivingEntity.hurtServer`: whether it got through.
+    pub(super) fn takes(&mut self, damage: f32, cause: Cause) -> bool {
+        // Before the last blow is over only what is worse counts, and only by how much.
+        let again = self.hurt > 0;
+        if !self.survival || self.dead() || again && damage <= self.last_hurt {
+            return false;
         }
         if matches!(cause, Cause::Flame | Cause::Burn) && self.ills.has(fx::FIREPROOF) {
-            return;
+            return false;
         }
         // A shield takes all that comes from the front; an axe strikes it down.
         if let Cause::Blow(from) = cause && self.blocks_from(from) {
             let by = self.bane.and_then(|b| self.mobs.iter().find(|m| m.id == b.0));
-            let axe = !self.shot_at && by.and_then(|m| m.held).is_some_and(|t| t.name().ends_with("_axe"));
+            let axe = !self.shot_at && by.is_some_and(|m| m.species == mobs::Species::Warden || m.held.is_some_and(|t| t.name().ends_with("_axe")));
             self.parry(damage, axe);
-            self.hurt = 10;
-            return;
+            (self.hurt, self.last_hurt) = (10, damage);
+            return false;
         }
-        let mut damage = damage;
+        let before = std::mem::replace(&mut self.last_hurt, damage);
+        let mut damage = if again { damage - before } else { damage };
         if !matches!(cause, Cause::Own | Cause::Burn | Cause::Fall) {
             // `CombatRules.getDamageAfterAbsorb`.
             let (points, tough) = self.inventory.guard();
@@ -303,8 +310,16 @@ impl Sim {
         let spared = damage.min(self.spare);
         self.spare -= spared;
         self.health = (self.health - damage + spared).max(0.0);
-        (self.hurt, self.calm) = (10, 0);
+        self.calm = 0;
         let at = self.player.pos;
+        if again {
+            if self.dead() && !self.saved() {
+                self.sound(Sound::Named("entity.player.death"), at);
+            }
+            self.harm_done();
+            return true;
+        }
+        self.hurt = 10;
         if let Cause::Blow(f) = cause {
             let (x, z) = ((f[0] - at[0]) as f32, (f[2] - at[2]) as f32);
             let l = (x * x + z * z).sqrt().max(1e-3);
@@ -314,10 +329,11 @@ impl Sim {
             self.prick(damage);
         }
         if self.dead() && self.saved() {
-            return;
+            return true;
         }
         self.sound(Sound::Named(if self.dead() { "entity.player.death" } else if matches!(cause, Cause::Flame | Cause::Burn) { "entity.player.hurt_on_fire" } else if self.air <= 0 { "entity.player.hurt_drown" } else { "entity.player.hurt" }), at);
         self.harm_done();
+        true
     }
     /// `thorns`: who strikes the armour is struck himself, now and then.
     fn prick(&mut self, _: f32) {
