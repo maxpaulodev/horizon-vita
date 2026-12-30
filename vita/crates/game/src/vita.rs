@@ -247,6 +247,16 @@ pub fn ask(title: &str, first: &str, most: usize, lines: bool) -> bool {
     *WRITING.lock().unwrap() = Some(w);
     true
 }
+/// Starts the game again, which opens the world that was chosen. Only comes back if that does not work.
+pub fn restart() {
+    log("starts again");
+    let e = unsafe { sceAppMgrLoadExec(c"app0:eboot.bin".as_ptr(), std::ptr::null(), std::ptr::null()) };
+    log(&format!("does not start again: {e:#x}"));
+}
+/// Something nobody can foresee.
+pub fn chance() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64).wrapping_add(unsafe { sceKernelGetProcessTimeWide() }).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
 /// Whether the keyboard is open, and once it is closed what was written; `Some(None)` if it was given up.
 pub fn asked() -> Option<Option<String>> {
     let mut open = WRITING.lock().unwrap();

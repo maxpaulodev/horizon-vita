@@ -15,6 +15,7 @@ mod store;
 mod stream;
 mod things;
 mod windows;
+mod worlds;
 
 fn main() {
     platform::run();

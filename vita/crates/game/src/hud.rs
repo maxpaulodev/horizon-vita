@@ -1,5 +1,6 @@
 //! What lies over the world: the bar, hearts, the bag, the menu and the numbers.
-use crate::app::{App, Entry, GRAPHICS, HINT, MENU, SCENES, Screen};
+use crate::app::{App, Draft, Entry, GRAPHICS, HINT, MENU, SCENES, Screen};
+use crate::worlds::{Page, Worlds};
 use crate::render::{HEIGHT, Renderer, Sheet, Stats, WIDTH};
 use horizon_vita_core::art::{self, Patch, Picture, State};
 use horizon_vita_core::blocks::Blocks;
@@ -352,13 +353,88 @@ fn block(r: &mut Renderer, x: f32, y: f32, size: f32, id: u16, name: &str, model
     }
 }
 
-pub fn loading(r: &mut Renderer, part: f32) {
+pub fn loading(r: &mut Renderer, part: f32, what: &str) {
     r.clear();
     r.text(330.0, 220.0, 4.0, "Horizon Vita", WHITE);
     r.rect(330.0, 280.0, 300.0, 10.0, [255, 255, 255, 50]);
     r.rect(330.0, 280.0, 300.0 * part, 10.0, YELLOW);
-    r.text(330.0, 300.0, 2.0, "Loading terrain", WHITE);
+    r.text(330.0, 300.0, 2.0, what, WHITE);
     r.overlay();
+}
+
+/// A world that cannot be played, and the way to the others.
+pub fn lost(app: &mut App) {
+    let App { render: r, worlds: all, draft, lost, notice, sure, .. } = app;
+    r.clear();
+    if let Screen::Worlds(page) = app.screen {
+        worlds(r, page, all, draft, lost.as_deref(), notice.as_ref().map(|n| &*n.0), *sure);
+    }
+    r.overlay();
+}
+/// The frame of a page of the menu.
+fn page(r: &mut Renderer, title: &str) {
+    r.rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, [0, 0, 0, 110]);
+    r.rect(230.0, 56.0, 500.0, 432.0, PANEL);
+    r.text(256.0, 74.0, 3.0, title, YELLOW);
+}
+/// A line of it, marked if the pointer is there.
+fn line(r: &mut Renderer, y: f32, step: f32, here: bool, name: &str, value: &str) {
+    if here {
+        r.rect(244.0, y - 5.0, 472.0, step - 1.0, [80, 88, 116, 255]);
+    }
+    r.text(256.0, y, 2.0, name, WHITE);
+    r.text(700.0 - width(value, 2.0), y, 2.0, value, YELLOW);
+}
+fn worlds(r: &mut Renderer, at: Page, there: &Worlds, d: &Draft, lost: Option<&str>, notice: Option<&str>, sure: bool) {
+    const STEP: f32 = 26.0;
+    /// So many worlds are seen at once.
+    const SEEN: usize = 12;
+    let (all, open) = (&there.list, there.at());
+    let y = |i: usize| 116.0 + i as f32 * STEP;
+    let mut foot = "Circle goes back".to_string();
+    match at {
+        Page::List(row) => {
+            page(r, "Worlds");
+            let first = row.saturating_sub(SEEN - 1);
+            for (i, w) in all.iter().enumerate().skip(first).take(SEEN) {
+                line(r, y(i - first), STEP, i == row, &w.name, if i == open { "Open" } else { "" });
+            }
+            if all.len() < first + SEEN {
+                line(r, y(all.len() - first), STEP, row == all.len(), "Create a new world", "");
+            }
+        }
+        Page::One(i, row) => {
+            let Some(w) = all.get(i) else { return };
+            page(r, &w.name);
+            line(r, y(0), STEP, row == 0, if i == open && lost.is_none() { "Back to the game" } else { "Play" }, "");
+            line(r, y(1), STEP, row == 1, "Rename", "");
+            line(r, y(2), STEP, row == 2, "Delete for ever", if sure { "X again" } else if i == open { "It is open" } else { "" });
+            line(r, y(3), STEP, row == 3, "Back", "");
+            r.text(256.0, y(5), 2.0, "Seed", GREY);
+            r.text(256.0, y(6), 2.0, &w.seed.to_string(), WHITE);
+            foot = "The game starts again to go to another world".into();
+        }
+        Page::New(row) => {
+            page(r, "New world");
+            let short = |s: &str, or: &str| if s.is_empty() { or.to_string() } else { s.chars().take(22).collect() };
+            line(r, y(0), STEP, row == 0, "Name", &short(&d.name, "New World"));
+            line(r, y(1), STEP, row == 1, "Seed", &short(&d.seed, "Random"));
+            line(r, y(2), STEP, row == 2, "Game mode", if d.creative { "Creative" } else { "Survival" });
+            line(r, y(3), STEP, row == 3, "Create", "");
+            line(r, y(4), STEP, row == 4, "Back", "");
+            foot = "Saves the open world, then starts the game again".into();
+        }
+    }
+    match lost {
+        Some(e) => {
+            r.text(256.0, 436.0, 1.5, "This world cannot be made:", [255, 110, 100, 255]);
+            r.text(256.0, 462.0, 1.5, &e.chars().take(56).collect::<String>(), [255, 110, 100, 255]);
+        }
+        None => match notice {
+            Some(text) => r.text(256.0, 462.0, 1.5, text, YELLOW),
+            None => r.text(256.0, 462.0, 1.5, &foot, GREY),
+        },
+    }
 }
 
 fn middle(r: &mut Renderer, y: f32, scale: f32, text: &str, color: [u8; 4]) {
@@ -583,21 +659,16 @@ pub fn draw(app: &mut App, s: &Stats) {
         Screen::Book(page) => book(r, sim, *page),
         Screen::Menu(at) | Screen::Graphics(at) => {
             let first = matches!(app.screen, Screen::Menu(_));
-            r.rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, [0, 0, 0, 110]);
-            r.rect(230.0, 56.0, 500.0, 432.0, PANEL);
-            r.text(256.0, 74.0, 3.0, if first { "Horizon Vita" } else { "Graphics" }, YELLOW);
+            page(r, if first { "Horizon Vita" } else { "Graphics" });
             r.text(620.0, 82.0, 1.5, concat!("V", env!("CARGO_PKG_VERSION")), GREY);
             let on = |b: bool| if b { "On" } else { "Off" }.to_string();
             for (i, e) in if first { &MENU[..] } else { &GRAPHICS[..] }.iter().enumerate() {
                 let step = (326.0 / MENU.len() as f32).min(26.4);
-                let y = 116.0 + i as f32 * step;
-                if i == *at {
-                    r.rect(244.0, y - 5.0, 472.0, step - 1.0, [80, 88, 116, 255]);
-                }
                 let (name, value) = match e {
                     Entry::Resume => ("Back to the game", String::new()),
                     Entry::Mode => ("Game mode", if sim.survival { "Survival" } else { "Creative" }.into()),
                     Entry::Fresh => ("New survival, empty hands", if app.sure { "X again" } else { "" }.into()),
+                    Entry::Worlds => ("Worlds", app.worlds.now().map_or(String::new(), |w| w.name.clone())),
                     Entry::Distance => ("Render distance", format!("{} chunks", app.radius)),
                     Entry::Hour => ("Time of day", format!("{:02}:00", (sim.time / 1000 + 6) % 24)),
                     Entry::Clock => ("Day and night pass", on(sim.clock_runs)),
@@ -626,14 +697,14 @@ pub fn draw(app: &mut App, s: &Stats) {
                         (_, _, n) => format!("{n} min ago"),
                     }),
                 };
-                r.text(256.0, y, 2.0, name, WHITE);
-                r.text(700.0 - width(&value, 2.0), y, 2.0, &value, YELLOW);
+                line(r, 116.0 + i as f32 * step, step, i == *at, name, &value);
             }
             match &app.stream.trouble {
                 Some(e) => r.text(256.0, 462.0, 1.5, &format!("Not saved: {}", e.chars().take(38).collect::<String>()), [255, 110, 100, 255]),
                 None => r.text(256.0, 462.0, 1.5, if app.autosave == 0 { "Nothing is saved by itself.   Left / right change" } else { "Left / right change" }, GREY),
             }
         }
+        Screen::Worlds(at) => worlds(r, *at, &app.worlds, &app.draft, None, app.notice.as_ref().map(|n| &*n.0), app.sure),
         Screen::Help => {
             const LINES: [(&str, &str); 16] = [
                 ("Left stick", "Walk, twice forward to run"),

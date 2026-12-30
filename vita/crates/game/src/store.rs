@@ -78,7 +78,8 @@ fn region_of(at: Place) -> Place {
 }
 
 impl Store {
-    pub fn open(root: &str, h: &Header, blocks: Arc<Blocks>) -> io::Result<Self> {
+    /// The folder of the land a world file comes with.
+    pub fn given(h: &Header) -> String {
         let mut place = Vec::new();
         if let Some(seed) = h.seed {
             // The same land however much of it the file holds.
@@ -90,8 +91,11 @@ impl Store {
             }
             h.spawn.iter().for_each(|v| place.extend(v.to_bits().to_le_bytes()));
         }
+        format!("{:016x}", hash(&place))
+    }
+    pub fn open(root: &str, id: &str, h: &Header, blocks: Arc<Blocks>) -> io::Result<Self> {
         let saves = Path::new(root).join("saves");
-        let folder = saves.join(format!("{:016x}", hash(&place)));
+        let folder = saves.join(id);
         // One level at a time, whatever the system calls a folder that is there already.
         for f in [Path::new(root), &saves, &folder] {
             if let Err(e) = std::fs::create_dir(f)
@@ -352,13 +356,13 @@ fn sealed(body: &[u8]) -> Vec<u8> {
     out.extend(body);
     out
 }
-fn with_new(path: &Path) -> PathBuf {
+pub fn with_new(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".new");
     name.into()
 }
 /// Written whole beside the old one before that is given up: whenever the power goes, one of the two is good.
-fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let new = with_new(path);
     crate::platform::card(80.0, bytes.len());
     std::fs::write(&new, bytes)?;
@@ -392,7 +396,7 @@ mod tests {
         Column { x: 1, z: 2, sections: vec![Some(s), None], tints: [[[9; 3]; 3]; 16], ..Default::default() }
     }
     fn open(root: &str, h: &Header) -> Store {
-        Store::open(root, h, Arc::new(Blocks::new(&h.states))).unwrap()
+        Store::open(root, &Store::given(h), h, Arc::new(Blocks::new(&h.states))).unwrap()
     }
     /// The first four blocks of a column.
     fn first(s: &Store, x: i32, z: i32, h: &Header) -> Option<[u16; 4]> {

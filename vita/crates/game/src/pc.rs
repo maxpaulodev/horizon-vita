@@ -83,16 +83,28 @@ fn behind(nice: i32) {
     }
 }
 /// A memory card's slowness, in milliseconds and by size, where `CARD` asks for it: guesses, not measurements.
-/// What the next question is answered with: the preview has no keyboard of its own.
-pub static ANSWER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// What the next questions are answered with, the last one ever after: the preview has no keyboard of its own.
+pub static ANSWERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn ask(title: &str, first: &str, most: usize, _: bool) -> bool {
     println!("asks: {title} ({first}), {most} letters at most");
     ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
     true
 }
+/// Goes to another world, which the next start opens.
+pub fn restart() {
+    println!("starts again");
+    std::process::exit(0);
+}
+/// Something nobody can foresee.
+pub fn chance() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
 pub fn asked() -> Option<Option<String>> {
-    ASKED.swap(false, std::sync::atomic::Ordering::Relaxed).then(|| ANSWER.lock().unwrap().clone())
+    ASKED.swap(false, std::sync::atomic::Ordering::Relaxed).then(|| {
+        let mut all = ANSWERS.lock().unwrap();
+        if all.len() > 1 { Some(all.remove(0)) } else { all.first().cloned() }
+    })
 }
 pub fn card(ms: f32, bytes: usize) {
     static TIMES: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
@@ -283,12 +295,15 @@ pub fn run() {
     if let Some(t) = after("--time", 1) {
         app.sim.time = t as u32;
     }
-    app.sim.survival = has("--survival");
+    // `--own` leaves the game as it was saved.
+    if !has("--own") {
+        app.sim.survival = has("--survival");
+    }
     if has("--rain") {
         (app.sim.weather.raining, app.sim.weather.rain) = (true, 1.0);
         app.sim.weather.until = [12000, 12000];
     }
-    app.sim.wild = has("--wild");
+    app.sim.wild = has("--wild") || has("--own");
     // Looks at the land from so far off first, then goes there.
     if let (Some(x), Some(z)) = (after("--come", 1), after("--come", 2)) {
         let to = app.sim.player.pos;
@@ -362,9 +377,7 @@ pub fn run() {
         let blocks = app.blocks.clone();
         app.sim.load(&blocks, &format!("horizon-vita 1\n{lines}\nend\n")).expect("a sound game");
     }
-    if let Some(t) = text("--say") {
-        *ANSWER.lock().unwrap() = Some(t.replace("\\n", "\n"));
-    }
+    *ANSWERS.lock().unwrap() = all("--say", 1).into_iter().map(|t| t[0].replace("\\n", "\n")).collect();
     let step = 1.0 / 60.0;
     let (mut slowest, mut ticks) = (0.0f32, Vec::new());
     let mut heard = Vec::new();

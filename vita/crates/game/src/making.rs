@@ -35,6 +35,8 @@ enum Job {
     Light([Arc<Column>; 9]),
     /// Where the nearest of some structure stands.
     Seek(Quest),
+    /// Where one starts.
+    Start,
 }
 enum Done {
     Open,
@@ -44,6 +46,7 @@ enum Done {
     Finish(Box<Column>),
     Light(Column),
     Found(Quest, Answer),
+    Start([i32; 2]),
 }
 #[derive(Default)]
 struct Queue {
@@ -191,6 +194,22 @@ impl Making {
         self.queue.wake.notify_one();
         None
     }
+    /// The column a new world starts at, once it is known; before that nothing else is made.
+    pub fn begin(&mut self) -> Result<Option<[i32; 2]>, String> {
+        while let Ok((done, _)) = self.done.try_recv() {
+            match done {
+                Done::Open => {
+                    self.open = true;
+                    self.queue.jobs.lock().unwrap().push_front(Job::Start);
+                    self.queue.wake.notify_one();
+                }
+                Done::Start(at) => return Ok(Some(at)),
+                Done::Failed(e) => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
     /// Takes what is done and hands out more. `beyond` tells how far a place, seen from
     /// the center, lies outside what is ever wanted. `wanted` are the places to make, nearest first, asked for only when
     /// there is room for more work. Gives finished columns, or why there will never be any.
@@ -213,6 +232,7 @@ impl Making {
                     continue;
                 }
                 Done::Failed(e) => return Err(e),
+                Done::Start(_) => continue,
                 // It was not among the work that is counted.
                 Done::Found(q, a) => {
                     self.found.push((q, a));
@@ -373,6 +393,7 @@ fn work(queue: &Queue, send: &Sender<(Done, f32)>, mut maker: Maker, optics: &[(
                 let whole = maker.finish(&ground, std::array::from_fn(|i| &*works[i]));
                 Done::Finish(Box::new(maker.column(&whole)))
             }
+            Job::Start => maker.start().map_or_else(|e| Done::Failed(format!("where to start: {e}")), Done::Start),
             Job::Seek(q) => {
                 let a = maker.seek(&q.what, q.from, q.radius, &q.known, q.scale);
                 Done::Found(q, a)

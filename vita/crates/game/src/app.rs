@@ -10,6 +10,7 @@ use crate::store::Store;
 use crate::stream::Stream;
 use crate::things;
 use crate::windows::{Catalog, Hands};
+use crate::worlds::{NAME, Page, World as Place, Worlds, seed_of};
 use horizon_vita_core::art::{self, Patch, Picture};
 use horizon_vita_core::blocks::{Blocks, World};
 use horizon_vita_core::clock;
@@ -21,7 +22,7 @@ use horizon_vita_core::mesh::Models;
 use horizon_vita_core::mobs::{Shot, Species, flag};
 use horizon_vita_core::models::{self, Frame};
 use horizon_vita_core::pack::{self, Pack, View, Where};
-use horizon_vita_core::player::{Input, TICK};
+use horizon_vita_core::player::{Input, Player, TICK};
 use horizon_vita_core::recipes::Recipes;
 use horizon_vita_core::rules::Rules;
 use horizon_vita_core::sim::{Act, Ask, Sim, Speck, Falls, Weather, What, falls};
@@ -61,6 +62,38 @@ pub enum Screen {
     Help,
     /// What a benchmark found.
     Report,
+    /// The worlds there are, and new ones.
+    Worlds(Page),
+}
+impl Screen {
+    /// Whether the world stands still behind it.
+    fn stops(&self) -> bool {
+        matches!(self, Screen::Menu(_) | Screen::Graphics(_) | Screen::Help | Screen::Report | Screen::Worlds(_))
+    }
+}
+/// What the keyboard is open for.
+#[derive(Debug, PartialEq)]
+enum Asked {
+    Game(Ask),
+    /// The name of a world there is, and what a new one is made from.
+    Name(usize),
+    NewName,
+    Seed,
+}
+/// How far a new world has come to a place to start at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Begin {
+    Known,
+    Sought,
+    /// The column the game would choose; where one can stand near it is seen once the land is there.
+    Found([i32; 2]),
+}
+/// What a new world is to be like.
+#[derive(Default)]
+pub struct Draft {
+    pub name: String,
+    pub seed: String,
+    pub creative: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Entry {
@@ -70,6 +103,7 @@ pub enum Entry {
     Mode,
     /// Survival from the first day, with nothing in the bag.
     Fresh,
+    Worlds,
     Distance,
     Hour,
     Clock,
@@ -95,7 +129,7 @@ pub enum Entry {
     Density,
     Back,
 }
-pub const MENU: [Entry; 14] = [Entry::Resume, Entry::Save, Entry::Autosave, Entry::Mode, Entry::Fresh, Entry::Graphics, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Density, Entry::Volume, Entry::Music, Entry::Help, Entry::Bench];
+pub const MENU: [Entry; 15] = [Entry::Resume, Entry::Save, Entry::Autosave, Entry::Worlds, Entry::Mode, Entry::Fresh, Entry::Graphics, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Density, Entry::Volume, Entry::Music, Entry::Help, Entry::Bench];
 pub const GRAPHICS: [Entry; 11] = [Entry::Distance, Entry::Rate, Entry::Bright, Entry::Moving, Entry::Particles, Entry::Plants, Entry::Lying, Entry::Bobbing, Entry::Blasts, Entry::Numbers, Entry::Back];
 
 /// The menu's first page with the pointer on an entry.
@@ -136,8 +170,17 @@ pub struct App {
     pub sure: bool,
     /// What the game has to say, and how long that still shows.
     pub notice: Option<(std::borrow::Cow<'static, str>, f32)>,
-    /// What the keyboard is open for.
-    asking: Option<Ask>,
+    asking: Option<Asked>,
+    pub worlds: Worlds,
+    pub draft: Draft,
+    begin: Begin,
+    /// Why this world cannot be played.
+    pub lost: Option<String>,
+    /// Where the world begins.
+    start: [f64; 3],
+    /// On the way to another world, as soon as this one is saved.
+    leaving: bool,
+    going: usize,
     last: Pad,
     act: Act,
     since_jump: f32,
@@ -311,6 +354,17 @@ impl App {
         let render = Renderer::new(&header)?;
         // The GPU has it now, and what comes next needs the room.
         header.atlas = Vec::new();
+        let given = Place { id: Store::given(&header), name: "First world".into(), seed: header.seed.unwrap_or(0), given: true, survival: false, start: Some(header.spawn.map(f64::from)) };
+        let id = given.id.clone();
+        let worlds = Worlds::new(&platform::folder(), Some(given));
+        let world = worlds.now().cloned().filter(|w| !w.given);
+        if let Some(w) = &world {
+            // Nothing of it was made before: what the file holds is of another one.
+            (header.seed, header.size_x, header.size_z) = (Some(w.seed), 0, 0);
+        }
+        let start = world.as_ref().map_or(Some(header.spawn.map(f64::from)), |w| w.start);
+        let begin = if start.is_some() { Begin::Known } else { Begin::Sought };
+        let start = start.unwrap_or([0.5, 100.0, 0.5]);
         // The states' shapes are kept once, with the models; everyone else goes by their names.
         let blocks = Arc::new(Blocks::new(&header.states));
         let optics = header.states.iter().map(|s| (s.opacity, s.glow)).collect();
@@ -318,7 +372,7 @@ impl App {
         let models = Arc::new(Models::new(header.states, header.atlas_size as usize, header.greens.clone()).moving(header.moves.iter().map(|m| m.tile)));
         let header = Arc::new(Header { states: names, ..header });
         // Without a place to save one can still play.
-        let store = Store::open(&platform::folder(), &header, blocks.clone()).map_err(|e| platform::log(&format!("no saving: {e}"))).ok();
+        let store = Store::open(&platform::folder(), world.as_ref().map_or(&id, |w| &w.id), &header, blocks.clone()).map_err(|e| platform::log(&format!("no saving: {e}"))).ok();
         let tables = std::path::Path::new(&platform::folder()).join("land");
         let rules = match Rules::read(&tables) {
             Ok(r) if blocks.whole && r.registry.len() <= blocks.names.len() => Some(Arc::new(r)),
@@ -334,16 +388,19 @@ impl App {
         }
         let land = header.seed.filter(|_| horizon_vita_land::fits(&header) && horizon_vita_land::tables::there(&tables)).map(|seed| Recipe { tables, seed, blocks: blocks.clone(), optics, rules: rules.clone() });
         let stream = Stream::new(&path, header.clone(), models.clone(), blocks.clone(), store, land).map_err(|e| e.to_string())?;
-        let mut sim = Sim::new(header.spawn.map(f64::from), header.yaw);
+        let mut sim = Sim::new(start, header.yaw);
         sim.seed = header.seed.unwrap_or(0);
         sim.rules = rules;
         if stream.saved_games().iter().any(|t| sim.load(&blocks, t).is_some()) {
             platform::log("start: saved game");
         } else {
-            sim.outfit(&blocks);
+            if world.is_some() {
+                sim.random = horizon_vita_core::random::Random::new(platform::chance());
+            }
+            if world.as_ref().is_some_and(|w| w.survival) { sim.start_over(start) } else { sim.outfit(&blocks) }
         }
         sim.book = Recipes::new(&blocks);
-        platform::log(&format!("world {path}: {}x{} columns, {} states, {} items, {} recipes", header.size_x, header.size_z, header.states.len(), blocks.items.len(), sim.book.craft.len()));
+        platform::log(&format!("world {path}, seed {}: {}x{} columns, {} states, {} items, {} recipes", header.seed.unwrap_or(0), header.size_x, header.size_z, header.states.len(), blocks.items.len(), sim.book.craft.len()));
         let mixer = Arc::new(Mutex::new(Mixer::default()));
         platform::sound(mixer.clone());
         let speaker = Speaker::new(mixer, &platform::folder(), sim.time as u64 ^ sim.player.pos[0].to_bits());
@@ -367,6 +424,13 @@ impl App {
             sure: false,
             notice,
             asking: None,
+            worlds,
+            draft: Draft::default(),
+            begin,
+            lost: None,
+            start,
+            leaving: false,
+            going: 0,
             last: Pad::default(),
             act: Act::default(),
             since_jump: 9.0,
@@ -448,11 +512,14 @@ impl App {
     }
     /// Whether all terrain in range is on the GPU.
     pub fn settled(&self) -> bool {
-        self.stream.settled(self.center(), self.radius) && !self.render.uploading()
+        self.begin != Begin::Sought && self.stream.settled(self.center(), self.radius) && !self.render.uploading()
     }
 
     /// One frame, `dt` seconds after the last; `cpu` is what the last one took to prepare.
     pub fn frame(&mut self, pad: &Pad, dt: f32, cpu: f32) -> Stats {
+        if self.begin == Begin::Sought && !self.set_out(pad, dt) {
+            return Stats::default();
+        }
         let begin = std::time::Instant::now();
         self.stream.me = self.sim.player.pos.map(|v| v.floor() as i32);
         let news = self.stream.update(self.center(), self.radius);
@@ -482,11 +549,15 @@ impl App {
         } else {
             self.advance(pad, step);
             // The menu stops the world: nothing is lost by staying there.
-            if !matches!(self.screen, Screen::Menu(_) | Screen::Graphics(_) | Screen::Help | Screen::Report) {
+            if !self.screen.stops() {
                 self.since_save += step;
                 if self.autosave > 0 && self.since_save >= self.autosave as f32 * 60.0 && !self.sim.dead() && !self.stream.saving() {
                     self.save();
                 }
+            }
+            self.ask();
+            if self.leaving && !self.stream.saving() {
+                self.leave();
             }
         }
         self.play_sounds(dt);
@@ -583,8 +654,11 @@ impl App {
         self.ready = self.settled();
         if self.ready {
             platform::log("start: terrain ready");
+            if let Begin::Found(at) = self.begin {
+                self.arrive(at);
+            }
         }
-        hud::loading(&mut self.render, part);
+        hud::loading(&mut self.render, part, "Loading terrain");
         Stats::default()
     }
 
@@ -677,6 +751,7 @@ impl App {
                     self.screen = Screen::Play;
                 }
             }
+            Screen::Worlds(page) => self.world_buttons(page, hit),
             Screen::Help | Screen::Report => {
                 if hit(|p| p.start) || hit(|p| p.circle) || hit(|p| p.cross) {
                     self.screen = Screen::Play;
@@ -794,10 +869,11 @@ impl App {
                 s.player.flying = false;
             }
             Entry::Fresh if press && sure => {
-                s.start_over(self.header.spawn.map(f64::from));
+                s.start_over(self.start);
                 self.screen = Screen::Play;
                 self.lag = 0.0;
             }
+            Entry::Worlds if press => self.screen = Screen::Worlds(Page::List(self.worlds.at())),
             Entry::Distance => self.radius = if press && self.radius == MAX_RADIUS { MIN_RADIUS } else { (self.radius + step).clamp(MIN_RADIUS, MAX_RADIUS) },
             Entry::Hour => s.time = (s.time as i32 + step * 1000).rem_euclid(clock::DAY as i32) as u32 / 1000 * 1000,
             Entry::Clock => s.clock_runs = !s.clock_runs,
@@ -855,7 +931,7 @@ impl App {
             p.pitch = (p.pitch + turn[1] * 0.75).clamp(-1.55, 1.55);
         }
         // The menu stops the world; the bag does not.
-        if matches!(self.screen, Screen::Menu(_) | Screen::Graphics(_) | Screen::Help | Screen::Report) {
+        if self.screen.stops() {
             return;
         }
         self.lag += dt;
@@ -878,7 +954,6 @@ impl App {
         if let Some(n) = self.sim.notice.take() {
             self.notice = Some((n, 4.0));
         }
-        self.ask();
         // Somebody wants to know where the nearest of some structure stands.
         while let Some(q) = self.sim.quests.pop_front() {
             if let Some(q) = self.stream.seek(q) {
@@ -910,7 +985,15 @@ impl App {
             if let Some(text) = platform::asked() {
                 let ask = self.asking.take();
                 if let (Some(ask), Some(text)) = (ask, text) {
-                    self.sim.written(&ask, &text);
+                    match ask {
+                        Asked::Game(ask) => self.sim.written(&ask, &text),
+                        Asked::Name(at) => {
+                            self.worlds.rename(at, &text);
+                            self.keep_worlds();
+                        }
+                        Asked::NewName => self.draft.name = text.trim().into(),
+                        Asked::Seed => self.draft.seed = text.trim().into(),
+                    }
                 }
             }
             return;
@@ -922,10 +1005,172 @@ impl App {
                 Ask::Title => ("The book's title; signed it cannot be changed", 15, false),
                 Ask::Name => ("The new name", 50, false),
             };
-            if platform::ask(title, &first, most, lines) {
-                self.asking = Some(ask);
+            self.write(Asked::Game(ask), title, &first, most, lines);
+        }
+    }
+    fn write(&mut self, what: Asked, title: &str, first: &str, most: usize, lines: bool) {
+        if platform::ask(title, first, most, lines) {
+            self.asking = Some(what);
+        }
+    }
+
+    /// Waits for a new world to tell where one starts. Whether the land there can be made now.
+    fn set_out(&mut self, pad: &Pad, dt: f32) -> bool {
+        if self.lost.is_none() {
+            match self.stream.begin() {
+                Ok(Some([x, z])) => {
+                    platform::log(&format!("start: near {x} {z}"));
+                    self.begin = Begin::Found([x, z]);
+                    self.sim.player.pos = [x as f64 + 0.5, 100.0, z as f64 + 0.5];
+                    self.sim.player.last = self.sim.player.pos;
+                    return true;
+                }
+                Ok(None) => {
+                    hud::loading(&mut self.render, 0.0, "Making a new world");
+                    return false;
+                }
+                Err(e) => {
+                    platform::log(&format!("no such world: {e}"));
+                    self.lost = Some(e);
+                    self.screen = Screen::Worlds(Page::List(0));
+                }
             }
         }
+        // There is nothing to play here, but one can go elsewhere.
+        self.buttons(pad, dt);
+        self.last = *pad;
+        self.ask();
+        if !matches!(self.screen, Screen::Worlds(_)) {
+            self.screen = Screen::Worlds(Page::List(0));
+        }
+        self.notice = self.notice.take().map(|n| (n.0, n.1 - dt)).filter(|n| n.1 > 0.0);
+        hud::lost(self);
+        false
+    }
+    /// Puts the player on dry ground near a place, which is where the world begins from now on.
+    fn arrive(&mut self, near: [i32; 2]) {
+        const FAR: i32 = 48;
+        let far = |p: &[i32; 2]| (p[0] - near[0]).pow(2) + (p[1] - near[1]).pow(2);
+        let mut places: Vec<[i32; 2]> = (-FAR..=FAR).flat_map(|z| (-FAR..=FAR).map(move |x| [near[0] + x, near[1] + z])).collect();
+        places.sort_by_key(far);
+        let top = |[x, z]: [i32; 2]| {
+            let up = self.stream.top(x, z)?;
+            (up - 384..up).rev().find(|y| self.stream.block(x, *y, z).is_some_and(|b| b != 0))
+        };
+        // On the ground if there is any near, else on whatever there is: treetops, or water.
+        let ground = |at: &[i32; 2]| {
+            let y = top(*at)?;
+            let name = self.blocks.get(self.stream.block(at[0], y, at[1])?).block;
+            matches!(name, "grass_block" | "sand" | "red_sand" | "podzol" | "mycelium" | "snow_block" | "stone" | "coarse_dirt" | "gravel" | "terracotta" | "moss_block" | "mud").then_some([at[0], y, at[1]])
+        };
+        let at = places.iter().find_map(ground).unwrap_or_else(|| [near[0], top(near).unwrap_or(100), near[1]]);
+        let start = [at[0] as f64 + 0.5, at[1] as f64 + 1.0, at[2] as f64 + 0.5];
+        self.sim.player = Player::new(start, self.sim.player.yaw);
+        (self.sim.spawn, self.sim.home, self.start, self.begin) = (start, start, start, Begin::Known);
+        platform::log(&format!("start: at {start:?}"));
+        self.worlds.begin_at(start);
+        self.keep_worlds();
+    }
+    fn keep_worlds(&mut self) {
+        if let Err(e) = self.worlds.save() {
+            platform::log(&format!("list of worlds not saved: {e}"));
+            self.notice = Some(("The list of worlds could not be saved".into(), 6.0));
+        }
+    }
+
+    fn world_buttons(&mut self, page: Page, hit: impl Fn(fn(&Pad) -> bool) -> bool) {
+        if self.leaving || self.asking.is_some() {
+            return;
+        }
+        let count = page.rows(self.worlds.list.len());
+        let step = hit(|p| p.down) as usize + (count - 1) * hit(|p| p.up) as usize;
+        let page = page.at((page.row() + step) % count);
+        self.sure &= step == 0;
+        self.screen = Screen::Worlds(page);
+        if hit(|p| p.start) && self.lost.is_none() {
+            self.screen = Screen::Play;
+        } else if hit(|p| p.circle) {
+            self.sure = false;
+            self.screen = match page {
+                Page::List(_) => menu_at(Entry::Worlds),
+                Page::One(i, _) => Screen::Worlds(Page::List(i)),
+                Page::New(_) => Screen::Worlds(Page::List(self.worlds.list.len())),
+            };
+        } else if hit(|p| p.cross) {
+            self.choose_world(page);
+        } else if page == Page::New(2) && (hit(|p| p.left) || hit(|p| p.right)) {
+            self.draft.creative = !self.draft.creative;
+        }
+    }
+    fn choose_world(&mut self, page: Page) {
+        let sure = std::mem::take(&mut self.sure);
+        let open = self.lost.is_none().then_some(self.worlds.at());
+        match page {
+            Page::List(i) if i < self.worlds.list.len() => self.screen = Screen::Worlds(Page::One(i, 0)),
+            Page::List(_) => {
+                self.draft = Draft::default();
+                self.screen = Screen::Worlds(Page::New(0));
+            }
+            Page::One(i, 0) if Some(i) == open => self.screen = Screen::Play,
+            Page::One(i, 0) => self.set_off(i),
+            Page::One(i, 1) => {
+                let name = self.worlds.list[i].name.clone();
+                self.write(Asked::Name(i), "The world's name", &name, NAME, false);
+            }
+            Page::One(i, 2) if i == self.worlds.at() => self.notice = Some(("Go to another world first".into(), 4.0)),
+            Page::One(_, 2) if !sure => self.sure = true,
+            Page::One(i, 2) => {
+                if let Err(e) = self.worlds.delete(i) {
+                    platform::log(&format!("world not deleted: {e}"));
+                    self.notice = Some(("The world could not be deleted".into(), 6.0));
+                }
+                self.screen = Screen::Worlds(Page::List(0));
+            }
+            Page::One(i, _) => self.screen = Screen::Worlds(Page::List(i)),
+            Page::New(0) => {
+                let name = self.draft.name.clone();
+                self.write(Asked::NewName, "The new world's name", &name, NAME, false);
+            }
+            Page::New(1) => {
+                let seed = self.draft.seed.clone();
+                self.write(Asked::Seed, "Seed; empty leaves it to chance", &seed, 32, false);
+            }
+            Page::New(2) => self.draft.creative = !self.draft.creative,
+            Page::New(3) if !self.stream.makes() => self.notice = Some(("New land needs world.hvw and the folder land".into(), 6.0)),
+            Page::New(3) => {
+                let chance = platform::chance();
+                let seed = seed_of(&self.draft.seed, chance as i64);
+                let at = self.worlds.add(&self.draft.name, seed, !self.draft.creative, chance.rotate_left(17));
+                self.set_off(at);
+            }
+            Page::New(_) => self.screen = Screen::Worlds(Page::List(self.worlds.list.len())),
+        }
+        self.click();
+    }
+    /// To another world, once what was done here is saved.
+    fn set_off(&mut self, to: usize) {
+        self.leaving = true;
+        self.going = to;
+        if self.lost.is_none() {
+            self.save();
+        } else {
+            self.leave();
+        }
+    }
+    fn leave(&mut self) {
+        self.leaving = false;
+        if self.lost.is_none() && self.stream.trouble.is_some() {
+            self.notice = Some(("This world could not be saved, so the game stays here".into(), 8.0));
+            return;
+        }
+        self.worlds.go(self.going);
+        if let Err(e) = self.worlds.save() {
+            platform::log(&format!("list of worlds not saved: {e}"));
+            self.notice = Some(("The list of worlds could not be saved".into(), 6.0));
+            return;
+        }
+        platform::restart();
+        self.notice = Some(("Close the game and start it again to get there".into(), 60.0));
     }
 
     /// A button of the menus.
@@ -940,7 +1185,7 @@ impl App {
             return;
         }
         let (ear, yaw) = (self.sim.eye(), self.sim.player.yaw);
-        let hums = if self.bench.is_none() && !matches!(self.screen, Screen::Menu(_) | Screen::Graphics(_) | Screen::Help | Screen::Report) { self.sim.hums() } else { Vec::new() };
+        let hums = if self.bench.is_none() && !self.screen.stops() { self.sim.hums() } else { Vec::new() };
         self.speaker.hum(&hums, ear, yaw, self.volume as f32 / 10.0);
         for h in sounds {
             let off = std::array::from_fn(|i| (h.at[i] - ear[i]) as f32);
@@ -1348,7 +1593,7 @@ impl App {
         self.report.clear();
         self.screen = Screen::Play;
         (self.hint, self.lag, self.act) = (0.0, 0.0, Act::default());
-        let start = self.header.spawn.map(f64::from);
+        let start = self.start;
         let sim = self.idle(start);
         let before = std::mem::replace(&mut self.sim, sim);
         self.bench = Some(Bench {

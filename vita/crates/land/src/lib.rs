@@ -189,6 +189,10 @@ pub struct Maker {
     worker: GeneratorWorker,
 }
 impl Maker {
+    /// Where a new player starts.
+    pub fn start(&self) -> Result<[i32; 2], String> {
+        self.land.spawn()
+    }
     pub fn ground(&mut self, x: i32, z: i32) -> Result<Ground, String> {
         self.worker.generate_proto(ChunkPos::new(x, z)).map(Ground).map_err(|e| e.to_string())
     }

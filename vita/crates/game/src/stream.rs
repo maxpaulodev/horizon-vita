@@ -349,6 +349,10 @@ impl Stream {
     fn settled_at(&self, at: At) -> bool {
         matches!(self.columns.get(&at), Some(Slot::Missing)) || self.meshed.get(&at) == Some(&true)
     }
+    /// The column a new world starts at, once it is known.
+    pub fn begin(&mut self) -> Result<Option<[i32; 2]>, String> {
+        self.making.as_mut().ok_or("the folder land is needed for that")?.begin()
+    }
     /// Whether a save is under way.
     pub fn saving(&self) -> bool {
         self.game.is_some() || self.writing
@@ -1101,7 +1105,7 @@ mod tests {
         let header = format::read_header(&mut File::open(&path).unwrap()).unwrap();
         let (blocks, models) = (Arc::new(Blocks::new(&header.states)), Arc::new(Models::new(header.states.clone(), 16, Vec::new())));
         let root = root.to_str().unwrap().to_string();
-        let store = Store::open(&root, &header, blocks.clone()).unwrap();
+        let store = Store::open(&root, &Store::given(&header), &header, blocks.clone()).unwrap();
         let mut s = Stream::new(path.to_str().unwrap(), Arc::new(header), models, blocks, Some(store), None).unwrap();
         until(&mut s, |s, _| s.settled((0, 0), 8));
         (s, root)
@@ -1170,7 +1174,7 @@ mod tests {
         s.save(String::new());
         until(&mut s, |s, _| s.saved() && s.settled((0, 0), 8));
         let h = s.shared.header.clone();
-        let kept = Store::open(&root, &h, s.blocks.clone()).unwrap().load(0, 0, &h, &mut Tables::new()).unwrap().0;
+        let kept = Store::open(&root, &Store::given(&h), &h, s.blocks.clone()).unwrap().load(0, 0, &h, &mut Tables::new()).unwrap().0;
         let above = kept.sections[1].as_ref().unwrap();
         assert_eq!((above.blocks[index(3, 1, 3)], above.blocks[index(4, 1, 4)]), (1, 0));
     }
