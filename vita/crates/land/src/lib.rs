@@ -12,6 +12,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub mod tables;
+mod works;
+pub use works::Works;
 
 pub const MIN_SECTION: i32 = -4;
 pub const SECTIONS: usize = 24;
@@ -76,6 +78,8 @@ pub struct Land {
     tints: Vec<Tint>,
     /// Each biome's place in `format::BIOMES`.
     biomes: Vec<u8>,
+    /// What of the game's own states gives way to what where two chunks' trees meet.
+    firm: Vec<works::Firm>,
     /// Which of them grow or wither by themselves.
     lives: Vec<bool>,
     /// What of the world file's states somebody lives in: spawners, nests, hearts and shriekers.
@@ -146,6 +150,7 @@ impl Land {
                 0
             })
         }).collect();
+        let firm = (0..registry.len()).map(|i| registry.state(BlockStateId(i as u32)).map_or(works::Firm::Solid, |s| works::Firm::of(bare(&s.name)))).collect();
         let tints = source.biomes().map(|n| tints.get(n).copied().unwrap_or(tables::PLAINS)).collect();
         let biomes = source.biomes().map(|n| format::biome(bare(n))).collect();
         let lairs = blocks.names().map(|n| match split(n).0 {
@@ -154,7 +159,7 @@ impl Land {
             "sculk_shrieker" => Some("shrieker"),
             _ => None,
         }).collect();
-        Ok(Self { states, tints, biomes, lives: blocks.lives.clone(), lairs, generator, missing })
+        Ok(Self { states, tints, biomes, firm, lives: blocks.lives.clone(), lairs, generator, missing })
     }
     /// Where a new player starts: a column of the ground Minecraft would choose.
     pub fn spawn(&self) -> Result<[i32; 2], String> {
@@ -187,7 +192,6 @@ impl Maker {
     pub fn ground(&mut self, x: i32, z: i32) -> Result<Ground, String> {
         self.worker.generate_proto(ChunkPos::new(x, z)).map(Ground).map_err(|e| e.to_string())
     }
-    /// Ores, trees, plants and buildings for the middle of nine chunks, z first; some reach into its neighbours.
     /// The nearest of these structures (`ChunkGenerator.findNearestMapStructure`), but for those in the chunks `known`;
     /// and for a map of such a scale which of its places are water (`MapItem.renderBiomePreviewMap`).
     pub fn seek(&mut self, what: &[String], from: [i32; 3], radius: i32, known: &[[i32; 2]], scale: Option<u8>) -> horizon_vita_core::sim::Answer {
@@ -200,12 +204,6 @@ impl Maker {
             self.worker.noise_biomes(&places).into_iter().map(|b| b.is_some_and(|b| water(&b))).collect()
         });
         Some((at, wet))
-    }
-    pub fn furnish(&mut self, nine: [Ground; 9]) -> [Ground; 9] {
-        let mut nine = nine.map(|g| g.0);
-        // What one chunk cannot have is no reason to go without the rest.
-        let _ = self.worker.decorate(&mut nine);
-        nine.map(Ground)
     }
     /// The finished chunk in this client's form, still without light.
     pub fn column(&self, g: &Ground) -> Column {

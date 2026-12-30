@@ -409,7 +409,13 @@ impl Finder<'_> {
     /// what it stands in.
     fn accept(&mut self, [x, y, z]: [i32; 3], jump: bool, height: f64, d: (i32, i32), here: Kind) -> Option<u32> {
         self.grid.at([x, y, z])?;
-        if self.level(x, y, z) - height > 1.125 {
+        let own = self.level(x, y, z);
+        if own - height > 1.125 {
+            return None;
+        }
+        // On a wall or a fence one stands half a block higher than anywhere else. The game does not look whether there is
+        // room for that, and its villagers get caught under eaves.
+        if own > y as f64 && !self.fits([x as f64 + 0.5, own, z as f64 + 0.5]) {
             return None;
         }
         let part = |k: Kind| matches!(k, Kind::Fence | Kind::Door | Kind::Doorway);
@@ -461,6 +467,11 @@ impl Finder<'_> {
             return Some(i);
         }
         best
+    }
+    /// Whether it has room with its feet there.
+    fn fits(&self, at: [f64; 3]) -> bool {
+        let r = self.m.width as f64 / 2.0;
+        clear(self.w, [at[0] - r, at[1] + 0.001, at[2] - r, at[0] + r, at[1] + self.m.height as f64 - 0.001, at[2] + r])
     }
     /// `canReachWithoutCollision`: out of a doorway or from beside a post.
     fn reaches(&self, to: [i32; 3]) -> bool {
@@ -529,6 +540,8 @@ pub fn find(w: &dyn World, m: &Walker, to: [i32; 3], reach: i32, range: f32, mos
     f.nodes[first as usize].open = true;
     f.nodes[first as usize].h = distance(begin, to);
     let (mut best, mut best_h, mut reached) = (first, distance(begin, to), false);
+    // Whoever is on a wall has to leave it at that height.
+    let high = m.on_ground && f.block(feet[0], (m.at[1] - 1.0).floor() as i32, feet[2]) == Kind::Fence;
     let mut seen = 0;
     while let Some(Open(_, i)) = heap.pop() {
         let n = f.nodes[i as usize];
@@ -566,6 +579,13 @@ pub fn find(w: &dyn World, m: &Walker, to: [i32; 3], reach: i32, range: f32, mos
             }
         }
         for j in next.into_iter().flatten() {
+            if high && i == first && !(1..=4).all(|k| {
+                let ([ax, _, az], [bx, _, bz]) = (m.at, f.nodes[j as usize].at);
+                let part = k as f64 / 4.0;
+                f.fits([ax + (bx as f64 + 0.5 - ax) * part, m.at[1], az + (bz as f64 + 0.5 - az) * part])
+            }) {
+                continue;
+            }
             let to_next = distance(n.at, f.nodes[j as usize].at);
             let t = &mut f.nodes[j as usize];
             if t.closed {
@@ -721,6 +741,26 @@ mod tests {
         // Whom fire does not harm goes straight on.
         let warden = Walker { costs: Costs::default().with(Kind::Fire, 0.0).with(Kind::NearFire, 0.0), ..walker(from) };
         assert!(crosses(&find(&w, &warden, [9, 64, 0], 0, 48.0, 768).unwrap()));
+    }
+    #[test]
+    fn nobody_goes_over_a_wall_under_an_eave_or_stays_on_it() {
+        // Up a step, over a post beside it and down again would be the shortest; over the post there is less than two blocks.
+        let mut w = Field::new();
+        w.put([1, 64, 0], "stone");
+        w.put([2, 64, 0], "oak_fence[east=false,north=false,south=false,west=false]");
+        let over = |w: &Field| {
+            let p = find(w, &Walker { at: [1.5, 65.0, 0.5], ..walker([1.5, 65.0, 0.5]) }, [3, 64, 0], 0, 48.0, 768).unwrap();
+            assert!(p.reached);
+            p.nodes.contains(&[2, 65, 0])
+        };
+        assert!(over(&w));
+        w.put([2, 67, 0], "stone");
+        assert!(!over(&w));
+        // One who was pushed up there and stands against a block at the height of the head goes another way down.
+        w.put([3, 67, 0], "stone");
+        w.set.remove(&[2, 67, 0]);
+        let p = find(&w, &walker([2.2, 65.5, 0.5]), [3, 64, 0], 0, 48.0, 768).unwrap();
+        assert!(p.reached && p.nodes[1][0] != 3, "{:?}", p.nodes);
     }
     #[test]
     fn a_two_block_gap_is_too_low_for_the_tall() {

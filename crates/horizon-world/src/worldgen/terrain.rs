@@ -152,6 +152,7 @@ impl From<AquiferError> for TerrainError {
     }
 }
 
+#[derive(Clone)]
 /// Resident registry-backed sections, optional heightmaps and ordered per-section
 /// fluid postprocessing offsets for the noise and surface generation stages.
 pub struct TerrainChunk<'r, B: TerrainBlockStates> {
@@ -222,6 +223,21 @@ struct TerrainBlocks<'r, B: TerrainBlockStates> {
     /// not a lock: readers take `&self`, a chunk must stay `Sync` for
     /// `OldWorld`, and a raced store writes the same deterministic value.
     opaque_cache: AtomicU64,
+}
+impl<B: TerrainBlockStates + Clone> Clone for TerrainBlocks<'_, B> {
+    fn clone(&self) -> Self {
+        Self {
+            min_y: self.min_y,
+            height: self.height,
+            sections: self.sections.clone(),
+            non_air: self.non_air.clone(),
+            registry: self.registry,
+            properties: self.properties.clone(),
+            air: self.air,
+            void_air: self.void_air,
+            opaque_cache: AtomicU64::new(self.opaque_cache.load(Ordering::Relaxed)),
+        }
+    }
 }
 impl<B: TerrainBlockStates> HeightmapChunk for TerrainBlocks<'_, B> {
     type State = B::State;

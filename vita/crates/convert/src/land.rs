@@ -4,7 +4,7 @@ use crate::java::{Biomes, Blocks};
 use horizon_vita_core::blocks::split;
 use horizon_vita_core::finish::Finisher;
 use horizon_vita_core::format::{Column, Header, S, index};
-use horizon_vita_land::{Ground, MIN_SECTION, Maker, SECTIONS, Source, tables};
+use horizon_vita_land::{Ground, MIN_SECTION, Maker, SECTIONS, Source, Works, tables};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,24 +22,27 @@ pub struct Options {
     pub tables: PathBuf,
 }
 
-/// A chunk's makings by its place, taken through the stages of the generator.
+/// The makings of chunks by their place: bare ground, and what each gets and does to those around it.
 #[derive(Default)]
 struct Area {
     grounds: HashMap<(i32, i32), Ground>,
+    works: HashMap<(i32, i32), Works>,
+}
+fn around(x: i32, z: i32) -> [(i32, i32); 9] {
+    std::array::from_fn(|i| (x + i as i32 % 3 - 1, z + i as i32 / 3 - 1))
 }
 impl Area {
-    fn furnish(&mut self, m: &mut Maker, x: i32, z: i32) -> Result<(), String> {
-        let place = |i: usize| (x + i as i32 % 3 - 1, z + i as i32 / 3 - 1);
-        for i in 0..9 {
-            if let std::collections::hash_map::Entry::Vacant(e) = self.grounds.entry(place(i)) {
-                e.insert(m.ground(place(i).0, place(i).1)?);
+    fn work(&mut self, m: &mut Maker, x: i32, z: i32) -> Result<(), String> {
+        for at in around(x, z) {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.grounds.entry(at) {
+                e.insert(m.ground(at.0, at.1)?);
             }
         }
-        let nine = std::array::from_fn(|i| self.grounds.remove(&place(i)).expect("made just now"));
-        for (i, g) in m.furnish(nine).into_iter().enumerate() {
-            self.grounds.insert(place(i), g);
-        }
+        self.works.insert((x, z), m.work(around(x, z).map(|at| &self.grounds[&at])));
         Ok(())
+    }
+    fn finish(&self, m: &Maker, x: i32, z: i32) -> Ground {
+        m.finish(&self.grounds[&(x, z)], around(x, z).map(|at| &self.works[&at]))
     }
 }
 
@@ -60,12 +63,12 @@ pub fn build(o: &Options) -> Result<(Header, Vec<Column>), String> {
     let (cx, cz) = (spawn[0] >> 4, spawn[1] >> 4);
     println!("seed {}: start near {} {}", o.seed, spawn[0], spawn[1]);
 
-    // Written chunks take one more around them for their light, and those another to be furnished from.
+    // Written chunks take one more around them for their light, and those another whose trees reach into them.
     let far = o.radius + 1;
     let mut area = Area::default();
     for z in cz - far - 1..=cz + far + 1 {
         for x in cx - far - 1..=cx + far + 1 {
-            area.furnish(&mut maker, x, z)?;
+            area.work(&mut maker, x, z)?;
         }
     }
     let shapes = std::fs::read(o.prepared.join("entity-models.json")).map_err(|e| format!("entity-models.json: {e}"))?;
@@ -86,7 +89,7 @@ pub fn build(o: &Options) -> Result<(Header, Vec<Column>), String> {
     let mut columns = Vec::new();
     for z in cz - far..=cz + far {
         for x in cx - far..=cx + far {
-            columns.push(maker.column(&area.grounds.remove(&(x, z)).expect("furnished")));
+            columns.push(maker.column(&area.finish(&maker, x, z)));
         }
     }
     drop(area);
