@@ -5,8 +5,10 @@
 //! read and mesh, so that digging never waits for it.
 use crate::stream::{At, Map, Set};
 use horizon_vita_core::blocks::Blocks;
+use horizon_vita_core::far::{Cell, Key, Looks};
 use horizon_vita_core::finish::Finisher;
 use horizon_vita_core::format::Column;
+use horizon_vita_core::mesh::Models;
 use horizon_vita_core::rules::Rules;
 use horizon_vita_core::sim::{Answer, Quest};
 use horizon_vita_land::{Ground, Land, Maker, Source, Works, tables};
@@ -24,7 +26,10 @@ pub struct Recipe {
     pub optics: Vec<(u8, u8)>,
     /// The rules of blocks, which are told what grows once the tables are read.
     pub rules: Option<Arc<Rules>>,
+    /// What blocks look like from afar.
+    pub sight: Option<Sight>,
 }
+pub type Sight = (Arc<Models>, Arc<Looks>);
 
 enum Job {
     Ground(At),
@@ -37,6 +42,8 @@ enum Job {
     Seek(Quest),
     /// Where one starts.
     Start,
+    /// A tile of land as it is seen from afar.
+    Far(Key),
 }
 enum Done {
     Open,
@@ -47,11 +54,30 @@ enum Done {
     Light(Column),
     Found(Quest, Answer),
     Start([i32; 2]),
+    Far(Key, Vec<Cell>),
 }
 #[derive(Default)]
 struct Queue {
-    jobs: Mutex<VecDeque<Job>>,
+    jobs: Mutex<Jobs>,
     wake: Condvar,
+}
+#[derive(Default)]
+struct Jobs {
+    real: VecDeque<Job>,
+    far: VecDeque<Key>,
+    /// How many real ones were taken since the last far one.
+    turn: usize,
+}
+impl Jobs {
+    /// Far land comes after what one can walk on, but not only when there is nothing else to do.
+    fn next(&mut self) -> Option<Job> {
+        if !self.far.is_empty() && (self.real.is_empty() || self.turn >= FAR_EVERY) {
+            self.turn = 0;
+            return self.far.pop_front().map(Job::Far);
+        }
+        self.turn += 1;
+        self.real.pop_front()
+    }
 }
 
 /// What is being made, or is there.
@@ -97,12 +123,18 @@ pub struct Making {
     pub seconds: [f32; 3],
     /// Answers nobody has taken yet.
     pub found: Vec<(Quest, Answer)>,
+    /// Tiles of far land nobody has taken yet, how many were made, and the seconds that took.
+    pub far: Vec<(Key, Vec<Cell>)>,
+    pub far_made: (usize, f32),
+    far_way: usize,
 }
 
 /// One on each core a game may use: the third fills what the game itself leaves of the first.
 const THREADS: usize = 3;
 /// One for each thread to work on and one to go on with.
 const IN_FLIGHT: usize = 2 * THREADS;
+/// Every so many steps towards real land there is one tile of far land, if any is asked for.
+const FAR_EVERY: usize = 10;
 /// Columns that are worked towards at once.
 const AHEAD: usize = 12;
 /// After so many columns it is time to let go of what they were made from.
@@ -141,17 +173,17 @@ impl Making {
             };
             let optics = Arc::new(recipe.optics);
             for i in 1..THREADS {
-                let (q, send, land, optics) = (q.clone(), send.clone(), land.clone(), optics.clone());
+                let (q, send, land, optics, sight) = (q.clone(), send.clone(), land.clone(), optics.clone(), recipe.sight.clone());
                 let more = std::thread::Builder::new().name(format!("land {i}")).stack_size(STACK).spawn(move || {
                     crate::platform::pin_maker(i);
-                    work(&q, &send, land.maker(), &optics)
+                    work(&q, &send, land.maker(), &optics, &sight)
                 });
                 if let Err(e) = more {
                     crate::platform::log(&format!("land: thread {i}: {e}"));
                 }
             }
             let _ = send.send((Done::Open, 0.0));
-            work(&q, &send, land.maker(), &optics)
+            work(&q, &send, land.maker(), &optics, &recipe.sight)
         })?;
         Ok(Self {
             queue,
@@ -170,6 +202,9 @@ impl Making {
             grounds_made: 0,
             seconds: [0.0; 3],
             found: Vec::new(),
+            far: Vec::new(),
+            far_made: (0, 0.0),
+            far_way: 0,
         })
     }
 
@@ -185,12 +220,21 @@ impl Making {
         let sum: Vec<usize> = (0..6).map(|i| here.iter().map(|b| b[i]).sum::<usize>() / here.len().max(1)).collect();
         format!("{} grounds of {sum:?} bytes, {} works of {} KB in all, {} finished, {} under way", self.grounds.len(), self.works.len(), works / 1024, self.finished.len(), self.under_way)
     }
+    /// Whether another tile of far land may be asked for.
+    pub fn far_room(&self) -> bool {
+        self.open && self.far_way < if self.under_way == 0 { THREADS + 1 } else { 1 }
+    }
+    pub fn ask_far(&mut self, key: Key) {
+        self.far_way += 1;
+        self.queue.jobs.lock().unwrap().far.push_back(key);
+        self.queue.wake.notify_one();
+    }
     /// Has one of the makers look for a structure; `false` while they are not ready.
     pub fn seek(&mut self, q: Quest) -> Option<Quest> {
         if !self.open {
             return Some(q);
         }
-        self.queue.jobs.lock().unwrap().push_front(Job::Seek(q));
+        self.queue.jobs.lock().unwrap().real.push_front(Job::Seek(q));
         self.queue.wake.notify_one();
         None
     }
@@ -200,7 +244,7 @@ impl Making {
             match done {
                 Done::Open => {
                     self.open = true;
-                    self.queue.jobs.lock().unwrap().push_front(Job::Start);
+                    self.queue.jobs.lock().unwrap().real.push_front(Job::Start);
                     self.queue.wake.notify_one();
                 }
                 Done::Start(at) => return Ok(Some(at)),
@@ -233,6 +277,12 @@ impl Making {
                 }
                 Done::Failed(e) => return Err(e),
                 Done::Start(_) => continue,
+                Done::Far(key, cells) => {
+                    self.far_way -= 1;
+                    self.far_made = (self.far_made.0 + 1, self.far_made.1 + seconds);
+                    self.far.push((key, cells));
+                    continue;
+                }
                 // It was not among the work that is counted.
                 Done::Found(q, a) => {
                     self.found.push((q, a));
@@ -291,7 +341,7 @@ impl Making {
         self.stirred = self.under_way + jobs.len() >= IN_FLIGHT;
         if !jobs.is_empty() {
             self.under_way += jobs.len();
-            self.queue.jobs.lock().unwrap().extend(jobs);
+            self.queue.jobs.lock().unwrap().real.extend(jobs);
             self.queue.wake.notify_all();
         }
         Ok(made)
@@ -370,13 +420,13 @@ impl Making {
     }
 }
 
-fn work(queue: &Queue, send: &Sender<(Done, f32)>, mut maker: Maker, optics: &[(u8, u8)]) {
+fn work(queue: &Queue, send: &Sender<(Done, f32)>, mut maker: Maker, optics: &[(u8, u8)], sight: &Option<Sight>) {
     let mut finisher = Finisher::default();
     loop {
         let job = {
             let mut jobs = queue.jobs.lock().unwrap();
             loop {
-                match jobs.pop_front() {
+                match jobs.next() {
                     Some(j) => break j,
                     None => jobs = queue.wake.wait(jobs).unwrap(),
                 }
@@ -394,6 +444,11 @@ fn work(queue: &Queue, send: &Sender<(Done, f32)>, mut maker: Maker, optics: &[(
                 Done::Finish(Box::new(maker.column(&whole)))
             }
             Job::Start => maker.start().map_or_else(|e| Done::Failed(format!("where to start: {e}")), Done::Start),
+            Job::Far(key) => match sight.as_ref().map(|s| maker.far(key, &s.0, &s.1)) {
+                Some(Ok(cells)) => Done::Far(key, cells),
+                // Then there is nothing to be seen there.
+                _ => Done::Far(key, Vec::new()),
+            },
             Job::Seek(q) => {
                 let a = maker.seek(&q.what, q.from, q.radius, &q.known, q.scale);
                 Done::Found(q, a)

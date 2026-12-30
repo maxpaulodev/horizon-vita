@@ -10,6 +10,7 @@ pub mod edit;
 pub mod effects;
 pub mod enchant;
 pub mod extra;
+pub mod far;
 pub mod finish;
 pub mod font;
 pub mod format;

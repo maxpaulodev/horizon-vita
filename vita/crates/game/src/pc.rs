@@ -204,6 +204,17 @@ fn open_gl() {
     }
 }
 
+/// Counts the dots nothing is drawn on, and tells and keeps the picture whenever there are more than ever.
+fn holes(app: &App, most: &mut usize) {
+    let mut px = vec![0u8; WIDTH as usize * HEIGHT as usize * 4];
+    unsafe { gl::glReadPixels(0, 0, WIDTH, HEIGHT, gl::RGBA, gl::UNSIGNED_BYTE, px.as_mut_ptr().cast()) };
+    let n = px.as_chunks::<4>().0.iter().filter(|p| p[0] > 250 && p[1] < 5 && p[2] > 250).count();
+    if n > *most + *most / 4 {
+        *most = n;
+        println!("bare: {n} dots at {:.0?}", app.sim.player.pos);
+        picture("/tmp/bare.png");
+    }
+}
 fn picture(path: &str) {
     let (w, h) = (WIDTH as usize, HEIGHT as usize);
     let mut px = vec![0u8; w * h * 4];
@@ -292,6 +303,11 @@ pub fn run() {
     if let Some(r) = after("--radius", 1) {
         app.radius = r as i32;
     }
+    if has("--apart") {
+        app.render.joined = false;
+        app.stream.join(false);
+    }
+    app.afar = after("--far", 1).unwrap_or(0.0) as i32;
     if let Some(t) = after("--time", 1) {
         app.sim.time = t as u32;
     }
@@ -329,6 +345,14 @@ pub fn run() {
             app.frame(&Pad::default(), 0.001, 0.0);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+    let begun = Instant::now();
+    while !app.far_settled() {
+        app.frame(&Pad::default(), 0.02, 0.0);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if app.afar > 0 {
+        eprintln!("{}; there after {:.1?}", app.far_stat(), begun.elapsed());
     }
     eprintln!("settled in {:.2?}, {:.1} MB of terrain", begin.elapsed(), app.render.weight() as f32 / 1e6);
     if let Some(item) = text("--hold") {
@@ -552,12 +576,21 @@ pub fn run() {
         show("all", &mut app.waited);
         return;
     }
+    let mut most_bare = 0;
     let mut last = Pad::default();
     for press in text("--press").iter().flat_map(|p| p.split(',')) {
         let (name, seconds) = press.split_once(':').unwrap_or((press, "0.05"));
         let p = pad(name);
+        app.render.bare = has("--holes");
         for i in 0..(seconds.parse::<f32>().expect("seconds") * 60.0).ceil() as usize {
             frame(&mut app, &p);
+            if app.render.bare {
+                // At rest there is no excuse.
+                if name == "wait" && i == 50 {
+                    most_bare = 0;
+                }
+                holes(&app, &mut most_bare);
+            }
             if has("--census") && i % 1200 == 1199 {
                 census(&app, (i + 1) / 60);
             }

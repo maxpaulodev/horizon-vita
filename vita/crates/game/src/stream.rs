@@ -1,5 +1,7 @@
 //! The world in memory: loads and meshes columns on two worker threads, nearest first, takes changes to blocks, and
 //! writes changed columns to the memory card. Where the world file ends, new land is made (`making`).
+use crate::far;
+use horizon_vita_core::far::{Cell, Key, Looks};
 use crate::making::{Making, Place, Recipe};
 use crate::app::MAX_RADIUS;
 use horizon_vita_core::sim::{Answer, Quest};
@@ -49,6 +51,10 @@ enum Job {
     Regrade(At, Box<Around>),
     /// A column that is let go of but not written yet.
     Put(At, Arc<Column>, Kind),
+    /// A tile of land as it is seen from afar, and some that are to be there next time.
+    LoadFar(Key),
+    MeshFar(Box<far::Work>),
+    PutFar(Vec<(Key, u64, Arc<Vec<Cell>>)>),
     /// Writes all that waits, with the player's side of the game.
     Save(String),
 }
@@ -61,6 +67,8 @@ enum Done {
     Patch(At, Vec<(usize, Mesh)>, f32),
     Regrade(At, Vec<Mesh>),
     Save(std::io::Result<()>),
+    /// A tile of far land from the card, if it is there.
+    Far(Key, Afar),
     /// The land could not be written.
     Full(std::io::Error),
 }
@@ -70,6 +78,8 @@ struct Jobs {
     /// Changes of shape near the player, which go before all else, even in the middle of a column.
     near: VecDeque<Job>,
     rest: VecDeque<Job>,
+    /// Tiles of far land to be meshed: little work, and what is near waits for it to be drawn itself.
+    far: VecDeque<far::Work>,
     /// What has to do with the card, for the thread that does nothing else.
     card: VecDeque<Job>,
 }
@@ -79,6 +89,8 @@ struct Shared {
     card: Condvar,
     header: Arc<Header>,
     models: Arc<Models>,
+    /// What it all looks like from afar, if there is far land.
+    looks: Option<Arc<Looks>>,
     blocks: Arc<Blocks>,
     store: Option<Store>,
     /// Columns read and packed and writes to the card, and the microseconds each of these took in all.
@@ -151,6 +163,15 @@ impl Grid {
     }
 }
 
+/// What became of a tile of far land that was asked for.
+pub enum Afar {
+    /// As it was put on the card, with the columns that were taken from real ones.
+    Kept(u64, Arc<Vec<Cell>>),
+    /// It has to be made.
+    Absent,
+    Made(Vec<Cell>),
+    Meshed(far::Worked),
+}
 /// What an update brings for the renderer.
 #[derive(Default)]
 pub struct News {
@@ -214,6 +235,10 @@ pub struct Stream {
     making: Option<Making>,
     /// Whether memory is so short that no land is kept beyond the view.
     pub tight: bool,
+    /// Whether columns far off have only the faces for the view from afar; and those to be meshed again since that was
+    /// changed.
+    joined: bool,
+    again: Set,
     /// Whether new land is written to the card.
     pub keep: bool,
     /// Where the player was, and which way they have been going lately.
@@ -224,6 +249,7 @@ pub struct Stream {
     pub errors: usize,
     /// Why the last write failed.
     pub trouble: Option<String>,
+    far: Vec<(Key, Afar)>,
 }
 
 /// Jobs handed out at once: enough to keep both threads busy, few enough that turning round is noticed.
@@ -277,7 +303,7 @@ fn reckoned(o: At, r: i32) -> i32 {
 
 impl Stream {
     pub fn new(path: &str, header: Arc<Header>, models: Arc<Models>, blocks: Arc<Blocks>, store: Option<Store>, land: Option<Recipe>) -> std::io::Result<Self> {
-        let shared = Arc::new(Shared { jobs: Mutex::default(), wake: Condvar::new(), card: Condvar::new(), header, models, blocks: blocks.clone(), store, card_times: Default::default() });
+        let shared = Arc::new(Shared { jobs: Mutex::default(), wake: Condvar::new(), card: Condvar::new(), header, models, looks: land.as_ref().and_then(|l| Some(l.sight.as_ref()?.1.clone())), blocks: blocks.clone(), store, card_times: Default::default() });
         let (send, done) = channel();
         for i in 0..THREADS {
             let (shared, send) = (shared.clone(), send.clone());
@@ -297,6 +323,8 @@ impl Stream {
             blocks,
             making,
             tight: false,
+            joined: true,
+            again: Set::default(),
             keep: true,
             done,
             columns: Grid::default(),
@@ -326,6 +354,7 @@ impl Stream {
             order: ((-1, 0, (0, 0)), Vec::new()),
             errors: 0,
             trouble: None,
+            far: Vec::new(),
         })
     }
 
@@ -349,9 +378,47 @@ impl Stream {
     fn settled_at(&self, at: At) -> bool {
         matches!(self.columns.get(&at), Some(Slot::Missing)) || self.meshed.get(&at) == Some(&true)
     }
+    /// Has the card looked at for a tile of far land.
+    pub fn load_far(&mut self, key: Key) {
+        self.shared.jobs.lock().unwrap().card.push_back(Job::LoadFar(key));
+        self.shared.card.notify_one();
+    }
+    pub fn keep_far(&mut self, tiles: Vec<(Key, u64, Arc<Vec<Cell>>)>) {
+        self.shared.jobs.lock().unwrap().card.push_back(Job::PutFar(tiles));
+        self.shared.card.notify_one();
+    }
+    /// Has a tile meshed.
+    pub fn mesh_far(&mut self, w: far::Work) {
+        self.shared.jobs.lock().unwrap().far.push_back(w);
+        self.shared.wake.notify_one();
+    }
+    /// Whether somebody has the time to make one.
+    pub fn far_room(&self) -> bool {
+        self.making.as_ref().is_some_and(Making::far_room)
+    }
+    /// Has a tile of far land made, if so.
+    pub fn make_far(&mut self, key: Key) -> bool {
+        let Some(m) = self.making.as_mut().filter(|m| m.far_room()) else { return false };
+        m.ask_far(key);
+        true
+    }
+    /// What came of all that since the last time.
+    pub fn take_far(&mut self) -> Vec<(Key, Afar)> {
+        let made = self.making.iter_mut().flat_map(|m| m.far.drain(..)).map(|(key, cells)| (key, Afar::Made(cells)));
+        self.far.drain(..).chain(made).collect()
+    }
     /// The column a new world starts at, once it is known.
     pub fn begin(&mut self) -> Result<Option<[i32; 2]>, String> {
         self.making.as_mut().ok_or("the folder land is needed for that")?.begin()
+    }
+    pub fn joined(&self) -> bool {
+        self.joined
+    }
+    /// Has faces that look alike be one from afar, or not.
+    pub fn join(&mut self, on: bool) {
+        if std::mem::replace(&mut self.joined, on) != on {
+            self.again = self.meshed.keys().copied().collect();
+        }
     }
     /// Whether a save is under way.
     pub fn saving(&self) -> bool {
@@ -515,6 +582,7 @@ impl Stream {
                     }
                 }
                 Done::Put(at) => _ = self.saving.remove(&at),
+                Done::Far(key, tile) => self.far.push((key, tile)),
                 Done::Save(result) => {
                     self.writing = false;
                     self.trouble = result.err().map(|e| e.to_string());
@@ -534,6 +602,7 @@ impl Stream {
         for at in &news.gone {
             self.meshed.remove(at);
             self.coarse.remove(at);
+            self.again.remove(at);
         }
         if let Some((_, left)) = &mut self.timed {
             left.retain(|at, _| self.meshed.contains_key(at));
@@ -616,13 +685,14 @@ impl Stream {
             }
         }
         // What one comes near to gets all its faces before land farther off is read.
-        let bare = self.coarse.iter().filter(|at| far(at) <= FINE && self.meshed.get(at) == Some(&true) && !self.patching.contains(at)).min_by_key(|at| far(at)).copied();
+        let bare = self.coarse.iter().chain(&self.again).filter(|at| (far(at) <= FINE || self.again.contains(at)) && self.meshed.get(at) == Some(&true) && !self.patching.contains(at)).min_by_key(|at| far(at)).copied();
         if self.waiting + new.len() < IN_FLIGHT + 2
             && let Some(at) = bare
             && let Some(around) = self.around(at)
         {
             self.patching.insert(at);
             self.coarse.remove(&at);
+            self.again.remove(&at);
             new.push(Job::Regrade(at, around));
         }
         for o in &self.order.1 {
@@ -636,7 +706,7 @@ impl Stream {
                 Some(Slot::Ready(_)) if self.waiting + new.len() < IN_FLIGHT && beyond(&at) == 0 && !self.meshed.contains_key(&at) => {
                     if let Some(around) = self.around(at) {
                         self.meshed.insert(at, false);
-                        let fine = far(&at) <= FINE;
+                        let fine = far(&at) <= FINE || !self.joined;
                         if !fine {
                             self.coarse.insert(at);
                         }
@@ -647,7 +717,7 @@ impl Stream {
             }
         }
         // What is left behind loses its faces.
-        let left: Vec<At> = self.meshed.iter().filter(|(at, there)| **there && far(at) >= COARSE && !self.coarse.contains(at) && !self.patching.contains(at)).map(|m| *m.0).collect();
+        let left: Vec<At> = self.meshed.iter().filter(|(at, there)| **there && self.joined && far(at) >= COARSE && !self.coarse.contains(at) && !self.patching.contains(at) && !self.again.contains(at)).map(|m| *m.0).collect();
         self.coarse.extend(&left);
         news.coarser = left;
         let work = near.len() + new.len();
@@ -955,6 +1025,11 @@ fn work(shared: &Shared, send: &Sender<Done>) {
         let job = {
             let mut jobs = shared.jobs.lock().unwrap();
             loop {
+                if jobs.near.is_empty()
+                    && let Some(w) = jobs.far.pop_front()
+                {
+                    break Job::MeshFar(Box::new(w));
+                }
                 match jobs.near.pop_front().or_else(|| jobs.rest.pop_front()) {
                     Some(j) => break j,
                     None => jobs = shared.wake.wait(jobs).unwrap(),
@@ -978,6 +1053,13 @@ fn work(shared: &Shared, send: &Sender<Done>) {
                 }
                 Done::Mesh(at, all, runs)
             }
+            Job::MeshFar(w) => {
+                let Some(looks) = &shared.looks else { continue };
+                let begin = Instant::now();
+                let w = far::work(*w, &shared.models, looks, h.min_section * 16);
+                drag(begin);
+                Done::Far(w.key(), Afar::Meshed(w))
+            }
             Job::Regrade(at, around) => {
                 let mut all = Vec::new();
                 for sy in 0..h.sections as usize {
@@ -991,7 +1073,7 @@ fn work(shared: &Shared, send: &Sender<Done>) {
                 Done::Regrade(at, all)
             }
             Job::Patch(at, mask, around, fine, dark) => patch(&mut mesher, at, mask, &around, fine, dark),
-            Job::Load(_) | Job::Put(..) | Job::Save(_) => continue,
+            Job::Load(_) | Job::Put(..) | Job::Save(_) | Job::LoadFar(_) | Job::PutFar(_) => continue,
         };
         if send.send(done).is_err() {
             return;
@@ -1039,6 +1121,15 @@ fn tend_card(shared: &Shared, send: &Sender<Done>, file: File) {
                     s.put(&c, kind);
                 }
                 Done::Put(at)
+            }
+            Job::LoadFar(key) => Done::Far(key, store.and_then(|s| far::unpack(&s.load_far(key)?)).map_or(Afar::Absent, |(exact, cells)| Afar::Kept(exact, cells))),
+            Job::PutFar(tiles) => {
+                // It is made again if it is not there.
+                let tiles: Vec<_> = tiles.iter().map(|(key, exact, cells)| (*key, far::pack(*exact, cells))).collect();
+                if let Some(Err(e)) = store.map(|s| s.put_far(&tiles)) {
+                    crate::platform::log(&format!("far land not kept: {e}"));
+                }
+                continue;
             }
             Job::Save(text) => {
                 full = false;

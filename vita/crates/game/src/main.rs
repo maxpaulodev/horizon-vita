@@ -1,5 +1,6 @@
 //! Horizon for the PS Vita: build in a prepared world, among mobs.
 mod app;
+mod far;
 mod gl;
 mod hud;
 mod hear;

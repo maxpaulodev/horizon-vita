@@ -19,8 +19,11 @@ impl Frustum {
     }
     /// Whether a box from `min`, `size` along each edge, may be in view.
     pub fn sees(&self, min: Vec3, size: f32) -> bool {
+        self.meets(min, [size; 3])
+    }
+    pub fn meets(&self, min: Vec3, size: Vec3) -> bool {
         self.0.iter().all(|p| {
-            let far = |i: usize| p[i] * (min[i] + if p[i] > 0.0 { size } else { 0.0 });
+            let far = |i: usize| p[i] * (min[i] + if p[i] > 0.0 { size[i] } else { 0.0 });
             far(0) + far(1) + far(2) + p[3] >= 0.0
         })
     }

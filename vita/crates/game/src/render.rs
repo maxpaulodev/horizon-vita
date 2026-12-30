@@ -1,6 +1,6 @@
 //! Draws the sky, the terrain, everything that moves, the hand and the overlay.
 use crate::gl::*;
-use crate::stream::{At, Map};
+use crate::stream::{At, Map, Quick, Set};
 use horizon_vita_core::cull::{Culler, Frustum, Open};
 use horizon_vita_core::format::{CELL, FRAME, GUTTER, Header, Moving as Strip};
 use horizon_vita_core::math::{self, Vec3};
@@ -8,8 +8,10 @@ use horizon_vita_core::mesh::{CLEAR_GROUP, CUTOUT_GROUP, GROUPS, LIQUID_GROUP, L
 use horizon_vita_core::art::Picture;
 use horizon_vita_core::models::{self, Vertex as Corner};
 use horizon_vita_core::{art, font};
-use std::collections::VecDeque;
+use horizon_vita_core::far::{self, Key};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::hash::BuildHasherDefault;
 
 pub const WIDTH: i32 = 960;
 pub const HEIGHT: i32 = 544;
@@ -39,22 +41,26 @@ struct Section {
     moves: u64,
 }
 impl Section {
-    fn new(mesh: &Mesh, frame: u32) -> Option<Self> {
+    /// `joined`: with what stands for its faces from afar, if it has all of them too.
+    fn new(mesh: &Mesh, frame: u32, joined: bool) -> Option<Self> {
         if mesh.vertices.is_empty() {
             return None;
         }
         let split = if mesh.starts == mesh.far { 0 } else { mesh.starts[GROUPS] };
         let (near, far) = mesh.vertices.split_at(split as usize * 4);
+        let there = joined || split == 0;
         Some(Self {
-            buffer: buffer(ARRAY_BUFFER, far, STATIC_DRAW),
-            far: mesh.far.map(|q| q - split),
+            buffer: if there { buffer(ARRAY_BUFFER, far, STATIC_DRAW) } else { 0 },
+            far: if there { mesh.far.map(|q| q - split) } else { [0; GROUPS + 1] },
             near: (split > 0).then(|| (buffer(ARRAY_BUFFER, near, STATIC_DRAW), mesh.starts)),
             seen: frame,
             moves: mesh.moves,
         })
     }
     fn delete(self) {
-        unsafe { glDeleteBuffers(1, &self.buffer) };
+        if self.buffer != 0 {
+            unsafe { glDeleteBuffers(1, &self.buffer) };
+        }
         if let Some((near, _)) = self.near {
             unsafe { glDeleteBuffers(1, &near) };
         }
@@ -66,6 +72,20 @@ struct Meshed {
     /// A bit for each section without the sky's light, and for those whose faces are not here.
     dark: u64,
     held: u64,
+    /// Far land is still drawn in its place.
+    ghost: bool,
+}
+/// A tile of far land.
+struct Afar {
+    buffer: u32,
+    starts: [u32; 6],
+    /// Heights it lies between, in blocks.
+    low: f32,
+    high: f32,
+    /// Its columns that are drawn block by block instead.
+    hidden: u64,
+    /// Whether it is, or only waits to take the place of others.
+    drawn: bool,
 }
 /// Frames a dark section is kept after it was last in sight, and how often that is looked into.
 const KEEP: u32 = 900;
@@ -96,6 +116,8 @@ pub struct Stats {
     pub quads: u32,
     /// The same by pass: solid, with holes, seen through.
     pub by: [u32; 3],
+    /// And of far land.
+    pub far: u32,
 }
 
 /// A picture sheet the overlay and moving things are drawn from.
@@ -126,6 +148,8 @@ pub struct Scene {
     pub yaw: f32,
     pub pitch: f32,
     pub radius: i32,
+    /// How far one sees, in blocks, where far land goes on from what is there block by block.
+    pub reach: Option<f32>,
     /// 0 night, 1 day.
     pub daylight: f32,
     /// How much the dark is lifted, 0 to 1.
@@ -154,6 +178,8 @@ struct HudVertex {
 
 pub struct Renderer {
     passes: [Terrain; 3],
+    /// The same without textures.
+    plain: Terrain,
     hud: Program,
     models: Program,
     models_at: [i32; 3],
@@ -180,6 +206,15 @@ pub struct Renderer {
     /// Pictures, and what lies on them, until the next settling.
     late: [Vec<HudVertex>; 2],
     columns: Map<Meshed>,
+    far: HashMap<Key, Afar, BuildHasherDefault<Quick>>,
+    /// Those of them in sight, and the view they were found in.
+    sights: Vec<Key>,
+    frustum: Frustum,
+    /// Paints whatever nothing is drawn on in a colour that nothing has, to find holes.
+    #[cfg(not(target_os = "vita"))]
+    pub bare: bool,
+    /// Whether columns have come whole or gone since that was last asked.
+    pub arrived: bool,
     uploads: VecDeque<(At, usize, Mesh)>,
     culler: Culler,
     /// Looks all around, for what is held back.
@@ -188,6 +223,8 @@ pub struct Renderer {
     pub open: Open,
     projection: math::Mat4,
     fog: (f32, f32),
+    /// Whether faces that look alike are drawn as one from afar.
+    pub joined: bool,
     /// Where it last looked from, and whether anything has changed since.
     scouted: ([i32; 3], bool),
     frame: u32,
@@ -289,6 +326,7 @@ impl Renderer {
             Ok(Terrain { viewproj: program.uniform(c"viewproj"), origin: program.uniform(c"origin"), fog: program.uniform(c"fog"), sky: program.uniform(c"sky"), bright: program.uniform(c"bright"), fog_color: program.uniform(c"fogColor"), program })
         };
         let passes = [terrain("terrain", "")?, terrain("plants", "#define CUTOUT\n")?, terrain("water", "#define WATER\n")?];
+        let plain = terrain("far land", "#define FAR\n")?;
         let hud = Program::new("overlay", shader!("hud.vert"), shader!("hud.frag"), &[c"aPosition", c"aTexcoord", c"aColor"])?;
         let models = Program::new("models", shader!("models.vert"), shader!("models.frag"), &[c"aPosition", c"aTexcoord", c"aColor"])?;
         let models_at = [models.uniform(c"viewproj"), models.uniform(c"fog"), models.uniform(c"fogColor")];
@@ -303,7 +341,7 @@ impl Renderer {
             glGenBuffers(1, &mut hud_buffer);
             glGenBuffers(7, moving_buffers.as_mut_ptr());
         }
-        Ok(Self { passes, hud, models, models_at, atlas, atlas_size: h.atlas_size as usize, moves: h.moves.clone(), shown: vec![(0, 0); h.moves.len()], stirring: 0, font, art, charts: Vec::new(), moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), late: Default::default(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), scout: Culler::default(), open: Open::default(), projection: math::moved([0.0; 3]), fog: (0.0, 1.0), scouted: ([i32::MAX; 3], true), frame: 0, wanted: Vec::new(), min_section: h.min_section, sections: h.sections as i32 })
+        Ok(Self { passes, plain, far: HashMap::default(), sights: Vec::new(), frustum: Frustum::everywhere(), #[cfg(not(target_os = "vita"))] bare: false, arrived: false, hud, models, models_at, atlas, atlas_size: h.atlas_size as usize, moves: h.moves.clone(), shown: vec![(0, 0); h.moves.len()], stirring: 0, font, art, charts: Vec::new(), moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), late: Default::default(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), scout: Culler::default(), open: Open::default(), projection: math::moved([0.0; 3]), fog: (0.0, 1.0), joined: true, scouted: ([i32::MAX; 3], true), frame: 0, wanted: Vec::new(), min_section: h.min_section, sections: h.sections as i32 })
     }
 
     /// The place of a map on the art sheet, whose lowest rows are kept for them; sixteen at most are there at once.
@@ -360,11 +398,12 @@ impl Renderer {
         self.forget(at);
         let links = meshes.iter().map(|m| m.links).collect();
         let bits = |f: fn(&Mesh) -> bool| meshes.iter().enumerate().fold(0, |b, (i, m)| b | (f(m) as u64) << i);
-        self.columns.insert(at, Meshed { sections: meshes.iter().map(|_| None).collect(), links, dark: bits(|m| m.dark), held: bits(|m| m.held) });
-        self.scouted.1 = true;
+        self.columns.insert(at, Meshed { sections: meshes.iter().map(|_| None).collect(), links, dark: bits(|m| m.dark), held: bits(|m| m.held), ghost: self.covers(at) });
+        (self.scouted.1, self.arrived) = (true, true);
         self.uploads.extend(meshes.into_iter().enumerate().filter(|(_, m)| !m.vertices.is_empty()).map(|(i, m)| (at, i, m)));
     }
     pub fn forget(&mut self, at: At) {
+        self.arrived = true;
         self.uploads.retain(|u| u.0 != at);
         self.columns.remove(&at).into_iter().flat_map(|m| m.sections).flatten().for_each(Section::delete);
     }
@@ -417,8 +456,78 @@ impl Renderer {
                 }
                 continue;
             }
-            if let Some(old) = std::mem::replace(&mut c.sections[i], Section::new(&mesh, self.frame)) {
+            if let Some(old) = std::mem::replace(&mut c.sections[i], Section::new(&mesh, self.frame, self.joined)) {
                 old.delete();
+            }
+        }
+    }
+    /// The columns whose faces are all here.
+    pub fn whole(&self) -> Set {
+        let coming: Set = self.uploads.iter().map(|u| u.0).collect();
+        self.columns.keys().filter(|at| !coming.contains(at)).copied().collect()
+    }
+    /// Whether far land is drawn where a column is.
+    fn covers(&self, at: At) -> bool {
+        (0..far::LEVELS).any(|level| {
+            let n = far::wide(level) as i32;
+            let bit = at.1.rem_euclid(n) * n + at.0.rem_euclid(n);
+            self.far.get(&(level, at.0.div_euclid(n), at.1.div_euclid(n))).is_some_and(|t| t.drawn && t.hidden >> bit & 1 == 0)
+        })
+    }
+    fn ghosts(&mut self, (level, x, z): Key) {
+        let n = far::wide(level) as i32;
+        for at in (0..n * n).map(|i| (x * n + i % n, z * n + i / n)) {
+            let ghost = self.covers(at);
+            if let Some(c) = self.columns.get_mut(&at) {
+                c.ghost = ghost;
+            }
+        }
+    }
+    /// Takes a tile of far land without its `hidden` columns, in the place of the one that was there. Unless it is
+    /// `drawn` it waits for [`Self::far_swap`].
+    pub fn far_put(&mut self, key: Key, mesh: &far::Mesh, hidden: u64, drawn: bool) {
+        self.far_drop(key, false);
+        self.far.insert(key, Afar { buffer: if mesh.vertices.is_empty() { 0 } else { buffer(ARRAY_BUFFER, &mesh.vertices, STATIC_DRAW) }, starts: mesh.starts, low: mesh.low as f32, high: mesh.high as f32, hidden, drawn });
+        self.ghosts(key);
+    }
+    /// What has waited is drawn from now on, and what was in its place is not.
+    pub fn far_swap(&mut self, gone: &[Key], come: &[Key]) {
+        gone.iter().for_each(|k| self.far_drop(*k, true));
+        for k in come {
+            if let Some(t) = self.far.get_mut(k) {
+                t.drawn = true;
+                self.ghosts(*k);
+            }
+        }
+    }
+    fn far_drop(&mut self, key: Key, ghosts: bool) {
+        if let Some(old) = self.far.remove(&key) {
+            if old.buffer != 0 {
+                unsafe { glDeleteBuffers(1, &old.buffer) };
+            }
+            if ghosts {
+                self.ghosts(key);
+            }
+        }
+    }
+    /// Quads of far land on the GPU.
+    pub fn far_weight(&self) -> usize {
+        self.far.values().map(|t| t.starts[5] as usize).sum()
+    }
+    /// Finds the tiles in sight. From underground there is nothing to be seen of them unless one looks out.
+    fn far_look(&mut self, s: &Scene, eye: Vec3) {
+        self.sights.clear();
+        let Some(reach) = s.reach.filter(|_| !s.under_water) else { return };
+        let here = [eye[0], eye[2]].map(|v| (v / 16.0).floor() as i32);
+        if eye[1] < 60.0 && !self.culler.seen.iter().any(|v| (v.x - here[0]).pow(2) + (v.z - here[1]).pow(2) >= (s.radius - 1).pow(2)) {
+            return;
+        }
+        for (k, t) in self.far.iter().filter(|t| t.1.drawn && t.1.starts[5] > 0) {
+            let size = far::span(k.0) as f32;
+            let lo = [k.1 as f32 * size - eye[0], t.low - eye[1], k.2 as f32 * size - eye[2]];
+            let off = |v: f32| v.max(-v - size).max(0.0);
+            if off(lo[0]).hypot(off(lo[2])) < reach && self.frustum.meets(lo, [size, t.high - t.low, size]) {
+                self.sights.push(*k);
             }
         }
     }
@@ -443,10 +552,11 @@ impl Renderer {
             let Some((at, i, mesh)) = self.uploads.pop_front() else { return };
             sent += mesh.vertices.len() * size_of::<Vertex>();
             if let Some(c) = self.columns.get_mut(&at) {
-                if let Some(old) = std::mem::replace(&mut c.sections[i], Section::new(&mesh, self.frame)) {
+                if let Some(old) = std::mem::replace(&mut c.sections[i], Section::new(&mesh, self.frame, self.joined)) {
                     old.delete();
                 }
             }
+            self.arrived |= self.uploads.front().is_none_or(|u| u.0 != at);
         }
     }
     /// Asks for dark sections that are in sight or about to be, and lets go of those that have long not been.
@@ -520,14 +630,17 @@ impl Renderer {
     /// What will be seen of the land in a frame: things that are nowhere in it need not be gathered.
     pub fn look(&mut self, s: &Scene) {
         self.upload();
-        let far = (s.radius * 16) as f32;
+        let far = s.reach.unwrap_or((s.radius * 16) as f32);
         let fog = if s.under_water { (2.0, 1.0 / 22.0) } else { (far * 0.72, 1.0 / (far * 0.26)) };
         let whole = s.eye.map(|v| v as f32);
         let m = math::mul(&math::perspective((70.0 * s.wide).to_radians(), WIDTH as f32 / HEIGHT as f32, 0.05, far * 1.8 + 64.0), &math::mul(&s.sway, &math::view(s.yaw, s.pitch)));
         let (lo, n) = (self.min_section, self.sections);
         let columns = &self.columns;
-        self.culler.run(whole, &Frustum::new(&m), s.radius, (lo, lo + n), |x, y, z| columns.get(&(x, z)).map(|c| c.links[(y - lo) as usize]));
+        self.frustum = Frustum::new(&m);
+        // What one has just left stays until far land has taken its place.
+        self.culler.run(whole, &self.frustum, s.radius + s.reach.is_some() as i32, (lo, lo + n), |x, y, z| columns.get(&(x, z)).map(|c| c.links[(y - lo) as usize]));
         self.culler.within(whole, fog.0 + 1.0 / fog.1);
+        self.far_look(s, whole);
         self.open.fill(&self.culler.seen);
         (self.projection, self.fog) = (m, fog);
         self.tend(whole);
@@ -569,7 +682,20 @@ impl Renderer {
             glDepthMask(0);
         }
         self.sky.clear();
-        if !s.under_water {
+        #[cfg(not(target_os = "vita"))]
+        if self.bare {
+            unsafe {
+                glDepthMask(1);
+                glClearColor(1.0, 0.0, 1.0, 1.0);
+                glClear(COLOR_AND_DEPTH);
+                glDepthMask(0);
+            }
+        }
+        #[cfg(target_os = "vita")]
+        let bare = false;
+        #[cfg(not(target_os = "vita"))]
+        let bare = self.bare;
+        if !s.under_water && !bare {
             sky(&mut self.sky, s.time, color, dusk, day, s.rain);
         }
         let mv = &self.moving;
@@ -593,13 +719,52 @@ impl Renderer {
             glBindTexture(TEXTURE_2D, self.atlas);
             glBindBuffer(ELEMENT_ARRAY_BUFFER, self.quads);
             (0..4).for_each(|i| glEnableVertexAttribArray(i));
-            for (pass, t) in self.passes.iter().enumerate() {
+            let start = |t: &Terrain| {
                 glUseProgram(t.program.0);
                 glUniformMatrix4fv(t.viewproj, 1, 0, m.as_ptr());
                 glUniform2f(t.fog, fog.0, fog.1);
                 glUniform1f(t.sky, s.daylight);
                 glUniform1f(t.bright, s.bright);
                 glUniform3f(t.fog_color, color[0], color[1], color[2]);
+            };
+            if !self.sights.is_empty() {
+                start(&self.plain);
+            }
+            for k in &self.sights {
+                let Some(t) = self.far.get(k) else { continue };
+                let size = far::span(k.0);
+                let corner = [k.1 * size, k.2 * size];
+                let o = [origin(corner[0]), origin(0), origin(corner[1])];
+                let d: Vec3 = std::array::from_fn(|i| (o[i] - base[i]) as f32 - eye[i]);
+                glUniform3f(self.plain.origin, d[0], d[1], d[2]);
+                glBindBuffer(ARRAY_BUFFER, t.buffer);
+                let p = |o: usize| o as *const c_void;
+                glVertexAttribPointer(0, 3, SHORT, 0, 16, p(0));
+                glVertexAttribPointer(1, 1, SHORT, 0, 16, p(6));
+                glVertexAttribPointer(2, 2, UNSIGNED_SHORT, 1, 16, p(8));
+                glVertexAttribPointer(3, 4, UNSIGNED_BYTE, 1, 16, p(12));
+                // Faces toward -x are seen by whoever stands on that side of them, and so on; upward ones by all.
+                let on = [s.eye[0] < (corner[0] + size) as f64, s.eye[2] < (corner[1] + size) as f64, true, s.eye[2] > corner[1] as f64, s.eye[0] > corner[0] as f64];
+                let mut from = None;
+                for i in 0..=5 {
+                    match (i < 5 && on[i], from) {
+                        (true, None) => from = Some(t.starts[i]),
+                        (false, Some(a)) => {
+                            let b = t.starts[i].min(MAX_QUADS as u32);
+                            if a < b {
+                                glDrawElements(TRIANGLES, (b - a) as i32 * 6, UNSIGNED_SHORT, (a as usize * 12) as *const c_void);
+                                stats.draws += 1;
+                                stats.quads += b - a;
+                                stats.far += b - a;
+                            }
+                            from = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (pass, t) in self.passes.iter().enumerate() {
+                start(t);
                 if pass == 2 {
                     // Mobs and things before the water they may stand in.
                     glDisableVertexAttribArray(3);
@@ -627,11 +792,11 @@ impl Renderer {
                 for i in 0..count {
                     // Water is drawn from the back.
                     let v = self.culler.seen[if pass == 2 { count - 1 - i } else { i }];
-                    let Some(Some(sec)) = self.columns.get(&(v.x, v.z)).map(|c| &c.sections[(v.y - lo) as usize]) else { continue };
+                    let Some(Some(sec)) = self.columns.get(&(v.x, v.z)).filter(|c| !c.ghost).map(|c| &c.sections[(v.y - lo) as usize]) else { continue };
                     let middle = horizon_vita_core::cull::corner([v.x, v.y, v.z], whole).map(|c| c + 8.0);
                     let far = math::dot(middle, middle);
                     let (from, g, afar) = match &sec.near {
-                        Some((b, g)) if far <= JOINED * JOINED => (*b, g, false),
+                        Some((b, g)) if far <= JOINED * JOINED || sec.buffer == 0 => (*b, g, false),
                         _ => (sec.buffer, &sec.far, true),
                     };
                     if far < STIRS * STIRS {

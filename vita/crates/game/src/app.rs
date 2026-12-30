@@ -1,5 +1,6 @@
 //! The game around the rules: buttons, screens, the camera, what is drawn of all that moves, saving and the benchmark.
 //! The same on the console and in the PC preview.
+use crate::far::{self, Far};
 use crate::hud::{self, YELLOW};
 use crate::hear::Speaker;
 use crate::making::Recipe;
@@ -14,7 +15,8 @@ use crate::worlds::{NAME, Page, World as Place, Worlds, seed_of};
 use horizon_vita_core::art::{self, Patch, Picture};
 use horizon_vita_core::blocks::{Blocks, World};
 use horizon_vita_core::clock;
-use horizon_vita_core::format::{self, Header, State};
+use horizon_vita_core::far::Looks;
+use horizon_vita_core::format::{self, CELL, Header, State};
 use horizon_vita_core::hand::{self, Sway};
 use horizon_vita_core::items::{self, BAR, Thing};
 use horizon_vita_core::math::{self, Vec3};
@@ -105,6 +107,8 @@ pub enum Entry {
     Fresh,
     Worlds,
     Distance,
+    /// How far one sees land that is not there block by block.
+    Afar,
     Hour,
     Clock,
     Wild,
@@ -121,6 +125,8 @@ pub enum Entry {
     Bobbing,
     Blasts,
     Plants,
+    /// Whether faces that look alike are one from afar.
+    Joined,
     /// Whether things on the ground that are no blocks have depth.
     Lying,
     /// How many frames a second there are at most.
@@ -130,7 +136,7 @@ pub enum Entry {
     Back,
 }
 pub const MENU: [Entry; 15] = [Entry::Resume, Entry::Save, Entry::Autosave, Entry::Worlds, Entry::Mode, Entry::Fresh, Entry::Graphics, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Density, Entry::Volume, Entry::Music, Entry::Help, Entry::Bench];
-pub const GRAPHICS: [Entry; 11] = [Entry::Distance, Entry::Rate, Entry::Bright, Entry::Moving, Entry::Particles, Entry::Plants, Entry::Lying, Entry::Bobbing, Entry::Blasts, Entry::Numbers, Entry::Back];
+pub const GRAPHICS: [Entry; 13] = [Entry::Distance, Entry::Afar, Entry::Rate, Entry::Bright, Entry::Moving, Entry::Particles, Entry::Plants, Entry::Joined, Entry::Lying, Entry::Bobbing, Entry::Blasts, Entry::Numbers, Entry::Back];
 
 /// The menu's first page with the pointer on an entry.
 fn menu_at(e: Entry) -> Screen {
@@ -150,6 +156,9 @@ pub struct App {
     #[cfg(not(target_os = "vita"))]
     pub blind: bool,
     pub radius: i32,
+    /// How far one sees, in chunks, one of `far::DISTANCES`.
+    pub afar: i32,
+    far: Far,
     pub numbers: bool,
     /// Whether textures move, and whether steps move the view.
     pub moving: bool,
@@ -352,8 +361,6 @@ impl App {
         let path = platform::world().ok_or("world.hvw not found")?;
         let mut header = std::fs::File::open(&path).map_err(|e| e.to_string()).and_then(|f| format::read_header(&mut std::io::BufReader::new(f)).map_err(|e| e.to_string())).map_err(|e| format!("{path}: {e}"))?;
         let render = Renderer::new(&header)?;
-        // The GPU has it now, and what comes next needs the room.
-        header.atlas = Vec::new();
         let given = Place { id: Store::given(&header), name: "First world".into(), seed: header.seed.unwrap_or(0), given: true, survival: false, start: Some(header.spawn.map(f64::from)) };
         let id = given.id.clone();
         let worlds = Worlds::new(&platform::folder(), Some(given));
@@ -370,7 +377,11 @@ impl App {
         let optics = header.states.iter().map(|s| (s.opacity, s.glow)).collect();
         let names = header.states.iter().map(|s| State { name: s.name.clone(), ..Default::default() }).collect();
         let models = Arc::new(Models::new(header.states, header.atlas_size as usize, header.greens.clone()).moving(header.moves.iter().map(|m| m.tile)));
+        let looks = Arc::new(Looks::new(&models, &header.atlas, header.atlas_size as usize / CELL, CELL));
+        // The GPU has it now, and what comes next needs the room.
+        header.atlas = Vec::new();
         let header = Arc::new(Header { states: names, ..header });
+        let far = Far::new(header.min_section * 16);
         // Without a place to save one can still play.
         let store = Store::open(&platform::folder(), world.as_ref().map_or(&id, |w| &w.id), &header, blocks.clone()).map_err(|e| platform::log(&format!("no saving: {e}"))).ok();
         let tables = std::path::Path::new(&platform::folder()).join("land");
@@ -386,7 +397,7 @@ impl App {
         if header.seed.is_some() && rules.is_none() {
             notice = Some(("world.hvw and the folder land are of an older version: copy the new ones".into(), 30.0));
         }
-        let land = header.seed.filter(|_| horizon_vita_land::fits(&header) && horizon_vita_land::tables::there(&tables)).map(|seed| Recipe { tables, seed, blocks: blocks.clone(), optics, rules: rules.clone() });
+        let land = header.seed.filter(|_| horizon_vita_land::fits(&header) && horizon_vita_land::tables::there(&tables)).map(|seed| Recipe { tables, seed, blocks: blocks.clone(), optics, rules: rules.clone(), sight: Some((models.clone(), looks)) });
         let stream = Stream::new(&path, header.clone(), models.clone(), blocks.clone(), store, land).map_err(|e| e.to_string())?;
         let mut sim = Sim::new(start, header.yaw);
         sim.seed = header.seed.unwrap_or(0);
@@ -416,6 +427,8 @@ impl App {
             #[cfg(not(target_os = "vita"))]
             blind: false,
             radius: 8,
+            afar: 16,
+            far,
             numbers: false,
             limit: 60,
             screen: Screen::Play,
@@ -474,6 +487,8 @@ impl App {
         for (key, v) in text.lines().filter_map(|l| l.split_once(' ')).filter_map(|(k, v)| Some((k, v.parse::<i32>().ok()?))) {
             match key {
                 "radius" => self.radius = v.clamp(MIN_RADIUS, MAX_RADIUS),
+                "far" => self.afar = far::DISTANCES.into_iter().rfind(|d| *d <= v).unwrap_or(0),
+                "joined" => self.join(v != 0),
                 "volume" => self.volume = v.clamp(0, 10) as u8,
                 "music" => self.music = v.clamp(0, 10) as u8,
                 "bright" => self.bright = v.clamp(0, 10) as u8,
@@ -492,12 +507,16 @@ impl App {
         }
     }
     fn save_settings(&self) {
-        let text = format!("radius {}\nvolume {}\nmusic {}\nbright {}\nnumbers {}\nmoving {}\nbobbing {}\nblasts {}\nautosave {}\nplants {}\nparticles {}\nsimple {}\nlimit {}\ndensity {}\n", self.radius, self.volume, self.music, self.bright, self.numbers as u8, self.moving as u8, self.bobbing as u8, self.at_once as u8, self.autosave, self.plants, self.sim.dust, self.simple as u8, self.limit, self.sim.density);
+        let text = format!("radius {}\nfar {}\nvolume {}\nmusic {}\nbright {}\nnumbers {}\nmoving {}\nbobbing {}\nblasts {}\nautosave {}\nplants {}\nparticles {}\nsimple {}\nlimit {}\ndensity {}\njoined {}\n", self.radius, self.afar, self.volume, self.music, self.bright, self.numbers as u8, self.moving as u8, self.bobbing as u8, self.at_once as u8, self.autosave, self.plants, self.sim.dust, self.simple as u8, self.limit, self.sim.density, self.render.joined as u8);
         if let Err(e) = std::fs::write(format!("{}/{SETTINGS}", platform::folder()), text) {
             platform::log(&format!("settings not saved: {e}"));
         }
     }
 
+    fn join(&mut self, on: bool) {
+        self.render.joined = on;
+        self.stream.join(on);
+    }
     /// How many frames a second to show at most: a benchmark shows all it can, and while the land loads nothing waits.
     #[cfg(target_os = "vita")]
     pub fn rate(&self) -> u8 {
@@ -513,6 +532,15 @@ impl App {
     /// Whether all terrain in range is on the GPU.
     pub fn settled(&self) -> bool {
         self.begin != Begin::Sought && self.stream.settled(self.center(), self.radius) && !self.render.uploading()
+    }
+
+    #[cfg(not(target_os = "vita"))]
+    pub fn far_settled(&self) -> bool {
+        self.far.settled()
+    }
+    #[cfg(not(target_os = "vita"))]
+    pub fn far_stat(&self) -> String {
+        format!("{}, {} quads", self.far.stat(), self.render.far_weight())
     }
 
     /// One frame, `dt` seconds after the last; `cpu` is what the last one took to prepare.
@@ -534,6 +562,7 @@ impl App {
         self.echoes.extend(news.echo);
         news.regraded.into_iter().for_each(|(at, m)| self.render.regrade(at, m));
         news.coarser.into_iter().for_each(|at| self.render.coarsen(at));
+        self.far.update(self.center(), self.radius, self.afar, &mut self.stream, &mut self.render, dt, !self.ready);
         let land = begin.elapsed().as_secs_f32();
         if !self.ready {
             return self.loading();
@@ -611,7 +640,7 @@ impl App {
         let still = self.bench.is_some() || self.sim.player.flying || !self.bobbing;
         let sway = if still { math::moved([0.0; 3]) } else { self.sway.view(part) };
         let p = &self.sim.player;
-        let scene = Scene { eye, yaw: self.sim.view_yaw(part), pitch: p.pitch, radius: self.radius, daylight, bright: (self.bright as f32 / 10.0).max(night) * seen, plants: crate::render::PLANTS[self.plants as usize], time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
+        let scene = Scene { eye, yaw: self.sim.view_yaw(part), pitch: p.pitch, radius: self.radius, reach: self.far.reach(), daylight, bright: (self.bright as f32 / 10.0).max(night) * seen, plants: crate::render::PLANTS[self.plants as usize], time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
         self.render.look(&scene);
         let begin = std::time::Instant::now();
         self.gather(eye, part, daylight, (self.bright as f32 / 10.0).max(night));
@@ -664,6 +693,7 @@ impl App {
 
     pub fn save(&mut self) {
         (self.since_save, self.was_saved, self.sign) = (0.0, true, Some((0.0, None)));
+        self.far.save(&mut self.stream);
         self.stream.save(self.sim.save(&self.blocks));
     }
     /// Minutes since the last save, now and then, for a few seconds.
@@ -875,6 +905,10 @@ impl App {
             }
             Entry::Worlds if press => self.screen = Screen::Worlds(Page::List(self.worlds.at())),
             Entry::Distance => self.radius = if press && self.radius == MAX_RADIUS { MIN_RADIUS } else { (self.radius + step).clamp(MIN_RADIUS, MAX_RADIUS) },
+            Entry::Afar => {
+                let at = far::DISTANCES.iter().position(|d| *d == self.afar).unwrap_or(0) as i32;
+                self.afar = far::DISTANCES[(at + step).rem_euclid(far::DISTANCES.len() as i32) as usize];
+            }
             Entry::Hour => s.time = (s.time as i32 + step * 1000).rem_euclid(clock::DAY as i32) as u32 / 1000 * 1000,
             Entry::Clock => s.clock_runs = !s.clock_runs,
             Entry::Wild => {
@@ -896,6 +930,7 @@ impl App {
                 let at = AUTOSAVE.iter().position(|m| *m == self.autosave).unwrap_or(0) as i32;
                 self.autosave = AUTOSAVE[(at + step).rem_euclid(AUTOSAVE.len() as i32) as usize];
             }
+            Entry::Joined => self.join(!self.render.joined),
             Entry::Lying => self.simple = !self.simple,
             Entry::Rate => {
                 let at = RATES.iter().position(|r| *r == self.limit).unwrap_or(0) as i32;
@@ -914,7 +949,7 @@ impl App {
             _ => {}
         }
         self.click();
-        if matches!(e, Entry::Distance | Entry::Bright | Entry::Volume | Entry::Music | Entry::Numbers | Entry::Moving | Entry::Bobbing | Entry::Blasts | Entry::Autosave | Entry::Plants | Entry::Lying | Entry::Particles | Entry::Rate | Entry::Density) {
+        if matches!(e, Entry::Distance | Entry::Afar | Entry::Joined | Entry::Bright | Entry::Volume | Entry::Music | Entry::Numbers | Entry::Moving | Entry::Bobbing | Entry::Blasts | Entry::Autosave | Entry::Plants | Entry::Lying | Entry::Particles | Entry::Rate | Entry::Density) {
             self.save_settings();
         }
     }
@@ -1957,7 +1992,7 @@ impl App {
             Ok(path) => format!("Saved {path}"),
             Err(e) => format!("Not saved: {e}"),
         };
-        self.report.insert(0, format!("Benchmark, {} chunks, {}% of the mobs", self.radius, self.sim.density));
+        self.report.insert(0, format!("Benchmark, {} chunks{}, {}% of the mobs", self.radius, if self.afar > self.radius { format!(" and far land to {}", self.afar) } else { String::new() }, self.sim.density));
         self.report.push(saved);
         self.report.push("Circle closes".into());
         self.screen = Screen::Report;

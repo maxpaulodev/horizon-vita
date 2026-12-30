@@ -4,6 +4,7 @@
 //! goes there by itself, many columns at once, as making it anew takes longer.
 use horizon_vita_core::format::{self, Column, Header};
 use horizon_vita_core::blocks::{Blocks, split};
+use horizon_vita_core::far::{Key, LEVELS};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -27,6 +28,26 @@ pub enum Kind {
     Mine,
 }
 
+/// What a file holds: the land as it was made, what changed in it, or how it looks from afar, by the size of its tiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Sort {
+    Made,
+    Changed,
+    Far(u8),
+}
+impl Sort {
+    fn letter(self) -> char {
+        match self {
+            Sort::Made => 'l',
+            Sort::Changed => 's',
+            Sort::Far(level) => (b'f' + level) as char,
+        }
+    }
+    fn all() -> impl Iterator<Item = Self> {
+        [Sort::Made, Sort::Changed].into_iter().chain((0..LEVELS).map(Sort::Far))
+    }
+}
+
 pub struct Store {
     folder: PathBuf,
     /// Tells apart lists of block states: a new version of the world file may number its blocks anew.
@@ -39,12 +60,12 @@ type Place = (i32, i32);
 #[derive(Default)]
 struct Card {
     /// The files of columns there are, and what those looked into so far hold.
-    files: HashSet<(bool, Place)>,
-    regions: HashMap<(bool, Place), Region>,
+    files: HashSet<(Sort, Place)>,
+    regions: HashMap<(Sort, Place), Region>,
     /// Columns that versions before 0.8.2 wrote to a file each.
     single: HashSet<Place>,
     /// Files read lately, still open.
-    open: Vec<((bool, Place), File)>,
+    open: Vec<((Sort, Place), File)>,
     /// Columns packed and not written.
     shelf: HashMap<Place, (Kind, Vec<u8>)>,
     /// Bytes of them: the land's own, and the player's.
@@ -117,8 +138,7 @@ impl Store {
             if let (Some(what), Some(x), Some(z)) = (what, x, z) {
                 match what {
                     "c" => _ = card.single.insert((x, z)),
-                    "l" | "s" => _ = card.files.insert((what == "s", (x, z))),
-                    _ => {}
+                    _ => card.files.extend(Sort::all().find(|s| what.starts_with(s.letter()) && what.len() == 1).map(|s| (s, (x, z)))),
                 }
             }
         }
@@ -127,8 +147,8 @@ impl Store {
     fn single(&self, (x, z): Place) -> PathBuf {
         self.folder.join(format!("c.{x}.{z}"))
     }
-    fn file(&self, (changed, (x, z)): (bool, Place)) -> PathBuf {
-        self.folder.join(format!("{}.{x}.{z}", if changed { 's' } else { 'l' }))
+    fn file(&self, (sort, (x, z)): (Sort, Place)) -> PathBuf {
+        self.folder.join(format!("{}.{x}.{z}", sort.letter()))
     }
 
     /// Packs a column and keeps it until it is written.
@@ -153,16 +173,19 @@ impl Store {
         write(&self.folder.join("game.txt"), game.as_bytes())
     }
     fn write_out(&self, card: &mut Card, mine: bool) -> io::Result<()> {
-        let mut by: HashMap<(bool, Place), Vec<Place>> = HashMap::new();
+        let mut by: HashMap<(Sort, Place), Vec<Place>> = HashMap::new();
         for (&at, (kind, _)) in card.shelf.iter().filter(|(_, c)| mine || c.0 != Kind::Mine) {
-            by.entry((*kind != Kind::Made, region_of(at))).or_default().push(at);
+            by.entry((if *kind == Kind::Made { Sort::Made } else { Sort::Changed }, region_of(at))).or_default().push(at);
         }
         for (key, mut places) in by {
             places.sort_unstable();
+            let bodies: Vec<_> = places.iter().filter_map(|at| Some((*at, card.unshelve(*at)?))).collect();
             // Only what is on the card leaves the shelf.
-            self.append(card, key, &places)?;
+            if let Err(e) = self.append(card, key, bodies.iter().map(|b| (b.0, &*b.1.1))) {
+                bodies.into_iter().for_each(|(at, (kind, body))| card.shelve(at, kind, body));
+                return Err(e);
+            }
             for at in places {
-                card.unshelve(at);
                 if card.single.remove(&at) {
                     let old = self.single(at);
                     crate::platform::card(15.0, 0);
@@ -173,23 +196,22 @@ impl Store {
         Ok(())
     }
     /// Puts packed columns at the end of their file, all at once.
-    fn append(&self, card: &mut Card, key: (bool, Place), places: &[Place]) -> io::Result<()> {
+    fn append<'a>(&self, card: &mut Card, key: (Sort, Place), bodies: impl Iterator<Item = (Place, &'a [u8])>) -> io::Result<()> {
         self.region(card, key);
         let path = self.file(key);
         card.open.retain(|o| o.0 != key);
-        let (shelf, Some(region)) = (&card.shelf, card.regions.get_mut(&key)) else { return Ok(()) };
+        let Some(region) = card.regions.get_mut(&key) else { return Ok(()) };
         let (mut out, mut news) = (Vec::new(), Vec::new());
-        for at in places {
-            let Some((_, body)) = shelf.get(at) else { continue };
+        for (at, body) in bodies {
             // Made twice, it came out the same.
-            if !key.0 && region.columns.contains_key(at) {
+            if key.0 == Sort::Made && region.columns.contains_key(&at) {
                 continue;
             }
             out.extend(at.0.to_le_bytes());
             out.extend(at.1.to_le_bytes());
             out.extend((body.len() as u32).to_le_bytes());
             out.extend(hash(body).to_le_bytes());
-            news.push((*at, (region.end + out.len() as u64, body.len() as u32)));
+            news.push((at, (region.end + out.len() as u64, body.len() as u32)));
             out.extend(body);
         }
         crate::platform::card(12.0, out.len());
@@ -212,7 +234,7 @@ impl Store {
         Ok(())
     }
     /// Writes a file anew without what was written again since.
-    fn renew(&self, card: &mut Card, key: (bool, Place)) -> io::Result<()> {
+    fn renew(&self, card: &mut Card, key: (Sort, Place)) -> io::Result<()> {
         let Some(region) = card.regions.get(&key) else { return Ok(()) };
         let path = self.file(key);
         let mut file = File::open(&path)?;
@@ -233,7 +255,7 @@ impl Store {
         Ok(())
     }
     /// Has a file looked into, if there is one, for what it holds.
-    fn region<'a>(&self, card: &'a mut Card, key: (bool, Place)) -> &'a mut Region {
+    fn region<'a>(&self, card: &'a mut Card, key: (Sort, Place)) -> &'a mut Region {
         let there = card.files.contains(&key);
         card.regions.entry(key).or_insert_with(|| {
             let mut r = Region::default();
@@ -260,8 +282,8 @@ impl Store {
             r
         })
     }
-    fn kept(&self, card: &mut Card, changed: bool, at: Place) -> Option<Vec<u8>> {
-        let key = (changed, region_of(at));
+    fn kept(&self, card: &mut Card, sort: Sort, at: Place) -> Option<Vec<u8>> {
+        let key = (sort, region_of(at));
         let &(from, len) = self.region(card, key).columns.get(&at)?;
         // A file that was open while the console slept may be lost: once more, then, from the start.
         for _ in 0..2 {
@@ -297,7 +319,7 @@ impl Store {
     pub fn load(&self, x: i32, z: i32, h: &Header, tables: &mut Tables) -> Option<(Column, bool)> {
         let at = (x, z);
         let card = &mut *self.card.lock().unwrap();
-        let mut body = card.shelf.get(&at).map(|c| c.1.clone()).or_else(|| self.kept(card, true, at));
+        let mut body = card.shelf.get(&at).map(|c| c.1.clone()).or_else(|| self.kept(card, Sort::Changed, at));
         if body.is_none() && card.single.contains(&at) {
             body = read(&self.single(at));
         }
@@ -306,10 +328,10 @@ impl Store {
         }
         h.seed?;
         // Land as 0.6 made it does not know its biomes: it is made again, the same as it was.
-        let made = self.kept(card, false, at)?;
+        let made = self.kept(card, Sort::Made, at)?;
         let made = self.unpack(&made, x, z, h, tables).filter(|c| c.0.biomes.is_some());
         if made.is_none() {
-            self.region(card, (false, region_of(at))).columns.remove(&at);
+            self.region(card, (Sort::Made, region_of(at))).columns.remove(&at);
         }
         made
     }
@@ -332,20 +354,32 @@ impl Store {
         c.sections.iter_mut().flatten().flat_map(|s| s.blocks.iter_mut()).for_each(|b| *b = map[*b as usize]);
         Some((c, true))
     }
+    /// How a tile of far land looked when it was last kept.
+    pub fn load_far(&self, (level, x, z): Key) -> Option<Vec<u8>> {
+        self.kept(&mut self.card.lock().unwrap(), Sort::Far(level), (x, z))
+    }
+    pub fn put_far(&self, tiles: &[(Key, Vec<u8>)]) -> io::Result<()> {
+        let card = &mut *self.card.lock().unwrap();
+        let mut by: HashMap<(Sort, Place), Vec<(Place, &[u8])>> = HashMap::new();
+        for ((level, x, z), body) in tiles {
+            by.entry((Sort::Far(*level), region_of((*x, *z)))).or_default().push(((*x, *z), body));
+        }
+        by.into_iter().try_for_each(|(key, all)| self.append(card, key, all.into_iter()))
+    }
     pub fn load_game(&self) -> Vec<String> {
         ["game.txt", "game.txt.new"].iter().filter_map(|n| std::fs::read_to_string(self.folder.join(n)).ok()).collect()
     }
 }
 impl Card {
     fn shelve(&mut self, at: Place, kind: Kind, body: Vec<u8>) {
-        let kind = self.unshelve(at).map_or(kind, |old| old.max(kind));
+        let kind = self.unshelve(at).map_or(kind, |old| old.0.max(kind));
         self.waiting[(kind == Kind::Mine) as usize] += body.len();
         self.shelf.insert(at, (kind, body));
     }
-    fn unshelve(&mut self, at: Place) -> Option<Kind> {
+    fn unshelve(&mut self, at: Place) -> Option<(Kind, Vec<u8>)> {
         let (kind, body) = self.shelf.remove(&at)?;
         self.waiting[(kind == Kind::Mine) as usize] -= body.len();
-        Some(kind)
+        Some((kind, body))
     }
 }
 
@@ -433,6 +467,22 @@ mod tests {
         assert!(!with_new(&store.single((2, 2))).exists());
     }
     #[test]
+    fn far_land_lies_apart_by_the_size_of_its_tiles() {
+        let root = std::env::temp_dir().join(format!("hvw-far-{}", std::process::id()));
+        let (root, h) = (root.to_str().unwrap(), header(&["air", "stone", "dirt", "sand"]));
+        let store = open(root, &h);
+        store.put(&Column { x: -20, z: 40, ..column() }, Kind::Grown);
+        store.save("game").unwrap();
+        store.put_far(&[((1, -20, 40), vec![1; 9]), ((2, -20, 40), vec![2; 9])]).unwrap();
+        store.put_far(&[((1, -20, 40), vec![3; 9])]).unwrap();
+        // The last one written counts, now and at the next start, and none is taken for another or for a column.
+        for s in [store, open(root, &h)] {
+            assert_eq!([(1, -20, 40), (2, -20, 40), (1, 40, -20)].map(|k| s.load_far(k)), [Some(vec![3; 9]), Some(vec![2; 9]), None]);
+            assert_eq!(first(&s, -20, 40, &h), Some([1, 2, 3, 0]));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn new_land_is_kept_through_a_lost_write_and_gives_way_to_changes() {
         let root = std::env::temp_dir().join(format!("hvw-land-{}", std::process::id()));
         let root = root.to_str().unwrap();
@@ -484,7 +534,7 @@ mod tests {
             store.put(&noisy(0, n), Kind::Mine);
             store.save("").unwrap();
         }
-        let size = std::fs::metadata(store.file((true, (0, 0)))).unwrap().len();
+        let size = std::fs::metadata(store.file((Sort::Changed, (0, 0)))).unwrap().len();
         assert!(size < 2 * WASTE + (64 << 10), "{size} bytes for two columns");
         let next = open(root, &h);
         for (x, n) in [(0, 599), (1, 0)] {

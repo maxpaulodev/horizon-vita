@@ -9,9 +9,10 @@ use horizon_world::worldgen::generator::{GeneratorData, GeneratorWorker, Overwor
 use horizon_world::worldgen::live::LiveFeatures;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub mod tables;
+mod far;
 mod works;
 pub use works::Works;
 
@@ -84,6 +85,11 @@ pub struct Land {
     lives: Vec<bool>,
     /// What of the world file's states somebody lives in: spawners, nests, hearts and shriekers.
     lairs: Vec<Option<&'static str>>,
+    /// What grows where, for land seen from afar: worked out when that is first asked for.
+    data: Arc<GeneratorData>,
+    registry: &'static BlockRegistry,
+    seed: i64,
+    grown: OnceLock<far::Grown>,
     /// States the world file has nothing for, with what stands in for them.
     pub missing: Vec<String>,
 }
@@ -159,7 +165,7 @@ impl Land {
             "sculk_shrieker" => Some("shrieker"),
             _ => None,
         }).collect();
-        Ok(Self { states, tints, biomes, firm, lives: blocks.lives.clone(), lairs, generator, missing })
+        Ok(Self { states, tints, biomes, firm, lives: blocks.lives.clone(), lairs, data: data.clone(), registry, seed, grown: OnceLock::new(), generator, missing })
     }
     /// Where a new player starts: a column of the ground Minecraft would choose.
     pub fn spawn(&self) -> Result<[i32; 2], String> {

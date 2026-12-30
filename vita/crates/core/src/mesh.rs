@@ -271,6 +271,14 @@ impl Models {
         let far = |g: &[u8; 3]| (0..3).map(|i| (g[i] as i32 - c[i] as i32).pow(2)).sum::<i32>();
         self.greens.iter().enumerate().min_by_key(|g| far(g.1)).map_or(0, |g| g.0 as u16)
     }
+    /// The tile a face shows at a place, and what its colours are multiplied by there.
+    pub fn hue(&self, q: &Laid, tint: &Tint) -> (u16, [u8; 3]) {
+        match q.tint {
+            0 => (q.tile, [255; 3]),
+            TURF => (q.tile + self.green(tint[0]), [255; 3]),
+            t => (q.tile, tint[t as usize - 1]),
+        }
+    }
     /// Where a point of a tile lies on the atlas, 65535 = 1.
     pub fn uv(&self, tile: u16, uv: [u8; 2]) -> [u16; 2] {
         let t = tile as usize;
