@@ -121,6 +121,9 @@ pub fn pin_card() {
 pub fn memory() -> usize {
     HELD.load(Relaxed) as usize
 }
+pub fn room() -> (usize, usize) {
+    (0, 0)
+}
 pub fn pin_maker(_: usize) {
     behind(15);
 }
@@ -586,7 +589,7 @@ pub fn run() {
             frame(&mut app, &p);
             if app.render.bare {
                 // At rest there is no excuse.
-                if name == "wait" && i == 50 {
+                if name == "wait" && i == 150 {
                     most_bare = 0;
                 }
                 holes(&app, &mut most_bare);

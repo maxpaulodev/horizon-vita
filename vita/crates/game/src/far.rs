@@ -29,6 +29,9 @@ const READS: usize = 4;
 const MESHES: usize = 2;
 /// So many new tiles are written at once.
 const BATCH: usize = 24;
+/// Blocks a guess may be too high by, and how far from real land such are put right.
+const TREE: i16 = 12;
+const RIGHTED: f32 = 112.0;
 /// Blocks a second the haze draws back when there is more to be seen.
 const OPENS: f32 = 60.0;
 
@@ -60,6 +63,8 @@ struct Meshed {
     hidden: u64,
     /// The columns beside it that are, or are about to be: toward -x, -z, +z and +x, eight bits each.
     seams: u32,
+    /// Whether real land is so near that it may change this tile's neighbours before this one is made anew.
+    near: bool,
     /// Whether nobody knew how high it is on one of its sides.
     blind: bool,
     /// Whether something has changed since.
@@ -74,6 +79,7 @@ pub struct Work {
     columns: Vec<(usize, Arc<Column>)>,
     hidden: u64,
     seams: u32,
+    near: bool,
     blind: bool,
 }
 /// What came of it.
@@ -84,6 +90,7 @@ pub struct Worked {
     exact: u64,
     hidden: u64,
     seams: u32,
+    near: bool,
     blind: bool,
     mesh: far::Mesh,
 }
@@ -179,11 +186,17 @@ pub fn work(mut w: Work, models: &Models, looks: &Looks, floor: i32) -> Worked {
                 let (x, z) = if dx != 0 { (edge(dx), along) } else { (along, edge(dz)) };
                 height(tx * size + x, tz * size + z)
             });
-            two.into_iter().flatten().min().unwrap_or(NOWHERE)
+            let beside = two.into_iter().flatten().min().unwrap_or(NOWHERE);
+            if beside != NOWHERE && w.near {
+                // Trees that were only guessed at may be gone there in the next frame.
+                let own = w.cells[[i * SIDE, i, (SIDE - 1) * SIDE + i, i * SIDE + SIDE - 1][side]];
+                return beside.min(own.top - TREE);
+            }
+            beside
         })
     });
     let mesh = far::mesh(w.key, &w.cells, w.hidden, &around);
-    Worked { key: w.key, exact, hidden: w.hidden, seams: w.seams, blind: w.blind, mesh, cells: (exact != 0).then_some(w.cells) }
+    Worked { key: w.key, exact, hidden: w.hidden, seams: w.seams, near: w.near, blind: w.blind, mesh, cells: (exact != 0).then_some(w.cells) }
 }
 
 impl Far {
@@ -239,7 +252,7 @@ impl Far {
     /// Brings all of it up to date, a little in each frame. `chunks`: how far to see. While the game is `loading` the
     /// card and the makers have better things to do.
     pub fn update(&mut self, center: At, radius: i32, chunks: i32, stream: &mut Stream, render: &mut Renderer, dt: f32, loading: bool) {
-        let chunks = if stream.makes() { chunks } else { 0 };
+        let chunks = if stream.makes() && render.sees_far() { chunks } else { 0 };
         for (key, news) in stream.take_far() {
             match news {
                 Afar::Meshed(w) => self.take(w, render),
@@ -290,18 +303,27 @@ impl Far {
             _ => (t.state, t.cells) = (State::Here, vec![Cell { top: self.floor as i16, foot: self.floor as i16, ..Default::default() }; SIDE * SIDE].into()),
         }
         if matches!(t.state, State::Here) {
-            self.touch(key);
+            self.touch(key, [false; 4]);
         }
     }
-    /// Tiles beside one that did not know how high it is look again.
-    fn touch(&mut self, (level, x, z): Key) {
+    /// Has the tiles beside one look again at how high it is: those on such sides of it, toward -x, -z, +z and +x, and of
+    /// the others those that did not know.
+    fn touch(&mut self, (level, x, z): Key, sides: [bool; 4]) {
         let size = far::span(level);
+        let (lo, hi) = ([x * size, z * size], [(x + 1) * size, (z + 1) * size]);
         for (k, t) in &mut self.tiles {
             let own = far::span(k.0);
-            // By how much they overlap along an axis: nothing if they only touch.
-            let shared = |a: i32, b: i32| ((a + 1) * own).min((b + 1) * size) - (a * own).max(b * size);
-            let (a, b) = (shared(k.1, x), shared(k.2, z));
-            if a >= 0 && b >= 0 && (a > 0) != (b > 0) && let Some(m) = t.mesh.as_mut().filter(|m| m.blind) {
+            let (a, b) = ([k.1 * own, k.2 * own], [(k.1 + 1) * own, (k.2 + 1) * own]);
+            // It lies along a side of it, not only at a corner.
+            let along = |i: usize| a[i] < hi[i] && b[i] > lo[i];
+            let side = match () {
+                _ if b[0] == lo[0] && along(1) => 0,
+                _ if b[1] == lo[1] && along(0) => 1,
+                _ if a[1] == hi[1] && along(0) => 2,
+                _ if a[0] == hi[0] && along(1) => 3,
+                _ => continue,
+            };
+            if let Some(m) = t.mesh.as_mut().filter(|m| m.blind || sides[side]) {
                 (m.old, self.old) = (true, true);
             }
         }
@@ -312,14 +334,14 @@ impl Far {
     }
     /// Finds which tiles leave out columns that they should show now, or show some that are there.
     fn border(&mut self, center: At, radius: i32, stream: &Stream) {
-        let from = [center.0, center.1].map(|c| c as f32 * 16.0 + 8.0);
         for (key, t) in &mut self.tiles {
             let Some(m) = &mut t.mesh else { continue };
-            if (m.hidden, m.seams) == (0, 0) && distance(*key, from) > (radius * 16) as f32 + 40.0 {
+            let near = Self::near(*key, center, radius);
+            if !near && !m.near {
                 continue;
             }
             let now = Self::hides(*key, center, radius, &self.whole);
-            if now != m.hidden || Self::seams(*key, center, radius) != m.seams {
+            if near != m.near || now != m.hidden || Self::seams(*key, center, radius) != m.seams {
                 // Whoever was there may have changed it.
                 for at in columns(*key).filter(|at| m.hidden & !now & bit(key.0, *at) != 0 && stream.column(at.0, at.1).is_some()) {
                     t.exact &= !bit(key.0, at);
@@ -327,6 +349,9 @@ impl Far {
                 (m.old, self.old) = (true, true);
             }
         }
+    }
+    fn near(key: Key, center: At, radius: i32) -> bool {
+        distance(key, [center.0, center.1].map(|c| c as f32 * 16.0 + 8.0)) < (radius * 16) as f32 + RIGHTED
     }
     /// Which columns along the edges of a tile are there block by block, or will be one step farther on.
     fn seams((level, x, z): Key, center: At, radius: i32) -> u32 {
@@ -446,8 +471,8 @@ impl Far {
             m.old = false;
         }
         self.meshing += 1;
-        let seams = Self::seams(key, self.order.0, self.order.1);
-        stream.mesh_far(Work { key, cells: t.cells.clone(), beside, columns, hidden, seams, blind });
+        let (seams, near) = (Self::seams(key, self.order.0, self.order.1), Self::near(key, self.order.0, self.order.1));
+        stream.mesh_far(Work { key, cells: t.cells.clone(), beside, columns, hidden, seams, near, blind });
     }
     /// Has a mesh drawn that was made, unless nobody wants it any more.
     fn take(&mut self, w: Worked, render: &mut Renderer) {
@@ -455,7 +480,13 @@ impl Far {
         self.stirred = true;
         let Some(t) = self.tiles.get_mut(&w.key) else { return };
         t.busy = false;
+        let mut changed = [false; 4];
         if let Some(cells) = w.cells {
+            for i in 0..SIDE {
+                for (side, at) in [i * SIDE, i, (SIDE - 1) * SIDE + i, i * SIDE + SIDE - 1].into_iter().enumerate() {
+                    changed[side] |= cells[at].top != t.cells[at].top;
+                }
+            }
             (t.cells, t.fresh) = (cells, true);
             t.exact |= w.exact;
         }
@@ -465,7 +496,10 @@ impl Far {
             // It may have changed again meanwhile.
             let old = t.mesh.is_some_and(|m| m.old) || Self::hides(w.key, self.order.0, self.order.1, &self.whole) != w.hidden || Self::seams(w.key, self.order.0, self.order.1) != w.seams;
             self.old |= old;
-            t.mesh = Some(Meshed { hidden: w.hidden, seams: w.seams, blind: w.blind, old });
+            t.mesh = Some(Meshed { hidden: w.hidden, seams: w.seams, near: w.near, blind: w.blind, old });
+        }
+        if changed != [false; 4] {
+            self.touch(w.key, changed);
         }
     }
     /// Lets go of tiles that nobody wants, and has new ones written now and then.

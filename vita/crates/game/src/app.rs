@@ -215,6 +215,8 @@ pub struct App {
     /// Seconds since the last save began and since it was done, while there is a sign of it on the screen.
     pub sign: Option<(f32, Option<f32>)>,
     since_weighed: f32,
+    /// The most that was in use, and the least the GPU had left, when that was last noted, in MB.
+    noted: (usize, usize),
     /// Seconds this frame's ticks took.
     pub ticking: f32,
     /// Whether an explosion opens its hole at once.
@@ -467,6 +469,7 @@ impl App {
             autosave: 10,
             sign: None,
             since_weighed: 0.0,
+            noted: (0, usize::MAX),
             ticking: 0.0,
             meter: Meter::default(),
             bench: None,
@@ -540,7 +543,7 @@ impl App {
     }
     #[cfg(not(target_os = "vita"))]
     pub fn far_stat(&self) -> String {
-        format!("{}, {} quads", self.far.stat(), self.render.far_weight())
+        format!("{}, {} quads, {} made", self.far.stat(), self.render.far_weight(), self.stream.far_made().0)
     }
 
     /// One frame, `dt` seconds after the last; `cpu` is what the last one took to prepare.
@@ -607,6 +610,12 @@ impl App {
         if self.since_weighed > WEIGH_EVERY {
             self.since_weighed = 0.0;
             let used = platform::memory();
+            let (room, all) = platform::room();
+            let (heap, left) = (used / 1_000_000, room / 1_000_000);
+            if heap >= self.noted.0 + 10 || left + 10 <= self.noted.1 {
+                self.noted = (heap.max(self.noted.0), left.min(self.noted.1));
+                platform::log(&format!("memory: {heap} MB in use; the GPU has {left} of {} MB left, {} faces of far land", all / 1_000_000, self.render.far_weight()));
+            }
             let tight = used > if self.stream.tight { ROOMY } else { TIGHT };
             if tight != self.stream.tight {
                 platform::log(&format!("{} MB in use: {}", used / 1_000_000, if tight { "no more land beyond the view" } else { "room again" }));
@@ -1649,7 +1658,7 @@ impl App {
             made: Default::default(),
             start,
             frames: Vec::new(),
-            csv: "scene,frame_ms,cpu_ms,tick_ms,sections,draws,quads,land_ms,things_ms,drawing_ms,second_half\n".into(),
+            csv: "scene,frame_ms,cpu_ms,tick_ms,sections,draws,quads,land_ms,things_ms,drawing_ms,second_half,far\n".into(),
             before,
         });
     }
@@ -1898,7 +1907,7 @@ impl App {
         let mut frames: Vec<f32> = b.frames.iter().map(|f| f.whole * 1000.0).collect();
         for f in &b.frames {
             let ms = [f.land, f.things, f.drawing].map(|t| t * 1000.0);
-            b.csv += &format!("{},{:.2},{:.2},{:.2},{},{},{},{:.2},{:.2},{:.2},{}\n", b.scene, f.whole * 1000.0, f.cpu * 1000.0, f.ticks * 1000.0, f.stats.sections, f.stats.draws, f.stats.quads, ms[0], ms[1], ms[2], f.late as u8);
+            b.csv += &format!("{},{:.2},{:.2},{:.2},{},{},{},{:.2},{:.2},{:.2},{},{}\n", b.scene, f.whole * 1000.0, f.cpu * 1000.0, f.ticks * 1000.0, f.stats.sections, f.stats.draws, f.stats.quads, ms[0], ms[1], ms[2], f.late as u8, f.stats.far);
         }
         frames.sort_by(f32::total_cmp);
         let n = b.frames.len().max(1) as f32;

@@ -178,8 +178,8 @@ struct HudVertex {
 
 pub struct Renderer {
     passes: [Terrain; 3],
-    /// The same without textures.
-    plain: Terrain,
+    /// The same without textures. The game goes on without far land if there is none.
+    plain: Option<Terrain>,
     hud: Program,
     models: Program,
     models_at: [i32; 3],
@@ -326,7 +326,7 @@ impl Renderer {
             Ok(Terrain { viewproj: program.uniform(c"viewproj"), origin: program.uniform(c"origin"), fog: program.uniform(c"fog"), sky: program.uniform(c"sky"), bright: program.uniform(c"bright"), fog_color: program.uniform(c"fogColor"), program })
         };
         let passes = [terrain("terrain", "")?, terrain("plants", "#define CUTOUT\n")?, terrain("water", "#define WATER\n")?];
-        let plain = terrain("far land", "#define FAR\n")?;
+        let plain = terrain("far land", "#define FAR\n").map_err(|e| crate::platform::log(&format!("no far land: {e}"))).ok();
         let hud = Program::new("overlay", shader!("hud.vert"), shader!("hud.frag"), &[c"aPosition", c"aTexcoord", c"aColor"])?;
         let models = Program::new("models", shader!("models.vert"), shader!("models.frag"), &[c"aPosition", c"aTexcoord", c"aColor"])?;
         let models_at = [models.uniform(c"viewproj"), models.uniform(c"fog"), models.uniform(c"fogColor")];
@@ -509,6 +509,9 @@ impl Renderer {
                 self.ghosts(key);
             }
         }
+    }
+    pub fn sees_far(&self) -> bool {
+        self.plain.is_some()
     }
     /// Quads of far land on the GPU.
     pub fn far_weight(&self) -> usize {
@@ -727,16 +730,16 @@ impl Renderer {
                 glUniform1f(t.bright, s.bright);
                 glUniform3f(t.fog_color, color[0], color[1], color[2]);
             };
-            if !self.sights.is_empty() {
-                start(&self.plain);
+            if let Some(p) = self.plain.as_ref().filter(|_| !self.sights.is_empty()) {
+                start(p);
             }
             for k in &self.sights {
-                let Some(t) = self.far.get(k) else { continue };
+                let (Some(t), Some(plain)) = (self.far.get(k), &self.plain) else { continue };
                 let size = far::span(k.0);
                 let corner = [k.1 * size, k.2 * size];
                 let o = [origin(corner[0]), origin(0), origin(corner[1])];
                 let d: Vec3 = std::array::from_fn(|i| (o[i] - base[i]) as f32 - eye[i]);
-                glUniform3f(self.plain.origin, d[0], d[1], d[2]);
+                glUniform3f(plain.origin, d[0], d[1], d[2]);
                 glBindBuffer(ARRAY_BUFFER, t.buffer);
                 let p = |o: usize| o as *const c_void;
                 glVertexAttribPointer(0, 3, SHORT, 0, 16, p(0));

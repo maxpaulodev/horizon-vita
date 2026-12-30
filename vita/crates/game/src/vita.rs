@@ -47,6 +47,9 @@ unsafe extern "C" {
     fn vglSwapBuffers(dialog: u8);
     fn eglSwapInterval(display: *const c_char, interval: c_int) -> u8;
     fn shark_init(path: *const c_char) -> c_int;
+    fn sceAppMgrLoadExec(path: *const c_char, argv: *const *const c_char, options: *const std::ffi::c_void) -> c_int;
+    fn vglMemFree(kind: c_int) -> usize;
+    fn vglMemTotal(kind: c_int) -> usize;
 }
 
 pub fn log(text: &str) {
@@ -136,6 +139,11 @@ pub fn pin_worker(i: usize) {
 }
 /// The card is as slow as it is.
 pub fn card(_: f32, _: usize) {}
+/// Bytes vitaGL still has for faces and pictures, and how many there are in all.
+pub fn room() -> (usize, usize) {
+    const ALL: c_int = 5;
+    unsafe { (vglMemFree(ALL), vglMemTotal(ALL)) }
+}
 /// Bytes of the heap that are in use.
 pub fn memory() -> usize {
     // newlib's `struct mallinfo`: ten sizes, the eighth being what was given out.

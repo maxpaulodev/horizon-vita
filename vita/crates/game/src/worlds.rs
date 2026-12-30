@@ -169,7 +169,7 @@ impl Worlds {
         let (from, to) = (self.folder(&w.id), self.folder(&format!("{}{GONE}", w.id)));
         if from.exists() {
             std::fs::rename(from, &to)?;
-            std::thread::Builder::new().name("delete".into()).stack_size(64 << 10).spawn(move || empty(&to))?;
+            std::thread::Builder::new().name("delete".into()).stack_size(256 << 10).spawn(move || empty(&to))?;
         }
         Ok(())
     }

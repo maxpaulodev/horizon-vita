@@ -411,6 +411,11 @@ impl Stream {
     pub fn begin(&mut self) -> Result<Option<[i32; 2]>, String> {
         self.making.as_mut().ok_or("the folder land is needed for that")?.begin()
     }
+    /// Tiles of far land made, and the seconds that took.
+    #[cfg(not(target_os = "vita"))]
+    pub fn far_made(&self) -> (usize, f32) {
+        self.making.as_ref().map_or((0, 0.0), |m| m.far_made)
+    }
     pub fn joined(&self) -> bool {
         self.joined
     }

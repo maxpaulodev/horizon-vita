@@ -280,6 +280,9 @@ impl Making {
                 Done::Far(key, cells) => {
                     self.far_way -= 1;
                     self.far_made = (self.far_made.0 + 1, self.far_made.1 + seconds);
+                    if self.far_made.0.is_multiple_of(25) {
+                        crate::platform::log(&format!("far land: {} tiles, {:.0} ms each", self.far_made.0, self.far_made.1 * 1000.0 / self.far_made.0 as f32));
+                    }
                     self.far.push((key, cells));
                     continue;
                 }

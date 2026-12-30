@@ -220,6 +220,9 @@ const LIGHT: i16 = 120 * 128;
 /// All of it lies this much lower, in 1/32 block: as far as water does below a block's top, so that the two kinds of it
 /// meet.
 const LOWER: i16 = 4;
+/// Faces that look up reach this much over each other, in 1/32 block: where three meet along one's edge, dots of what is
+/// behind would shine through otherwise.
+const LAP: i16 = 2;
 /// How far a face goes down where nobody knows what is beside it, and how far where real blocks
 /// take over, which may be lower there than anything seen from afar.
 const SKIRT: i16 = 8;
@@ -307,7 +310,11 @@ pub fn mesh((level, tx, tz): Key, cells: &[Cell], hidden: u64, around: &[[i16; S
                 taken[(z * n + x) as usize..(z * n + along) as usize].fill(true);
             }
             let y = me.top as i32;
+            let from = out.vertices.len();
             push(&mut out, [[x, y, z], [x, y, down], [along, y, down], [along, y, z]], me.high, 1.0);
+            for (v, (dx, dz)) in out.vertices[from..].iter_mut().zip([(-1, -1), (-1, 1), (1, 1), (1, -1)]) {
+                (v.pos[0], v.pos[2]) = (v.pos[0] + dx * LAP, v.pos[2] + dz * LAP);
+            }
         }
     }
     out.starts[3] = out.vertices.len() as u32 / 4;
@@ -345,7 +352,8 @@ mod tests {
             let p = |i: usize| -> [f32; 3] { std::array::from_fn(|k| (v[i].pos[k] + if k == 1 { LOWER } else { 0 }) as f32 / 32.0 + 256.0) };
             let (a, b): ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| p(1)[k] - p(0)[k]), std::array::from_fn(|k| p(2)[k] - p(0)[k]));
             let look = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]].map(|v| if v == 0.0 { 0 } else { v.signum() as i32 });
-            (std::array::from_fn(|k| (0..4).map(|i| p(i)[k]).fold(f32::MAX, f32::min)), std::array::from_fn(|k| (0..4).map(|i| p(i)[k]).fold(f32::MIN, f32::max)), look)
+            let lap = |k: usize| if group == 2 && k != 1 { LAP as f32 / 32.0 } else { 0.0 };
+            (std::array::from_fn(|k| (0..4).map(|i| p(i)[k]).fold(f32::MAX, f32::min) + lap(k)), std::array::from_fn(|k| (0..4).map(|i| p(i)[k]).fold(f32::MIN, f32::max) - lap(k)), look)
         }).collect()
     }
 
