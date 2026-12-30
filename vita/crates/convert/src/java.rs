@@ -286,7 +286,8 @@ impl Blocks {
             if let Some(c) = tint {
                 t.iter_mut().for_each(|p| (0..3).for_each(|i| p[i] = (p[i] as u32 * c[i] as u32 / 255) as u8));
             }
-            if path.ends_with("leaves") { fast_leaves(t) } else { t }
+            // Those of bamboo are sprigs, not a block of foliage.
+            if path.ends_with("leaves") && !path.contains("bamboo") { fast_leaves(t) } else { t }
         });
         if self.atlas.tiles.len() > known
             && let Some((mut frames, steps, blend)) = pictures(jar, sprite)

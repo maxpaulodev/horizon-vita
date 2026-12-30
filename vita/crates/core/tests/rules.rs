@@ -61,6 +61,17 @@ fn things_fall_with_what_held_them() {
     assert!(s.sim.drops.len() >= 3, "{names:?}");
 }
 #[test]
+fn water_washes_snow_away_and_a_shovel_makes_snowballs_of_it() {
+    let mut s = scene!();
+    (1..4).for_each(|x| s.put([x, 64, 4], "snow[layers=1]"));
+    let snow = s.land.block(3, 64, 4).unwrap();
+    s.put([0, 64, 4], "water[level=0]");
+    s.wait(40);
+    assert!(s.at([2, 64, 4]).starts_with("water"), "{}", s.at([2, 64, 4]));
+    assert!(s.sim.drops.is_empty(), "{:?}", s.sim.drops);
+    assert_eq!(dig(&mut s, snow, "iron_shovel").0, [("snowball".to_string(), 1)]);
+}
+#[test]
 fn a_piston_pushes_and_a_sticky_one_pulls_back() {
     let mut s = scene!();
     s.put([4, 64, 4], "sticky_piston[facing=east,extended=false]");

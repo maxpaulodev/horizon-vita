@@ -680,6 +680,10 @@ impl Sim {
     fn spoils(&mut self, blocks: &Blocks, id: u16, p: [i32; 3], blast: Option<f32>) {
         let tool = if self.by_hand || !self.ruled() { self.inventory.hand() } else { Stack::default() };
         let info = blocks.get(id);
+        // Its table asks for somebody who breaks it: washed away it leaves nothing.
+        if info.block == "snow" && self.ruled() && !self.by_hand && blast.is_none() {
+            return;
+        }
         match blocks.loot(id, tool, blast, &mut self.random) {
             Some(list) => {
                 // The sherds of a smashed pot come from the pot, not from its table.

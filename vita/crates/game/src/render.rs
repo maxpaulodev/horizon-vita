@@ -4,7 +4,7 @@ use crate::stream::{At, Map};
 use horizon_vita_core::cull::{Culler, Frustum, Open};
 use horizon_vita_core::format::{CELL, FRAME, GUTTER, Header, Moving as Strip};
 use horizon_vita_core::math::{self, Vec3};
-use horizon_vita_core::mesh::{CUTOUT_GROUP, GROUPS, Links, MAX_QUADS, Mesh, PLANT_GROUP, TRANSLUCENT_GROUP, Vertex, origin};
+use horizon_vita_core::mesh::{CLEAR_GROUP, CUTOUT_GROUP, GROUPS, LIQUID_GROUP, Links, MAX_QUADS, Mesh, PLANT_GROUP, SHEET_GROUP, Vertex, origin};
 use horizon_vita_core::art::Picture;
 use horizon_vita_core::models::{self, Vertex as Corner};
 use horizon_vita_core::{art, font};
@@ -630,9 +630,9 @@ impl Renderer {
                     let Some(Some(sec)) = self.columns.get(&(v.x, v.z)).map(|c| &c.sections[(v.y - lo) as usize]) else { continue };
                     let middle = horizon_vita_core::cull::corner([v.x, v.y, v.z], whole).map(|c| c + 8.0);
                     let far = math::dot(middle, middle);
-                    let (from, g) = match &sec.near {
-                        Some((b, g)) if far <= JOINED * JOINED => (*b, g),
-                        _ => (sec.buffer, &sec.far),
+                    let (from, g, afar) = match &sec.near {
+                        Some((b, g)) if far <= JOINED * JOINED => (*b, g, false),
+                        _ => (sec.buffer, &sec.far, true),
                     };
                     if far < STIRS * STIRS {
                         self.stirring |= sec.moves;
@@ -644,9 +644,9 @@ impl Renderer {
                             // the GPU from knowing early what is seen.
                             // Beyond that the haze has begun to take it anyway.
                             let small = middle[1] < -28.0 && far > 72.0 * 72.0 || far > s.plants * s.plants;
-                            (g[if small { CUTOUT_GROUP } else { PLANT_GROUP }], g[TRANSLUCENT_GROUP])
+                            (g[if small { SHEET_GROUP } else { PLANT_GROUP }], g[LIQUID_GROUP])
                         }
-                        _ => (g[TRANSLUCENT_GROUP], g[GROUPS]),
+                        _ => (g[LIQUID_GROUP], g[GROUPS]),
                     };
                     if a == b {
                         continue;
@@ -673,8 +673,29 @@ impl Renderer {
                             stats.by[pass] += b - a;
                         }
                     };
-                    if pass > 0 {
-                        run(a, b);
+                    if pass == 2 {
+                        // What lies nearer to the eye comes last: ice lies on water.
+                        for clear in [s.under_water, !s.under_water] {
+                            if !clear {
+                                run(g[LIQUID_GROUP], g[CLEAR_GROUP]);
+                            } else if g[CLEAR_GROUP] < g[GROUPS] {
+                                glEnable(CULL_FACE);
+                                run(g[CLEAR_GROUP], g[GROUPS]);
+                                glDisable(CULL_FACE);
+                            }
+                        }
+                        continue;
+                    }
+                    if pass == 1 {
+                        // From afar there is one side of what has two.
+                        if afar && a < g[CUTOUT_GROUP] {
+                            glDisable(CULL_FACE);
+                            run(a, g[CUTOUT_GROUP]);
+                            glEnable(CULL_FACE);
+                            run(g[CUTOUT_GROUP], b);
+                        } else {
+                            run(a, b);
+                        }
                         continue;
                     }
                     // Neighbouring groups that face the camera go in one draw.
