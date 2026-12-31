@@ -196,7 +196,7 @@ impl Maker {
         let land = self.land.clone();
         let grown = land.grown.get_or_init(|| Grown::new(&land));
         let floor = MIN_SECTION * 16;
-        let grid = self.worker.lod_grid(x0, z0, w, SIDE, true).map_err(|e| e.to_string())?;
+        let grid = self.worker.lod_grid_soon(x0, z0, w, SIDE).map_err(|e| e.to_string())?;
         Ok(grid.into_iter().enumerate().map(|(i, (sample, spans))| {
             let Some(s) = sample else { return Cell { top: floor as i16, foot: floor as i16, ..Default::default() } };
             let (x, z) = (x0 + i as i32 % n * w, z0 + i as i32 / n * w);

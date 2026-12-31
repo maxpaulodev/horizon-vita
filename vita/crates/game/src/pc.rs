@@ -246,6 +246,7 @@ fn pad(name: &str) -> Pad {
             "select" => p.select = true,
             "walk" => p.walk = [0.0, -1.0],
             "lookdown" => p.look = [0.0, 0.5],
+            "turn" => p.look = [0.6, 0.0],
             "wait" => {}
             _ => panic!("no button called {n}"),
         }
@@ -580,6 +581,8 @@ pub fn run() {
         return;
     }
     let mut most_bare = 0;
+    // `--watch`: how far one sees while playing, by the second, and what was lost to far land.
+    let mut seen = Vec::new();
     let mut last = Pad::default();
     for press in text("--press").iter().flat_map(|p| p.split(',')) {
         let (name, seconds) = press.split_once(':').unwrap_or((press, "0.05"));
@@ -587,6 +590,9 @@ pub fn run() {
         app.render.bare = has("--holes");
         for i in 0..(seconds.parse::<f32>().expect("seconds") * 60.0).ceil() as usize {
             frame(&mut app, &p);
+            if has("--watch") {
+                seen.push(app.far_watch().0);
+            }
             if app.render.bare {
                 // At rest there is no excuse.
                 if name == "wait" && i == 150 {
@@ -599,7 +605,13 @@ pub fn run() {
             }
         }
         // With `--down` the picture is taken while the last buttons are.
-        if !has("--down") {
+        if has("--watch") {
+        let near: Vec<String> = seen.chunks(60).map(|c| format!("{:.0}", c.iter().fold(f32::MAX, |a, b| a.min(*b)))).collect();
+        let drawn_in: f32 = seen.windows(2).map(|w| (w[0] - w[1]).max(0.0)).sum();
+        println!("haze by the second: {}", near.join(" "));
+        println!("haze came nearer by {drawn_in:.0} blocks in all; real land lost {} times", app.far_watch().1);
+    }
+    if !has("--down") {
             frame(&mut app, &Pad::default());
         }
         last = p;

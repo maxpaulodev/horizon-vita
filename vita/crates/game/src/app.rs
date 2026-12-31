@@ -541,6 +541,11 @@ impl App {
     pub fn far_settled(&self) -> bool {
         self.far.settled()
     }
+    /// How far one sees now, in blocks, and how often real land was lost to far land.
+    #[cfg(not(target_os = "vita"))]
+    pub fn far_watch(&self) -> (f32, usize) {
+        (self.far.reach().unwrap_or(0.0), self.far.lost)
+    }
     #[cfg(not(target_os = "vita"))]
     pub fn far_stat(&self) -> String {
         format!("{}, {} quads, {} made", self.far.stat(), self.render.far_weight(), self.stream.far_made().0)
@@ -565,7 +570,7 @@ impl App {
         self.echoes.extend(news.echo);
         news.regraded.into_iter().for_each(|(at, m)| self.render.regrade(at, m));
         news.coarser.into_iter().for_each(|at| self.render.coarsen(at));
-        self.far.update(self.center(), self.radius, self.afar, &mut self.stream, &mut self.render, dt, !self.ready);
+        self.far.update(self.sim.player.pos, self.radius, self.afar, &mut self.stream, &mut self.render, dt, !self.ready);
         let land = begin.elapsed().as_secs_f32();
         if !self.ready {
             return self.loading();

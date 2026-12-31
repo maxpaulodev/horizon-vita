@@ -74,6 +74,8 @@ struct Meshed {
     held: u64,
     /// Far land is still drawn in its place.
     ghost: bool,
+    /// All of its faces were here once. New ones that come later take the place of old ones, not of far land.
+    whole: bool,
 }
 /// A tile of far land.
 struct Afar {
@@ -398,7 +400,7 @@ impl Renderer {
         self.forget(at);
         let links = meshes.iter().map(|m| m.links).collect();
         let bits = |f: fn(&Mesh) -> bool| meshes.iter().enumerate().fold(0, |b, (i, m)| b | (f(m) as u64) << i);
-        self.columns.insert(at, Meshed { sections: meshes.iter().map(|_| None).collect(), links, dark: bits(|m| m.dark), held: bits(|m| m.held), ghost: self.covers(at) });
+        self.columns.insert(at, Meshed { sections: meshes.iter().map(|_| None).collect(), links, dark: bits(|m| m.dark), held: bits(|m| m.held), ghost: self.covers(at), whole: false });
         (self.scouted.1, self.arrived) = (true, true);
         self.uploads.extend(meshes.into_iter().enumerate().filter(|(_, m)| !m.vertices.is_empty()).map(|(i, m)| (at, i, m)));
     }
@@ -438,6 +440,7 @@ impl Renderer {
     /// Puts sections meshed anew in the place of the old, at once: these are changes the player waits for.
     pub fn patch(&mut self, at: At, sections: Vec<(usize, Mesh)>) {
         let Some(c) = self.columns.get_mut(&at) else { return };
+        self.arrived |= !c.whole;
         for (i, mesh) in sections {
             self.uploads.retain(|u| (u.0, u.1) != (at, i));
             c.links[i] = mesh.links;
@@ -461,10 +464,13 @@ impl Renderer {
             }
         }
     }
-    /// The columns whose faces are all here.
-    pub fn whole(&self) -> Set {
+    /// The columns whose faces are here, or were already when they were last changed.
+    pub fn whole(&mut self) -> Set {
         let coming: Set = self.uploads.iter().map(|u| u.0).collect();
-        self.columns.keys().filter(|at| !coming.contains(at)).copied().collect()
+        self.columns.iter_mut().filter_map(|(at, c)| {
+            c.whole |= !coming.contains(at);
+            c.whole.then_some(*at)
+        }).collect()
     }
     /// Whether far land is drawn where a column is.
     fn covers(&self, at: At) -> bool {

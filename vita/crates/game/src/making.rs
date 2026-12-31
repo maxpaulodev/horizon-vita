@@ -133,8 +133,9 @@ pub struct Making {
 const THREADS: usize = 3;
 /// One for each thread to work on and one to go on with.
 const IN_FLIGHT: usize = 2 * THREADS;
-/// Every so many steps towards real land there is one tile of far land, if any is asked for.
-const FAR_EVERY: usize = 10;
+/// Every so many steps towards real land there is one tile of far land, if any is asked for: that is sixteen columns for
+/// less time than a single real one takes, and there is something to be seen where these are late.
+const FAR_EVERY: usize = 4;
 /// Columns that are worked towards at once.
 const AHEAD: usize = 12;
 /// After so many columns it is time to let go of what they were made from.
@@ -458,6 +459,7 @@ fn work(queue: &Queue, send: &Sender<(Done, f32)>, mut maker: Maker, optics: &[(
             }
             Job::Light(nine) => Done::Light(finisher.finish(std::array::from_fn(|i| &*nine[i]), optics)),
         };
+        crate::stream::drag_by("SLOW_LAND", begin);
         if send.send((done, begin.elapsed().as_secs_f32())).is_err() {
             return;
         }

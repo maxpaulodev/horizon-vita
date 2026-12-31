@@ -993,14 +993,17 @@ impl Land for Stream {
 }
 
 /// As slow as the console is, for trying things out on a PC: how many times the work takes there.
-#[cfg(not(target_os = "vita"))]
 fn drag(begin: Instant) {
-    if let Some(slow) = std::env::var("SLOW").ok().and_then(|s| s.parse::<f32>().ok()) {
+    drag_by("SLOW", begin);
+}
+#[cfg(not(target_os = "vita"))]
+pub fn drag_by(how: &str, begin: Instant) {
+    if let Some(slow) = std::env::var(how).ok().and_then(|s| s.parse::<f32>().ok()) {
         std::thread::sleep(begin.elapsed().mul_f32(slow - 1.0));
     }
 }
 #[cfg(target_os = "vita")]
-fn drag(_: Instant) {}
+pub fn drag_by(_: &str, _: Instant) {}
 
 /// Meshes, nothing else, so that a change never waits for the card.
 fn work(shared: &Shared, send: &Sender<Done>) {

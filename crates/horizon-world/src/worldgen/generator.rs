@@ -2611,6 +2611,7 @@ trait SeededPipeline: Send + Sync {
         width: i32,
         side: usize,
         approximate: bool,
+        lattice: i32,
     ) -> Result<Vec<LodColumn>, GeneratorError>;
     fn structure_starts(
         &self,
@@ -3240,6 +3241,7 @@ where
         width: i32,
         side: usize,
         approximate: bool,
+        lattice: i32,
     ) -> Result<Vec<LodColumn>, GeneratorError> {
         if width <= 0 || side == 0 || side > 64 {
             return Err(resource("far sample dimensions"));
@@ -3266,7 +3268,7 @@ where
             SamplerContext::sparse()
         };
         let (min, height) = (self.settings.noise_min_y, self.settings.noise_height);
-        let step_xz = width.max(4);
+        let step_xz = width.max(lattice);
         let ox = x.div_euclid(4) * 4;
         let oz = z.div_euclid(4) * 4;
         let nx = ((x - ox + (side as i32 - 1) * width + step_xz - 1) / step_xz) + 1;
@@ -3389,7 +3391,8 @@ where
             .collect();
         // The lattice layers to sample on their own, if any.
         let steep = |wx: i32, wz: i32| -> Option<(usize, usize)> {
-            if (wx - ox) % step_xz == 0 && (wz - oz) % step_xz == 0 {
+            // A wider lattice is asked for by who would rather have it soon than right.
+            if lattice > 4 || (wx - ox) % step_xz == 0 && (wz - oz) % step_xz == 0 {
                 return None;
             }
             let ix = ((wx - ox) / step_xz) as usize;
@@ -4227,7 +4230,20 @@ impl GeneratorWorker {
         approximate: bool,
     ) -> Result<Vec<LodColumn>, GeneratorError> {
         self.pipeline
-            .lod_grid(&mut self.state, x, z, width, side, approximate)
+            .lod_grid(&mut self.state, x, z, width, side, approximate, 4)
+    }
+    /// The same on a lattice of eight blocks whatever the width, and without
+    /// looking closer at cliffs: a third of the time at a width of four, for
+    /// heights that are half a block off on average.
+    pub fn lod_grid_soon(
+        &mut self,
+        x: i32,
+        z: i32,
+        width: i32,
+        side: usize,
+    ) -> Result<Vec<LodColumn>, GeneratorError> {
+        self.pipeline
+            .lod_grid(&mut self.state, x, z, width, side, true, 8)
     }
     pub fn noise_biomes(&mut self, quarts: &[[i32; 3]]) -> Vec<Option<String>> {
         self.pipeline.noise_biomes(&mut self.state, quarts)

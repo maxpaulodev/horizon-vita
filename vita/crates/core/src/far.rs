@@ -225,7 +225,7 @@ const LOWER: i16 = 4;
 const LAP: i16 = 2;
 /// How far a face goes down where nobody knows what is beside it, and how far where real blocks
 /// take over, which may be lower there than anything seen from afar.
-const SKIRT: i16 = 8;
+const SKIRT: i16 = 12;
 const DEEP: i16 = 96;
 /// Unknown; and where the land is there block by block.
 pub const NOWHERE: i16 = i16::MIN;
@@ -254,16 +254,21 @@ pub fn mesh((level, tx, tz): Key, cells: &[Cell], hidden: u64, around: &[[i16; S
         let (step, shade) = [((-1, 0), 0.6), ((0, -1), 0.8), ((0, 1), 0.8), ((1, 0), 0.6)][dir];
         for row in 0..n {
             // What still goes on, of the upper part and of the lower: since where, from which height to which, its colour.
-            let mut open: [Option<(i32, i16, i16, [u8; 3])>; 2] = [None; 2];
+            // And whether it only waits below for what may change beside it, where not a dot of it is to shine through.
+            let mut open: [Option<(i32, i16, i16, [u8; 3], bool)>; 2] = [None; 2];
             for i in 0..=n {
                 let mut parts = [None; 2];
                 let (x, z) = if step.0 != 0 { (row, i) } else { (i, row) };
                 if i < n && !gone(x, z) {
                     let (c, (bx, bz)) = (cell(x, z), (x + step.0, z + step.1));
+                    let mut sunk = false;
                     let beside = if bx < 0 || bz < 0 || bx >= n || bz >= n {
                         let h = around[dir][i as usize];
                         match h {
-                            NOWHERE => c.top - SKIRT,
+                            NOWHERE => {
+                                sunk = true;
+                                c.top - SKIRT
+                            }
                             REAL => c.top - DEEP,
                             h => h,
                         }
@@ -273,11 +278,11 @@ pub fn mesh((level, tx, tz): Key, cells: &[Cell], hidden: u64, around: &[[i16; S
                         cell(bx, bz).top
                     };
                     let middle = c.foot.clamp(beside.min(c.top), c.top);
-                    parts = [(middle < c.top).then_some((middle, c.top, c.side)), (beside < middle).then_some((beside, middle, c.rock))];
+                    parts = [(middle < c.top).then_some((middle, c.top, c.side, sunk)), (beside < middle).then_some((beside, middle, c.rock, sunk && middle == c.top))];
                 }
                 for (open, part) in open.iter_mut().zip(parts) {
-                    if let Some((from, lo, hi, color)) = *open {
-                        if part == Some((lo, hi, color)) {
+                    if let Some((from, lo, hi, color, sunk)) = *open {
+                        if part == Some((lo, hi, color, sunk)) {
                             continue;
                         }
                         let (lo, hi) = (lo as i32, hi as i32);
@@ -286,8 +291,12 @@ pub fn mesh((level, tx, tz): Key, cells: &[Cell], hidden: u64, around: &[[i16; S
                         let at = |along: i32, y: i32| if step.0 != 0 { [plane, y, along] } else { [along, y, plane] };
                         let (a, b) = if matches!(dir, 0 | 2) { (from, i) } else { (i, from) };
                         push(out, [at(a, hi), at(a, lo), at(b, lo), at(b, hi)], color, shade);
+                        if sunk {
+                            let first = out.vertices.len() - 4;
+                            [0, 3].iter().for_each(|i| out.vertices[first + i].pos[1] -= LAP);
+                        }
                     }
-                    *open = part.map(|(lo, hi, color)| (i, lo, hi, color));
+                    *open = part.map(|(lo, hi, color, sunk)| (i, lo, hi, color, sunk));
                 }
             }
         }

@@ -22,8 +22,11 @@ const WIDE: u8 = 2;
 const PARTED: f32 = 256.0;
 /// So much nearer than it came a tile has to be to be parted again.
 const SLACK: f32 = 40.0;
-/// Tiles are made ready so far beyond what is seen.
-const AHEAD: f32 = 40.0;
+/// Tiles are made ready so far beyond what is seen: what is not there when it comes into sight is missed.
+const AHEAD: f32 = 72.0;
+/// So far into the next column one has to go before all of this moves on, or walking along an edge would have the same
+/// columns change back and forth.
+const STICKS: f64 = 3.0;
 /// Asked for at a time from the card, and given to be meshed.
 const READS: usize = 4;
 const MESHES: usize = 2;
@@ -32,7 +35,7 @@ const BATCH: usize = 24;
 /// Blocks a guess may be too high by, and how far from real land such are put right.
 const TREE: i16 = 12;
 const RIGHTED: f32 = 112.0;
-/// Blocks a second the haze draws back when there is more to be seen.
+/// Blocks a second the haze draws back when far land is new. It does not come nearer again.
 const OPENS: f32 = 60.0;
 
 enum State {
@@ -125,6 +128,8 @@ pub struct Far {
     lack: f32,
     /// How far one sees now, in blocks.
     reach: f32,
+    /// How often a column near by was there block by block and then only as far land again: never, if all is well.
+    pub lost: usize,
 }
 
 /// Blocks from a point to a tile.
@@ -190,7 +195,7 @@ pub fn work(mut w: Work, models: &Models, looks: &Looks, floor: i32) -> Worked {
             if beside != NOWHERE && w.near {
                 // Trees that were only guessed at may be gone there in the next frame.
                 let own = w.cells[[i * SIDE, i, (SIDE - 1) * SIDE + i, i * SIDE + SIDE - 1][side]];
-                return beside.min(own.top - TREE);
+                return if beside < own.top { beside.min(own.top - TREE) } else { NOWHERE };
             }
             beside
         })
@@ -201,7 +206,7 @@ pub fn work(mut w: Work, models: &Models, looks: &Looks, floor: i32) -> Worked {
 
 impl Far {
     pub fn new(floor: i32) -> Self {
-        Self { floor, tiles: Tiles::default(), wanted: Vec::new(), squares: Map::default(), shown: Map::default(), order: ((0, 0), 0, 0), whole: Set::default(), stirred: true, hungry: false, old: false, reading: 0, meshing: 0, lack: 0.0, reach: 0.0 }
+        Self { floor, tiles: Tiles::default(), wanted: Vec::new(), squares: Map::default(), shown: Map::default(), order: ((0, 0), 0, 0), whole: Set::default(), stirred: true, hungry: false, old: false, reading: 0, meshing: 0, lack: 0.0, reach: 0.0, lost: 0 }
     }
     /// How far one sees, if that is farther than the real land goes.
     pub fn reach(&self) -> Option<f32> {
@@ -210,7 +215,7 @@ impl Far {
     /// Whether all that should be seen is.
     #[cfg(not(target_os = "vita"))]
     pub fn settled(&self) -> bool {
-        self.order.2 <= self.order.1 || !self.stirred && self.reach >= (self.order.2 * 16) as f32 && !self.old && self.meshing == 0
+        self.order.2 <= self.order.1 || !self.stirred && self.reach.min(self.lack) >= (self.order.2 * 16) as f32 && !self.old && self.meshing == 0
     }
     #[cfg(not(target_os = "vita"))]
     pub fn stat(&self) -> String {
@@ -251,7 +256,7 @@ impl Far {
 
     /// Brings all of it up to date, a little in each frame. `chunks`: how far to see. While the game is `loading` the
     /// card and the makers have better things to do.
-    pub fn update(&mut self, center: At, radius: i32, chunks: i32, stream: &mut Stream, render: &mut Renderer, dt: f32, loading: bool) {
+    pub fn update(&mut self, [x, _, z]: [f64; 3], radius: i32, chunks: i32, stream: &mut Stream, render: &mut Renderer, dt: f32, loading: bool) {
         let chunks = if stream.makes() && render.sees_far() { chunks } else { 0 };
         for (key, news) in stream.take_far() {
             match news {
@@ -259,6 +264,9 @@ impl Far {
                 news => self.arrive(key, news),
             }
         }
+        let off = |c: i32, v: f64| (v - (c * 16 + 8) as f64).abs() > 8.0 + STICKS;
+        let center = self.order.0;
+        let center = if off(center.0, x) || off(center.1, z) { ((x / 16.0).floor() as i32, (z / 16.0).floor() as i32) } else { center };
         let moved = self.order != (center, radius, chunks);
         if moved {
             self.order = (center, radius, chunks);
@@ -274,12 +282,12 @@ impl Far {
             self.whole = render.whole();
             self.border(center, radius, stream);
         }
-        let target = self.lack.min((chunks * 16) as f32).max((radius * 16) as f32);
-        // The haze comes at once and goes slowly.
-        self.reach = if loading { target } else { (self.reach + OPENS * dt).min(target) };
-        if loading {
-            return;
+        let (least, most) = ((radius * 16) as f32, (chunks.max(radius) * 16) as f32);
+        if loading || chunks <= radius {
+            self.reach = least;
+            return self.clear(stream, render);
         }
+        self.reach = (self.reach + OPENS * dt).clamp(least, most);
         if self.stirred || self.hungry && stream.far_room() {
             self.stirred = false;
             self.fetch(stream);
@@ -291,6 +299,13 @@ impl Far {
         }
     }
 
+    /// Without far land there is only what was drawn to be let go.
+    fn clear(&mut self, stream: &mut Stream, render: &mut Renderer) {
+        if self.wanted.is_empty() && std::mem::take(&mut self.stirred) {
+            self.show(stream, render);
+            self.leave(stream);
+        }
+    }
     fn arrive(&mut self, key: Key, news: Afar) {
         self.stirred = true;
         self.reading -= matches!(news, Afar::Kept(..) | Afar::Absent) as usize;
@@ -418,9 +433,10 @@ impl Far {
                 return !want.is_empty();
             }
             let gone: Vec<Key> = shown.iter().filter(|k| !want.contains(k)).copied().collect();
-            // Where others are drawn still, the new ones wait for each other.
             let come: Vec<Key> = want.iter().filter(|k| !shown.contains(k) && ready(k)).copied().collect();
-            if gone.is_empty() || want.iter().all(ready) {
+            // One of the other size stays until all that take its place are ready; what is only out of reach goes.
+            let parted = gone.iter().any(|g| want.iter().any(|w| w.0 != g.0));
+            if !parted || want.iter().all(ready) {
                 if !gone.is_empty() || !come.is_empty() {
                     render.far_swap(&gone, &come);
                 }
@@ -435,7 +451,9 @@ impl Far {
             }
             !want.is_empty() || !shown.is_empty()
         });
-        self.lack = self.wanted.iter().find(|w| tiles.get(&w.0).is_none_or(|t| !t.drawn)).map_or(f32::MAX, |w| w.1);
+        // Where a tile of another size is drawn still there is something to be seen.
+        let covered = |k: &Key| self.shown.get(&root(*k)).is_some_and(|s| s.iter().any(|s| s.0 != k.0));
+        self.lack = self.wanted.iter().find(|w| tiles.get(&w.0).is_none_or(|t| !t.drawn) && !covered(&w.0)).map_or(f32::MAX, |w| w.1);
     }
     /// Has the nearest mesh made anew that is out of date.
     fn mend(&mut self, stream: &mut Stream) {
@@ -491,6 +509,10 @@ impl Far {
             t.exact |= w.exact;
         }
         let drawn = t.drawn;
+        if let Some(m) = t.mesh.as_ref().filter(|_| drawn) {
+            let (center, radius) = (self.order.0, self.order.1);
+            self.lost += columns(w.key).filter(|at| m.hidden & !w.hidden & bit(w.key.0, *at) != 0 && outside((at.0 - center.0, at.1 - center.1), radius) == 0).count();
+        }
         if drawn || self.wanted.iter().any(|k| k.0 == w.key) {
             render.far_put(w.key, &w.mesh, w.hidden, drawn);
             // It may have changed again meanwhile.
