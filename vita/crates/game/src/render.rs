@@ -523,13 +523,21 @@ impl Renderer {
     pub fn far_weight(&self) -> usize {
         self.far.values().map(|t| t.starts[5] as usize).sum()
     }
-    /// Finds the tiles in sight. From underground there is nothing to be seen of them unless one looks out.
+    /// Finds the tiles in sight. From underground there is nothing to be seen of them unless one looks out; and where that
+    /// is only into the dark of a cave that goes on, the walls they end in there are enough.
     fn far_look(&mut self, s: &Scene, eye: Vec3) {
         self.sights.clear();
-        let Some(reach) = s.reach.filter(|_| !s.under_water) else { return };
+        let Some(mut reach) = s.reach.filter(|_| !s.under_water) else { return };
         let here = [eye[0], eye[2]].map(|v| (v / 16.0).floor() as i32);
-        if eye[1] < 60.0 && !self.culler.seen.iter().any(|v| (v.x - here[0]).pow(2) + (v.z - here[1]).pow(2) >= (s.radius - 1).pow(2)) {
-            return;
+        if eye[1] < 60.0 {
+            let mut edge = self.culler.seen.iter().filter(|v| (v.x - here[0]).pow(2) + (v.z - here[1]).pow(2) >= (s.radius - 1).pow(2)).peekable();
+            if edge.peek().is_none() {
+                return;
+            }
+            let lo = self.min_section;
+            if edge.all(|v| self.columns.get(&(v.x, v.z)).is_some_and(|c| c.dark >> (v.y - lo) & 1 != 0)) {
+                reach = reach.min(((s.radius + 2) * 16) as f32);
+            }
         }
         for (k, t) in self.far.iter().filter(|t| t.1.drawn && t.1.starts[5] > 0) {
             let size = far::span(k.0) as f32;
@@ -672,6 +680,10 @@ impl Renderer {
             let k = (-math::forward(s.yaw, 0.0)[0] * sun.sin()).max(0.0) * d[3] * 0.6;
             (0..3).for_each(|i| color[i] += (d[i] - color[i]) * k);
         }
+        // `FogRenderer.computeFogColor`: it gets dark over the last 32 blocks above the bottom of the world.
+        let floor = (self.min_section * 16) as f64;
+        let deep = ((32.0 + floor - s.eye[1]) / 32.0).clamp(0.0, 1.0) as f32;
+        color = color.map(|c| c * (1.0 - deep).powi(2));
         let (m, fog) = (self.projection, self.fog);
         // Single precision holds from the section grid's point of view: the eye is kept to its own 512-block cell.
         let base = s.eye.map(|v| origin(v.floor() as i32));

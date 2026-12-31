@@ -223,10 +223,15 @@ const LOWER: i16 = 4;
 /// Faces that look up reach this much over each other, in 1/32 block: where three meet along one's edge, dots of what is
 /// behind would shine through otherwise.
 const LAP: i16 = 2;
-/// How far a face goes down where nobody knows what is beside it, and how far where real blocks
-/// take over, which may be lower there than anything seen from afar.
+/// How far a face goes down where nobody knows what is beside it.
 const SKIRT: i16 = 12;
-const DEEP: i16 = 96;
+/// Where real blocks take over faces go down to the bottom of the world. On the way the light of the day goes out within so
+/// many blocks: whoever looks out of a cave there sees the dark of it go on, and not the land from below.
+const DUSK: i16 = 12;
+const BOTTOM: i16 = -64;
+/// A face from one height to another, its colour, the light at its upper and lower edge, and whether it only waits below
+/// for what may change beside it, where not a dot of it is to shine through.
+type Strip = (i16, i16, [u8; 3], [i16; 2], bool);
 /// Unknown; and where the land is there block by block.
 pub const NOWHERE: i16 = i16::MIN;
 pub const REAL: i16 = i16::MIN + 1;
@@ -242,61 +247,62 @@ pub fn mesh((level, tx, tz): Key, cells: &[Cell], hidden: u64, around: &[[i16; S
     let cell = |x: i32, z: i32| &cells[(z * n + x) as usize];
     let mut out = Mesh { low: i16::MAX, high: i16::MIN, ..Default::default() };
     // Corners against the clock, seen from outside; x and z in squares, y in blocks.
-    let push = |out: &mut Mesh, corners: [[i32; 3]; 4], color: [u8; 3], shade: f32| {
+    let push = |out: &mut Mesh, corners: [[i32; 3]; 4], color: [u8; 3], shade: f32, light: [i16; 2]| {
         let c = color.map(|v| (v as f32 * shade) as u8);
-        for [x, y, z] in corners {
+        for (i, [x, y, z]) in corners.into_iter().enumerate() {
             let at = [corner[0] + x * w - base[0], y - base[1], corner[1] + z * w - base[2]].map(|v| (v * 32) as i16);
-            out.vertices.push(Vertex { pos: [at[0], at[1] - LOWER, at[2]], light: LIGHT, uv: [0; 2], color: [c[0], c[1], c[2], 255] });
+            out.vertices.push(Vertex { pos: [at[0], at[1] - LOWER, at[2]], light: light[matches!(i, 1 | 2) as usize], uv: [0; 2], color: [c[0], c[1], c[2], 255] });
             (out.low, out.high) = (out.low.min(y as i16), out.high.max(y as i16));
         }
     };
     let sides = |out: &mut Mesh, dir: usize| {
         let (step, shade) = [((-1, 0), 0.6), ((0, -1), 0.8), ((0, 1), 0.8), ((1, 0), 0.6)][dir];
         for row in 0..n {
-            // What still goes on, of the upper part and of the lower: since where, from which height to which, its colour.
-            // And whether it only waits below for what may change beside it, where not a dot of it is to shine through.
-            let mut open: [Option<(i32, i16, i16, [u8; 3], bool)>; 2] = [None; 2];
+            // What still goes on, and since where.
+            let mut open: [Option<(i32, Strip)>; 3] = [None; 3];
             for i in 0..=n {
-                let mut parts = [None; 2];
+                let mut parts: [Option<Strip>; 3] = [None; 3];
                 let (x, z) = if step.0 != 0 { (row, i) } else { (i, row) };
                 if i < n && !gone(x, z) {
                     let (c, (bx, bz)) = (cell(x, z), (x + step.0, z + step.1));
-                    let mut sunk = false;
-                    let beside = if bx < 0 || bz < 0 || bx >= n || bz >= n {
-                        let h = around[dir][i as usize];
-                        match h {
-                            NOWHERE => {
-                                sunk = true;
-                                c.top - SKIRT
-                            }
-                            REAL => c.top - DEEP,
-                            h => h,
-                        }
-                    } else if gone(bx, bz) {
-                        c.top - DEEP
-                    } else {
-                        cell(bx, bz).top
+                    let beside = match () {
+                        _ if bx < 0 || bz < 0 || bx >= n || bz >= n => around[dir][i as usize],
+                        _ if gone(bx, bz) => REAL,
+                        _ => cell(bx, bz).top,
                     };
-                    let middle = c.foot.clamp(beside.min(c.top), c.top);
-                    parts = [(middle < c.top).then_some((middle, c.top, c.side, sunk)), (beside < middle).then_some((beside, middle, c.rock, sunk && middle == c.top))];
+                    let sunk = beside == NOWHERE;
+                    let down = match beside {
+                        NOWHERE => c.top - SKIRT,
+                        REAL => BOTTOM.min(c.top),
+                        h => h,
+                    };
+                    let middle = c.foot.clamp(down.min(c.top), c.top);
+                    let dusk = if beside == REAL { (middle - DUSK).max(down) } else { middle };
+                    let strip = |lo: i16, hi: i16, color, light, sunk| (lo < hi).then_some((lo, hi, color, light, sunk));
+                    parts = [
+                        strip(middle, c.top, c.side, [LIGHT; 2], sunk),
+                        strip(dusk, middle, c.rock, [LIGHT, 0], false),
+                        strip(down, dusk, c.rock, if beside == REAL { [0; 2] } else { [LIGHT; 2] }, sunk && middle == c.top),
+                    ];
                 }
                 for (open, part) in open.iter_mut().zip(parts) {
-                    if let Some((from, lo, hi, color, sunk)) = *open {
-                        if part == Some((lo, hi, color, sunk)) {
+                    if let Some((from, strip)) = *open {
+                        if part == Some(strip) {
                             continue;
                         }
+                        let (lo, hi, color, light, sunk) = strip;
                         let (lo, hi) = (lo as i32, hi as i32);
                         // The plane the faces lie in, and the way along it.
                         let plane = row + (step.0 + step.1 > 0) as i32;
                         let at = |along: i32, y: i32| if step.0 != 0 { [plane, y, along] } else { [along, y, plane] };
                         let (a, b) = if matches!(dir, 0 | 2) { (from, i) } else { (i, from) };
-                        push(out, [at(a, hi), at(a, lo), at(b, lo), at(b, hi)], color, shade);
+                        push(out, [at(a, hi), at(a, lo), at(b, lo), at(b, hi)], color, shade, light);
                         if sunk {
                             let first = out.vertices.len() - 4;
                             [0, 3].iter().for_each(|i| out.vertices[first + i].pos[1] -= LAP);
                         }
                     }
-                    *open = part.map(|(lo, hi, color, sunk)| (i, lo, hi, color, sunk));
+                    *open = part.map(|p| (i, p));
                 }
             }
         }
@@ -320,7 +326,7 @@ pub fn mesh((level, tx, tz): Key, cells: &[Cell], hidden: u64, around: &[[i16; S
             }
             let y = me.top as i32;
             let from = out.vertices.len();
-            push(&mut out, [[x, y, z], [x, y, down], [along, y, down], [along, y, z]], me.high, 1.0);
+            push(&mut out, [[x, y, z], [x, y, down], [along, y, down], [along, y, z]], me.high, 1.0, [LIGHT; 2]);
             for (v, (dx, dz)) in out.vertices[from..].iter_mut().zip([(-1, -1), (-1, 1), (1, 1), (1, -1)]) {
                 (v.pos[0], v.pos[2]) = (v.pos[0] + dx * LAP, v.pos[2] + dz * LAP);
             }
@@ -389,11 +395,14 @@ mod tests {
         let m = mesh((1, 0, 0), &flat(), 1 << 1, &EVEN);
         let area: f32 = quads(&m, 2).iter().map(|q| (q.1[0] - q.0[0]) * (q.1[2] - q.0[2])).sum();
         assert_eq!(area, 64.0 * 64.0 - 256.0);
-        // The land before it, behind it and beside it ends in faces that go far down.
+        // The land before it, behind it and beside it ends in faces that go down to the bottom of the world.
         for (group, at) in [(4, [16.0, 0.0, 16.0, 16.0]), (0, [32.0, 0.0, 32.0, 16.0]), (1, [16.0, 16.0, 32.0, 16.0])] {
             let all = quads(&m, group);
             assert!(all.iter().all(|(a, b, _)| [a[0], a[2], b[0], b[2]] == at), "{all:?}");
-            assert_eq!(all.iter().map(|q| q.0[1]).fold(f32::MAX, f32::min), (10 - DEEP) as f32);
+            assert_eq!(all.iter().map(|q| q.0[1]).fold(f32::MAX, f32::min), BOTTOM as f32);
+            // In the dark, where one could see it from below.
+            let low = (m.starts[group]..m.starts[group + 1]).flat_map(|q| &m.vertices[q as usize * 4..][..4]).filter(|v| v.pos[1] < (-7 - 256) * 32);
+            assert!(low.clone().count() > 0 && low.clone().all(|v| v.light == 0));
         }
         // Where nobody knows what comes next it goes on a little.
         let mut around = EVEN;
