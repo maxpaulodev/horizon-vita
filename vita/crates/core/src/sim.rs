@@ -4,7 +4,7 @@ use crate::DIRS;
 use crate::blocks::{Blocks, Hit, Kind, Land, Material, World, aim, clear, exposure, enter};
 pub use needs::{Cause, Needs};
 use crate::clock;
-use crate::effects::{self, Effects};
+use crate::effects::{self, Blend, Effects};
 use crate::enchant;
 use crate::hand::Swing;
 use crate::items::{self, Inventory, Stack, Thing};
@@ -252,6 +252,14 @@ pub struct Sim {
     asked: i32,
     /// Ticks in loose snow, and ticks on wings.
     pub frozen: i32,
+    /// How far darkness and nausea have come over the player, and how far his head has turned with it.
+    pub gloom: Blend,
+    pub sway: Blend,
+    pub reel: f32,
+    /// The player's body.
+    pub figure: crate::person::Figure,
+    /// Who died with something in the blood that comes out then: where, how tall, and what.
+    parting: Vec<([f64; 3], f32, crate::effects::Effects)>,
     glided: i32,
     on_soul: bool,
     /// Where one died last, and where the world begins.
@@ -397,6 +405,11 @@ impl Sim {
             quests: Default::default(),
             asked: 0,
             frozen: 0,
+            gloom: Blend::default(),
+            sway: Blend::default(),
+            reel: 0.0,
+            figure: crate::person::Figure::default(),
+            parting: Vec::new(),
             glided: 0,
             on_soul: false,
             grave: None,
@@ -543,6 +556,7 @@ impl Sim {
         self.dwell();
         self.trade();
         self.pass_on(land);
+        self.embody();
         self.hum(land.world(), under);
         if self.ruled() {
             self.rule(land);
@@ -790,7 +804,7 @@ impl Sim {
             let below = land.info(p[0], p[1] - 1, p[2]);
             if info.fluid && !info.wet {
                 self.drip(land, p, id);
-            } else if info.drops_down && below.is_some_and(|b| b.gives_way || b.boxes.is_empty()) && p[1] > land.heights().0 {
+            } else if info.drops_down && below.is_some_and(|b| b.gives_way || b.boxes.is_empty() && b.block != "powder_snow") && p[1] > land.heights().0 {
                 self.change(land, p, 0);
                 let at = [p[0] as f64 + 0.5, p[1] as f64, p[2] as f64 + 0.5];
                 self.falling.push(Falling { id, at, last: at, velocity: [0.0; 3], fuse: None });
@@ -818,7 +832,7 @@ impl Sim {
             f.last = f.at;
             f.velocity[1] -= 0.04;
             let want = f.velocity;
-            let got = sweep(f.at, want, [0.98, 0.98], land.world());
+            let got = sweep(f.at, want, [0.98, 0.98], &crate::player::Trodden::firm(&Dyn(land.world())));
             (0..3).for_each(|i| f.at[i] += got[i] as f64);
             let landed = got[1] != want[1] && want[1] < 0.0;
             f.velocity = std::array::from_fn(|i| if got[i] == want[i] { want[i] * 0.98 } else { 0.0 });
@@ -844,7 +858,7 @@ impl Sim {
                 }
                 return false;
             }
-            if land.info(p[0], p[1], p[2]).is_some_and(|i| i.gives_way || (i.boxes.is_empty() && !i.fluid)) {
+            if land.info(p[0], p[1], p[2]).is_some_and(|i| i.gives_way || (i.boxes.is_empty() && !i.fluid && i.block != "powder_snow")) {
                 self.change(land, p, f.id);
             } else {
                 self.drop(Stack::new(f.id, 1), f.at);

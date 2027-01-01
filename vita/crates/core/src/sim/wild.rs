@@ -332,6 +332,9 @@ impl Sim {
                 continue;
             }
             let m = mobs[i].clone();
+            if !m.ills.is_empty() {
+                self.parting.push((m.at, m.height(), m.ills.clone()));
+            }
             self.vanish(&m);
             self.leave(land, &m, &mut events);
         }
@@ -342,6 +345,7 @@ impl Sim {
         self.loot();
         self.dance();
         self.carry_out(land, events);
+        self.part(land);
         self.snap(land.world());
     }
     /// `Mob.aiStep` and `equipItemIfPossible`: some of the dead put on and take up what lies at their feet, if it is

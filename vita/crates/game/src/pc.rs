@@ -248,7 +248,10 @@ fn pad(name: &str) -> Pad {
             "lookdown" => p.look = [0.0, 0.5],
             "turn" => p.look = [0.6, 0.0],
             "wait" => {}
-            _ => panic!("no button called {n}"),
+            _ => match n.strip_prefix("tap@").and_then(|t| t.split_once('@')) {
+                Some((x, y)) => p.touch = Some([x, y].map(|v| v.parse().expect("a place on the screen"))),
+                None => panic!("no button called {n}"),
+            },
         }
     }
     p
@@ -368,6 +371,20 @@ pub fn run() {
     for (i, g) in all("--give", 2).into_iter().enumerate() {
         let item = horizon_vita_core::items::by_name(&app.blocks, &g[0]).unwrap_or_else(|| panic!("no item {}", g[0]));
         app.sim.inventory.slots[i] = horizon_vita_core::items::Stack::new(item, g[1].parse().expect("a count"));
+    }
+    // From behind (1) or from the front (2).
+    app.camera = after("--camera", 1).unwrap_or(0.0) as u8;
+    // Helmet, chestplate, leggings and boots, `-` for none, and what the other hand has.
+    for w in all("--wear", 5) {
+        for (i, n) in w.iter().enumerate().filter(|n| n.1 != "-") {
+            let (name, more) = n.split_once('|').unwrap_or((n, ""));
+            let s = horizon_vita_core::items::Stack { more: horizon_vita_core::extra::parse(&app.blocks, more), ..horizon_vita_core::items::Stack::new(horizon_vita_core::items::by_name(&app.blocks, name).unwrap_or_else(|| panic!("no item {name}")), 1) };
+            *app.sim.inventory.armor.get_mut(i).unwrap_or(&mut app.sim.inventory.off) = s;
+        }
+    }
+    // Such as speed:600:1,night_vision:600:0.
+    for t in all("--feel", 1) {
+        app.sim.ills = horizon_vita_core::effects::Effects::read(&t[0]);
     }
     for p in all("--put", 4) {
         let at: Vec<i32> = p[..3].iter().map(|v| v.parse().expect("a place")).collect();

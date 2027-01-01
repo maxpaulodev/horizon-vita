@@ -1,9 +1,10 @@
 // Terrain. Positions are 1/32 block from `origin`, which is itself relative to the eye.
 uniform float4x4 viewproj;
 uniform float3 origin;
-uniform float2 fog; // where it starts, and 1 / its depth, in blocks
+uniform float3 fog; // where it starts, 1 / its depth, in blocks, and whether height counts too
 uniform float sky;  // 0 night, 1 day
 uniform float bright; // how much the dark is lifted
+uniform float least; // the light there is anywhere
 
 float curve(float l) { // Minecraft's brightness of a light level, 0..1
 	return l / (4.0f - 3.0f * l);
@@ -25,10 +26,10 @@ void main(
 	float b = aLight - s * 128.0f;
 	float day = curve(s * 0.00833333f) * sky;
 	float lamp = curve(b * 0.00833333f);
-	float3 light = saturate(float3(0.04f, 0.04f, 0.05f) + day + lamp * float3(1.0f, 0.86f, 0.66f));
+	float3 light = saturate(float3(least, least, least + 0.01f) + day + lamp * float3(1.0f, 0.86f, 0.66f));
 	float3 dim = 1.0f - light;
 	dim *= dim;
 	light = lerp(light, 1.0f - dim * dim, bright);
 	vColor.rgb = aColor.rgb * light;
-	vColor.a = saturate((length(p.xz) - fog.x) * fog.y);
+	vColor.a = saturate((length(float3(p.x, p.y * fog.z, p.z)) - fog.x) * fog.y);
 }

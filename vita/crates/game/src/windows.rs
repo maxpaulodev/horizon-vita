@@ -1,6 +1,8 @@
 //! The screens one opens: the list of everything in creative mode, and the bag, crafting table, furnace, chest and
 //! stonecutter with their slots, drawn as the game has them.
-use crate::hud::{self, GREY, PANEL, WHITE, YELLOW, item, title, width};
+use crate::bag::{self, DARK, Room};
+use crate::hud::{self, GREY, PANEL, WHITE, item, width};
+use crate::recipes::Book;
 use crate::platform::Pad;
 use crate::render::{HEIGHT, Renderer, Sheet, WIDTH};
 use horizon_vita_core::art::{self, Patch, Picture};
@@ -19,11 +21,11 @@ const SLOT: f32 = 48.0;
 
 /// Which way the buttons or the left stick point, again after a while and then faster.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Way {
+pub struct Way {
     again: f32,
 }
 impl Way {
-    fn step(&mut self, pad: &Pad, was: &Pad, dt: f32) -> [i32; 2] {
+    pub fn step(&mut self, pad: &Pad, was: &Pad, dt: f32) -> [i32; 2] {
         self.again -= dt;
         let way = |p: &Pad| [(p.right || p.walk[0] > 0.6) as i32 - (p.left || p.walk[0] < -0.6) as i32, (p.down || p.walk[1] > 0.6) as i32 - (p.up || p.walk[1] < -0.6) as i32];
         let (now, before) = (way(pad), way(was));
@@ -187,41 +189,53 @@ impl Catalog {
     }
 }
 
-/// Where the pointer is on a window: a slot, or a recipe of the list beside it.
+/// Where the pointer is on a window: a slot, or one of the parts of the recipe book.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum At {
+pub enum At {
     Slot(usize),
+    /// What opens the book.
+    Button,
+    Tab(usize),
+    Find,
+    Filter,
+    /// Of those on the page.
     Recipe(usize),
+    /// Another page, the next one or not.
+    Turn(bool),
+    /// One of the group that is spread out.
+    Other(usize),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hands {
     at: At,
     way: Way,
-    /// What can be made of what one has, and the inventory that was worked out for.
-    recipes: Vec<usize>,
-    seen: Vec<(u16, u8)>,
-    scroll: usize,
+    pub book: Book,
+    /// The recipe book asks for a word to look for.
+    pub asks: bool,
+    touch: Option<[f32; 2]>,
 }
-impl Default for Hands {
-    fn default() -> Self {
-        Self { at: At::Slot(0), way: Way::default(), recipes: Vec::new(), seen: Vec::new(), scroll: 0 }
-    }
-}
-const ACROSS: usize = 7;
-const DOWN: usize = 7;
-/// The recipe list's corner.
-const LIST: [f32; 2] = [24.0, 66.0];
 
-/// Pixels to one of the game's: the six rows of a large chest need the room.
-fn scale(w: &Window) -> f32 {
-    if w.high() > 180 { 2.0 } else { 3.0 }
+/// Where a window is, in the game's pixels, how many of the screen's each has, and the recipe book beside it.
+struct Lay {
+    px: f32,
+    at: [f32; 2],
+    book: Option<[f32; 2]>,
 }
-/// The window's corner on the screen.
-fn corner(w: &Window) -> [f32; 2] {
-    let px = scale(w);
-    let y = ((HEIGHT as f32 - w.high() as f32 * px) / 2.0).floor();
-    let free = WIDTH as f32 - w.wide() as f32 * px;
-    [if book(w) { free - 24.0 } else { free / 2.0 }, y]
+/// `AbstractRecipeBookScreen.updateScreenPositions`. As large as the screen allows: the six rows of a large chest and an
+/// open recipe book need the room.
+fn lay(w: &Window, open: bool) -> Lay {
+    let open = open && book(w);
+    let px = if w.high() > 180 || open { 2.0 } else { 3.0 };
+    let (wide, high) = (WIDTH as f32 / px, HEIGHT as f32 / px);
+    let y = ((high - w.high() as f32) / 2.0 * px).floor() / px;
+    if open {
+        return Lay { px, at: [177.0 + ((wide - 376.0) / 2.0).floor(), y], book: Some([((wide - 147.0) / 2.0).floor() - 86.0, y]) };
+    }
+    Lay { px, at: [(wide - w.wide() as f32) / 2.0, y], book: None }
+}
+/// Where the button of the recipe book is on a window.
+fn knob(w: &Window) -> [f32; 2] {
+    if w.kind == Kind::Bag { [104.0, 61.0] } else { [5.0, 34.0] }
 }
 /// How large a slot is.
 fn reach(s: Slot, w: &Window) -> [f32; 2] {
@@ -234,46 +248,44 @@ fn reach(s: Slot, w: &Window) -> [f32; 2] {
         _ => [16.0; 2],
     }
 }
-/// Whether it has the list of recipes beside it.
+/// Whether it has a recipe book.
 fn book(w: &Window) -> bool {
-    matches!(w.kind, Kind::Bag | Kind::Table)
+    matches!(w.kind, Kind::Bag | Kind::Table) && pack().is_some()
 }
 impl Hands {
     /// Starts on the player's own things.
-    pub fn new(sim: &Sim) -> Self {
+    pub fn new(sim: &Sim, book: Book) -> Self {
         let first = sim.window.as_ref().and_then(|w| w.slots().iter().position(|s| s.0 == Slot::Bag(sim.inventory.held)));
-        Self { at: At::Slot(first.unwrap_or(0)), ..Self::default() }
+        Self { at: At::Slot(first.unwrap_or(0)), way: Way::default(), book, asks: false, touch: None }
     }
-    fn look_up(&mut self, sim: &Sim) {
-        let now: Vec<(u16, u8)> = sim.inventory.slots.iter().map(|s| (s.item, s.count)).collect();
-        let Some(w) = sim.window.as_ref().filter(|w| book(w)) else { return };
-        if now == self.seen {
-            return;
+    /// All one can go to, each with its place in the game's pixels.
+    fn places(&self, w: &Window, slots: &[(Slot, [i32; 2])], l: &Lay) -> Vec<(At, [f32; 4])> {
+        let mut out: Vec<(At, [f32; 4])> = slots.iter().enumerate().map(|(i, (s, p))| {
+            let [wide, high] = reach(*s, w);
+            (At::Slot(i), [l.at[0] + p[0] as f32, l.at[1] + p[1] as f32, wide, high])
+        }).collect();
+        if book(w) {
+            let k = knob(w);
+            out.push((At::Button, [l.at[0] + k[0], l.at[1] + k[1], 20.0, 18.0]));
         }
-        let have: Vec<bool> = sim.book.sets.iter().map(|s| now.iter().any(|n| n.1 > 0 && s.contains(&n.0))).collect();
-        let side = w.side() as u8;
-        let all = sim.book.craft.iter().enumerate().filter(|(_, r)| {
-            horizon_vita_core::recipes::Recipes::on(r, side) && r.cells.iter().all(|&c| c == horizon_vita_core::recipes::NONE || have[c as usize]) && sim.book.takes(r, &sim.inventory).is_some()
-        });
-        let mut made: Vec<u16> = Vec::new();
-        self.recipes.clear();
-        for (i, r) in all {
-            // One way to make a thing is enough.
-            if !made.contains(&r.makes.item) {
-                made.push(r.makes.item);
-                self.recipes.push(i);
+        if let Some(corner) = l.book {
+            let its = self.book.places(corner);
+            // The recipes of a group lie over all else.
+            if matches!(its.first(), Some((At::Other(_), _))) {
+                return its;
             }
+            out.extend(its);
         }
-        self.seen = now;
-        if let At::Recipe(i) = self.at {
-            self.at = if self.recipes.is_empty() { At::Slot(0) } else { At::Recipe(i.min(self.recipes.len() - 1)) };
-        }
+        out
     }
     /// Returns whether it stays open.
     pub fn buttons(&mut self, pad: &Pad, was: &Pad, dt: f32, sim: &mut Sim, blocks: &Blocks) -> bool {
         let hit = |f: fn(&Pad) -> bool| f(pad) && !f(was);
-        self.look_up(sim);
         let Some(mut w) = sim.window.take() else { return false };
+        self.touch = pad.touch;
+        self.book.tick(dt);
+        self.book.look_up(&sim.book, &w, &sim.inventory, blocks);
+        let l = lay(&w, self.book.open);
         let mut slots = w.slots();
         let way = self.way.step(pad, was, dt);
         if let At::Slot(i) = self.at
@@ -294,22 +306,32 @@ impl Hands {
             w.top = (w.top as i32 + way[1]) as usize;
             slots = w.slots();
         } else if way != [0, 0] {
-            self.go(way, &slots, w.high());
+            let places = self.places(&w, &slots, &l);
+            self.at = toward(self.at, way, &places);
         }
         let mut press = if hit(|p| p.cross) { Some(Press::Whole) } else if hit(|p| p.square) { Some(Press::Part) } else if hit(|p| p.triangle) { Some(Press::Quick) } else { None };
         if let (Some([x, y]), None) = (pad.touch, was.touch) {
-            let c = corner(&w);
-            let px = scale(&w);
-            let at = [(x - c[0]) / px, (y - c[1]) / px];
-            if let Some(i) = slots.iter().position(|(s, p)| (0..2).all(|i| (-1.0..reach(*s, &w)[i] + 1.0).contains(&(at[i] - p[i] as f32)))) {
-                (self.at, press) = (At::Slot(i), Some(Press::Whole));
-            } else if book(&w) && x < LIST[0] + ACROSS as f32 * SLOT && y > LIST[1] {
-                let i = self.scroll * ACROSS + ((y - LIST[1]) / SLOT) as usize * ACROSS + ((x - LIST[0]).max(0.0) / SLOT) as usize;
-                if i < self.recipes.len() {
-                    // The first touch shows what it takes, the second makes it.
-                    press = (self.at == At::Recipe(i)).then_some(Press::Whole);
-                    self.at = At::Recipe(i);
-                }
+            let at = [x / l.px, y / l.px];
+            let places = self.places(&w, &slots, &l);
+            if let Some(p) = places.iter().find(|p| (0..2).all(|i| (p.1[i] - 1.0..p.1[i] + p.1[i + 2] + 1.0).contains(&at[i]))) {
+                (self.at, press) = (p.0, Some(Press::Whole));
+            } else if self.book.back() {
+                self.at = At::Button;
+            }
+        }
+        // The right stick leafs through the recipe book.
+        if l.book.is_some() {
+            let tilt = |p: &Pad| [0, 1].map(|i| (p.look[i] > 0.6) as i32 - (p.look[i] < -0.6) as i32);
+            let (now, before) = (tilt(pad), tilt(was));
+            if now[0] != 0 && before[0] == 0 {
+                self.book.turn(now[0]);
+            }
+            if now[1] != 0 && before[1] == 0 {
+                self.book.leaf(now[1]);
+            }
+            // From a recipe straight into the bag.
+            if hit(|p| p.r) && !matches!(self.at, At::Slot(_)) {
+                w.press(Slot::Made, Press::Quick, &mut sim.inventory, &mut sim.stores, &sim.book, blocks);
             }
         }
         // `Q` and `F` of the keyboard: away with it, and into the other hand.
@@ -332,22 +354,16 @@ impl Hands {
         match (self.at, press) {
             (At::Slot(i), Some(how)) => {
                 if let Some(s) = slots.get(i) {
+                    if matches!(s.0, Slot::Grid(_) | Slot::Made) {
+                        self.book.touched();
+                    }
                     w.press(s.0, how, &mut sim.inventory, &mut sim.stores, &sim.book, blocks);
                 }
             }
-            (At::Recipe(i), Some(how)) => {
-                if let Some(r) = self.recipes.get(i).map(|&r| sim.book.craft[r].clone()) {
-                    let times = if how == Press::Whole { 1 } else { (most(r.makes.item) / r.makes.count.max(1)).max(1) };
-                    for _ in 0..times {
-                        let Some(made) = sim.book.craft_from(&r, &mut sim.inventory, blocks) else { break };
-                        let rest = sim.inventory.give(made);
-                        if !rest.empty() {
-                            let at = sim.eye();
-                            sim.drop(rest, at);
-                            break;
-                        }
-                    }
-                }
+            (At::Find, Some(_)) => self.asks = true,
+            (at, Some(how)) => {
+                let to = self.book.press(at, how == Press::Quick, how == Press::Part, &mut w, &mut sim.inventory, &sim.book, blocks);
+                self.at = to.unwrap_or(at);
             }
             _ => {}
         }
@@ -355,59 +371,37 @@ impl Hands {
             // The stonecutter's shapes come and go.
             self.at = At::Slot(i.min(w.slots().len() - 1));
         }
+        self.book.look_up(&sim.book, &w, &sim.inventory, blocks);
+        // What the pointer was on may be gone: a page is not always full.
+        let l = lay(&w, self.book.open);
+        let places = self.places(&w, &w.slots(), &l);
+        if !places.iter().any(|p| p.0 == self.at) {
+            self.at = match self.at {
+                At::Recipe(i) if i > 0 => At::Recipe(i - 1),
+                _ => places.first().map_or(At::Slot(0), |p| p.0),
+            };
+        }
         sim.window = Some(w);
+        if hit(|p| p.circle) && self.book.back() {
+            self.at = At::Recipe(0);
+            return true;
+        }
         if hit(|p| p.circle) || hit(|p| p.start) {
             sim.shut();
             return false;
         }
         true
     }
-    /// To the nearest slot that way; past the left edge to the recipes.
-    fn go(&mut self, way: [i32; 2], slots: &[(Slot, [i32; 2])], high: i32) {
-        match self.at {
-            At::Recipe(i) => {
-                let (x, y) = ((i % ACROSS) as i32 + way[0], (i / ACROSS) as i32 + way[1]);
-                if x < 0 || y < 0 {
-                    return;
-                }
-                if x >= ACROSS as i32 || way[0] > 0 && i + 1 >= self.recipes.len() {
-                    let y = ((i / ACROSS - self.scroll) as i32) * high / DOWN as i32;
-                    let near = (0..slots.len()).min_by_key(|&s| slots[s].1[0] + (slots[s].1[1] - y).abs() * 2);
-                    self.at = At::Slot(near.unwrap_or(0));
-                    return;
-                }
-                let to = y as usize * ACROSS + x as usize;
-                if to < self.recipes.len() {
-                    self.at = At::Recipe(to);
-                } else if way[1] > 0 && y as usize <= (self.recipes.len() - 1) / ACROSS {
-                    self.at = At::Recipe(self.recipes.len() - 1);
-                }
-                let row = y as usize;
-                self.scroll = self.scroll.clamp((row + 1).saturating_sub(DOWN), row);
-            }
-            At::Slot(i) => {
-                let from = slots[i.min(slots.len() - 1)].1;
-                let far = |to: [i32; 2]| {
-                    let d = [to[0] - from[0], to[1] - from[1]];
-                    let (along, across) = (d[0] * way[0] + d[1] * way[1], (d[0] * way[1]).abs() + (d[1] * way[0]).abs());
-                    (along > 0 && across <= along * 2 + 9).then_some(along + across * 2)
-                };
-                match (0..slots.len()).filter_map(|s| Some((far(slots[s].1)?, s))).min() {
-                    Some((_, s)) => self.at = At::Slot(s),
-                    None if way[0] < 0 && !self.recipes.is_empty() => {
-                        let row = (from[1] * DOWN as i32 / high).max(0) as usize + self.scroll;
-                        self.at = At::Recipe((row * ACROSS + ACROSS - 1).min(self.recipes.len() - 1));
-                    }
-                    None => {}
-                }
-            }
-        }
-    }
-
-    pub fn draw(&self, r: &mut Renderer, sim: &Sim, blocks: &Blocks, models: &Models) {
+    pub fn draw(&self, r: &mut Renderer, room: Room) {
+        let Room { sim, blocks, models, .. } = room;
         let Some(w) = &sim.window else { return };
         r.rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, [0, 0, 0, 130]);
-        let ([left, top], px) = (corner(w), scale(w));
+        let l = lay(w, self.book.open);
+        let ([left, top], px) = (l.at.map(|v| v * l.px), l.px);
+        // The middle of what the pointer is on, for the player to look at.
+        let places = self.places(w, &w.slots(), &l);
+        let on = places.iter().find(|p| p.0 == self.at).map_or([l.at[0], l.at[1], 0.0, 0.0], |p| p.1);
+        let spot = [(on[0] + on[2] / 2.0) * px, (on[1] + on[3] / 2.0) * px];
         let slots = w.slots();
         let own = pack().is_none();
         let special = match w.kind {
@@ -437,7 +431,6 @@ impl Hands {
             Kind::Shelf(_, Shelf::Five) => Picture::Five,
             Kind::Shelf(..) => Picture::Chest,
         };
-        const DARK: [u8; 4] = [64, 64, 64, 255];
         if own {
             r.rect(left, top, w.wide() as f32 * px, w.high() as f32 * px, [198, 198, 198, 255]);
             for (_, p) in &slots {
@@ -469,7 +462,8 @@ impl Hands {
         } else if w.kind == Kind::Bag {
             r.text(left + 97.0 * px, top + 8.0 * px, px, "Crafting", DARK);
             if !own {
-                r.picture(left + 35.0 * px, top + 11.0 * px, 32.0 * px, 64.0 * px, art::picture(Picture::Me));
+                let to = pad_or(self.touch, spot);
+                bag::portrait(r, room, [left + 26.0 * px, top + 8.0 * px, left + 75.0 * px, top + 78.0 * px], 30.0 * px, to, px);
             }
         } else {
             let (x, y) = match w.kind {
@@ -510,6 +504,11 @@ impl Hands {
                 r.rect(x + px, y, 14.0 * px, 16.0 * px, if on { [120, 128, 170, 255] } else { [139, 139, 139, 255] });
             }
         }
+        let small = |s: &Slot| reach(*s, w) == [16.0; 2];
+        let lit = if let At::Slot(i) = self.at { slots.get(i).filter(|s| !own && small(&s.0)) } else { None };
+        if let Some((_, p)) = lit {
+            bag::glow(r, left + p[0] as f32 * px, top + p[1] as f32 * px, px, false);
+        }
         for (s, p) in &slots {
             let (x, y) = (left + p[0] as f32 * px, top + p[1] as f32 * px);
             if matches!(s, Slot::Offer(_) | Slot::Power(_) | Slot::Name) || matches!((s, w.kind), (Slot::Shape(_), Kind::Bench(..))) {
@@ -525,14 +524,25 @@ impl Hands {
             item(r, x, y, 16.0 * px, what, sim, blocks, models);
         }
         r.settle();
-        if let At::Slot(i) = self.at
+        self.book.draw_ghost(r, room, w, [left, top], px);
+        if let Some((_, p)) = lit {
+            bag::glow(r, left + p[0] as f32 * px, top + p[1] as f32 * px, px, true);
+        } else if let At::Slot(i) = self.at
             && let Some((s, p)) = slots.get(i)
         {
             let [wide, high] = reach(*s, w);
             r.rect(left + p[0] as f32 * px, top + p[1] as f32 * px, wide * px, high * px, [255, 255, 255, if wide > 16.0 { 70 } else { 128 }]);
         }
         if book(w) {
-            self.draw_book(r, sim, blocks, models);
+            let k = knob(w);
+            self.book.draw_button(r, [l.at[0] + k[0], l.at[1] + k[1]], px, self.at == At::Button);
+        }
+        if let Some(corner) = l.book {
+            self.book.draw(r, room, corner, px, self.at);
+        }
+        let mut ill = Vec::new();
+        if w.kind == Kind::Bag && !own {
+            ill = bag::ills(r, sim, [left + (w.wide() + 2) as f32 * px, top], px, self.touch);
         }
         // What one carries goes with the pointer, and the name of what is under it.
         if let At::Slot(i) = self.at
@@ -544,33 +554,24 @@ impl Hands {
                 r.settle();
             } else {
                 let what = w.at(*s, &sim.inventory, &sim.stores);
-                let mut lines = if what.empty() { Vec::new() } else { vec![(hud::called(blocks, &what), hud::rarity(&what))] };
-                if !what.empty() {
-                    lines.extend(hud::lore(&what, blocks));
-                }
+                let (mut lines, inside) = bag::about(blocks, &what);
                 lines.extend(told(*s, w));
-                if !lines.is_empty() {
-                    let wide = lines.iter().map(|l| width(&l.0, 2.0)).fold(0.0, f32::max) + 16.0;
-                    // What a bundle holds, as little pictures.
-                    let inside = if what.name().ends_with("bundle") { what.more.get().inside.len().min(12) } else { 0 };
-                    let wide = if inside > 0 { wide.max(inside.min(6) as f32 * 36.0 + 12.0) } else { wide };
-                    let high = lines.len() as f32 * 20.0 + 6.0 + inside.div_ceil(6) as f32 * 36.0;
-                    let x = (x + reach(*s, w)[0] * px + 4.0).min(WIDTH as f32 - wide - 4.0).max(4.0);
-                    let y = (y - 24.0).min(HEIGHT as f32 - high - 4.0).max(4.0);
-                    r.rect(x - 2.0, y - 2.0, wide + 4.0, high + 4.0, [40, 0, 127, 200]);
-                    r.rect(x, y, wide, high, [16, 0, 16, 245]);
-                    for (i, (l, c)) in lines.iter().enumerate() {
-                        r.text(x + 8.0, y + 5.0 + i as f32 * 20.0, 2.0, l, *c);
-                    }
-                    for i in 0..inside {
-                        let s = what.more.get().inside[i].1;
-                        item(r, x + 8.0 + (i % 6) as f32 * 36.0, y + lines.len() as f32 * 20.0 + 4.0 + (i / 6) as f32 * 36.0, 32.0, s, sim, blocks, models);
-                    }
-                    r.settle();
+                if ill.is_empty() {
+                    bag::note(r, room, &lines, &inside, [x + reach(*s, w)[0] * px + 4.0, y - 24.0]);
                 }
             }
+        } else if ill.is_empty() && self.at != At::Find {
+            bag::note(r, room, &self.book.told(sim, blocks, self.at), &[], [(on[0] + on[2]) * px + 4.0, on[1] * px - 24.0]);
         }
-        r.text(24.0, HEIGHT as f32 - 18.0, 1.5, if book(w) { "X take, put   Square half, one   Triangle send   R throw   L other hand" } else { "X take, put    Square half, one    Triangle send across    R throw away    L to the other hand    Circle close" }, WHITE);
+        if let Some([x, y]) = self.touch {
+            bag::note(r, room, &ill, &[], [x - 120.0, y + 30.0]);
+        }
+        let foot = match self.at {
+            At::Slot(_) => "X take, put    Square half, one    Triangle send across    R throw away    L to the other hand    Circle close",
+            At::Recipe(_) | At::Other(_) => "X lay it out    Triangle as many as go    Square others    R take what is made    Right stick page, tab",
+            _ => "X choose    Right stick page, tab    Circle close",
+        };
+        r.text(24.0, HEIGHT as f32 - 16.0, 1.5, foot, WHITE);
     }
     /// What the tables have besides their slots.
     fn draw_works(&self, r: &mut Renderer, w: &Window, [left, top, px]: [f32; 3], sim: &Sim, blocks: &Blocks, models: &Models) {
@@ -745,7 +746,6 @@ impl Hands {
     }
     /// `MerchantScreen`: the trades on the left, his name and what he has learned over the places.
     fn draw_trades(&self, r: &mut Renderer, w: &Window, id: u32, [left, top, px]: [f32; 3], sim: &Sim, blocks: &Blocks, models: &Models) {
-        const DARK: [u8; 4] = [64, 64, 64, 255];
         let who = sim.mobs.iter().find(|m| m.id == id);
         let deals = who.and_then(|m| m.deals.as_ref());
         let trade = who.map_or("", |m| if m.species == Species::WanderingTrader { "wandering_trader" } else { TRADES[m.second as usize % TRADES.len()] });
@@ -783,45 +783,24 @@ impl Hands {
             }
         }
     }
-    fn draw_book(&self, r: &mut Renderer, sim: &Sim, blocks: &Blocks, models: &Models) {
-        let [left, top] = LIST;
-        r.rect(left - 10.0, 16.0, ACROSS as f32 * SLOT + 20.0, HEIGHT as f32 - 44.0, PANEL);
-        r.text(left, 26.0, 2.0, "You can make", YELLOW);
-        if self.recipes.is_empty() {
-            r.text(left, top + 8.0, 1.5, "Nothing yet. Wood is a good start:", GREY);
-            r.text(left, top + 28.0, 1.5, "a log makes planks, planks a table.", GREY);
-        }
-        let shown = self.scroll * ACROSS..self.recipes.len().min((self.scroll + DOWN) * ACROSS);
-        let corner = |n: usize| (left + (n % ACROSS) as f32 * SLOT, top + (n / ACROSS - self.scroll) as f32 * SLOT);
-        for n in shown.clone() {
-            let (x, y) = corner(n);
-            hud::slot(r, x, y, self.at == At::Recipe(n));
-        }
-        for n in shown {
-            let (x, y) = corner(n);
-            item(r, x + 8.0, y + 8.0, SLOT - 16.0, sim.book.craft[self.recipes[n]].makes, sim, blocks, models);
-        }
-        r.settle();
-        let At::Recipe(n) = self.at else { return };
-        let Some(recipe) = self.recipes.get(n).map(|&i| &sim.book.craft[i]) else { return };
-        let y = top + DOWN as f32 * SLOT + 8.0;
-        r.text(left, y, 2.0, &title(blocks, recipe.makes.item), WHITE);
-        // What it takes, each once with its number.
-        let mut takes: Vec<Stack> = Vec::new();
-        for item in sim.book.takes(recipe, &sim.inventory).into_iter().flatten() {
-            match takes.iter_mut().find(|s| s.item == item) {
-                Some(s) => s.count += 1,
-                None => takes.push(Stack::new(item, 1)),
-            }
-        }
-        for (i, s) in takes.iter().enumerate() {
-            item(r, left + i as f32 * 40.0, y + 22.0, 32.0, *s, sim, blocks, models);
-        }
-        r.settle();
-        r.text(left, y + 60.0, 1.5, "X makes it   Square many", GREY);
-    }
 }
 
+/// To the nearest place that way.
+pub fn toward(at: At, way: [i32; 2], places: &[(At, [f32; 4])]) -> At {
+    let middle = |p: &[f32; 4]| [p[0] + p[2] / 2.0, p[1] + p[3] / 2.0];
+    let Some(from) = places.iter().find(|p| p.0 == at).or(places.first()).map(|p| middle(&p.1)) else { return at };
+    let way = way.map(|v| v as f32);
+    let near = places.iter().filter(|p| p.0 != at).filter_map(|p| {
+        let to = middle(&p.1);
+        let d = [to[0] - from[0], to[1] - from[1]];
+        let (along, across) = (d[0] * way[0] + d[1] * way[1], (d[0] * way[1]).abs() + (d[1] * way[0]).abs());
+        (along > 4.0 && across <= along * 2.0 + 9.0).then_some((along + across * 2.0, p.0))
+    });
+    near.min_by(|a, b| a.0.total_cmp(&b.0)).map_or(at, |n| n.1)
+}
+fn pad_or(touch: Option<[f32; 2]>, spot: [f32; 2]) -> [f32; 2] {
+    touch.unwrap_or(spot)
+}
 /// The faint picture of what belongs on an empty place.
 fn hint(s: Slot, w: &Window) -> Option<Patch> {
     let name = match (s, w.kind) {

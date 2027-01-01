@@ -6,10 +6,12 @@ use crate::hear::Speaker;
 use crate::making::Recipe;
 use crate::pace::RATES;
 use crate::platform::{self, Pad};
-use crate::render::{Renderer, Scene, Stats};
+use crate::render::{Haze, Renderer, Scene, Stats};
 use crate::store::Store;
 use crate::stream::Stream;
 use crate::things;
+use crate::creative::{self, Bars, Creative};
+use crate::recipes::Book;
 use crate::windows::{Catalog, Hands};
 use crate::worlds::{NAME, Page, World as Place, Worlds, seed_of};
 use horizon_vita_core::art::{self, Patch, Picture};
@@ -46,6 +48,7 @@ const SIGN: f32 = 1.5;
 const WEIGH_EVERY: f32 = 5.0;
 const TIGHT: usize = 215_000_000;
 const ROOMY: usize = 195_000_000;
+const BARS: &str = "hotbars.txt";
 const SETTINGS: &str = "settings.txt";
 
 /// What the buttons act on.
@@ -57,6 +60,7 @@ pub enum Screen {
     Graphics(usize),
     /// Everything there is, in creative mode.
     Catalog(Catalog),
+    Creative(Box<Creative>),
     /// The simulation's open window.
     Window(Hands),
     /// A book that lies open, at such a page; two of them are not seen at once.
@@ -80,6 +84,8 @@ enum Asked {
     /// The name of a world there is, and what a new one is made from.
     Name(usize),
     NewName,
+    /// A word to look for among recipes or things.
+    Find,
     Seed,
 }
 /// How far a new world has come to a place to start at.
@@ -116,6 +122,7 @@ pub enum Entry {
     Volume,
     Music,
     Numbers,
+    Camera,
     Help,
     Bench,
     Graphics,
@@ -136,7 +143,7 @@ pub enum Entry {
     Back,
 }
 pub const MENU: [Entry; 15] = [Entry::Resume, Entry::Save, Entry::Autosave, Entry::Worlds, Entry::Mode, Entry::Fresh, Entry::Graphics, Entry::Hour, Entry::Clock, Entry::Wild, Entry::Density, Entry::Volume, Entry::Music, Entry::Help, Entry::Bench];
-pub const GRAPHICS: [Entry; 13] = [Entry::Distance, Entry::Afar, Entry::Rate, Entry::Bright, Entry::Moving, Entry::Particles, Entry::Plants, Entry::Joined, Entry::Lying, Entry::Bobbing, Entry::Blasts, Entry::Numbers, Entry::Back];
+pub const GRAPHICS: [Entry; 14] = [Entry::Distance, Entry::Afar, Entry::Rate, Entry::Camera, Entry::Bright, Entry::Moving, Entry::Particles, Entry::Plants, Entry::Joined, Entry::Lying, Entry::Bobbing, Entry::Blasts, Entry::Numbers, Entry::Back];
 
 /// The menu's first page with the pointer on an entry.
 fn menu_at(e: Entry) -> Screen {
@@ -160,6 +167,15 @@ pub struct App {
     pub afar: i32,
     far: Far,
     pub numbers: bool,
+    /// The recipe book as it was left.
+    pub recipes: Book,
+    /// The bars that were saved in creative mode.
+    pub bars: Bars,
+    /// Where one looks from: 0 one's own eyes, 1 from behind, 2 from the front.
+    pub camera: u8,
+    sight: Sight,
+    /// Since when SELECT is held.
+    selecting: f32,
     /// Whether textures move, and whether steps move the view.
     pub moving: bool,
     pub bobbing: bool,
@@ -248,6 +264,15 @@ impl Meter {
     }
 }
 
+/// How long SELECT is held for the numbers, seconds.
+const HELD: f32 = 0.5;
+/// Where one looks from and which way (`Camera`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sight {
+    pub eye: [f64; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+}
 /// The scenes a benchmark plays, with vsync off. They keep their numbers, so that one version compares with another.
 pub const SCENES: [&str; 12] = ["Turn on the spot", "Fly over", "Look down from high", "Forty mobs around", "Two of every kind", "Land made on the way", "Blocks put and taken", "Explosions", "Water and redstone", "Rain and particles", "All of the game", "Walk into new land"];
 /// The order they come in: new land last, as it is far away, and only where it can be made.
@@ -324,16 +349,23 @@ pub struct Bench {
     before: Sim,
 }
 
+/// What light does in a frame: the day's, how much the dark is lifted, and what there is anywhere.
+#[derive(Clone, Copy)]
+struct Shine {
+    day: f32,
+    bright: f32,
+    least: f32,
+}
 /// The colour of a light, as the terrain's shader makes it.
-fn glow((sky, block): (u8, u8), daylight: f32, bright: f32) -> Vec3 {
+fn glow((sky, block): (u8, u8), s: Shine) -> Vec3 {
     let curve = |l: u8| {
         let l = l as f32 / 15.0;
         l / (4.0 - 3.0 * l)
     };
-    let (day, lamp) = (curve(sky) * daylight, curve(block));
-    [0.04 + day + lamp, 0.04 + day + lamp * 0.86, 0.05 + day + lamp * 0.66].map(|v| {
-        let v = v.min(1.0);
-        v + (1.0 - (1.0 - v).powi(4) - v) * bright
+    let (day, lamp) = (curve(sky) * s.day, curve(block));
+    [day + lamp, day + lamp * 0.86, 0.01 + day + lamp * 0.66].map(|v| {
+        let v = (v + s.least).clamp(0.0, 1.0);
+        v + (1.0 - (1.0 - v).powi(4) - v) * s.bright
     })
 }
 
@@ -432,6 +464,11 @@ impl App {
             afar: 16,
             far,
             numbers: false,
+            recipes: Book::default(),
+            bars: Bars::new(),
+            camera: 0,
+            sight: Sight::default(),
+            selecting: 0.0,
             limit: 60,
             screen: Screen::Play,
             hint: 14.0,
@@ -486,6 +523,7 @@ impl App {
 
     /// What the menu keeps from one start to the next.
     fn load_settings(&mut self) {
+        self.bars = creative::read(&self.blocks, &std::fs::read_to_string(format!("{}/{BARS}", platform::folder())).unwrap_or_default());
         let text = std::fs::read_to_string(format!("{}/{SETTINGS}", platform::folder())).unwrap_or_default();
         for (key, v) in text.lines().filter_map(|l| l.split_once(' ')).filter_map(|(k, v)| Some((k, v.parse::<i32>().ok()?))) {
             match key {
@@ -496,6 +534,7 @@ impl App {
                 "music" => self.music = v.clamp(0, 10) as u8,
                 "bright" => self.bright = v.clamp(0, 10) as u8,
                 "numbers" => self.numbers = v != 0,
+                "recipes" => (self.recipes.open, self.recipes.all) = (v & 1 != 0, v & 2 != 0),
                 "moving" => self.moving = v != 0,
                 "bobbing" => self.bobbing = v != 0,
                 "blasts" => self.at_once = v != 0,
@@ -510,7 +549,7 @@ impl App {
         }
     }
     fn save_settings(&self) {
-        let text = format!("radius {}\nfar {}\nvolume {}\nmusic {}\nbright {}\nnumbers {}\nmoving {}\nbobbing {}\nblasts {}\nautosave {}\nplants {}\nparticles {}\nsimple {}\nlimit {}\ndensity {}\njoined {}\n", self.radius, self.afar, self.volume, self.music, self.bright, self.numbers as u8, self.moving as u8, self.bobbing as u8, self.at_once as u8, self.autosave, self.plants, self.sim.dust, self.simple as u8, self.limit, self.sim.density, self.render.joined as u8);
+        let text = format!("radius {}\nfar {}\nvolume {}\nmusic {}\nbright {}\nnumbers {}\nrecipes {}\nmoving {}\nbobbing {}\nblasts {}\nautosave {}\nplants {}\nparticles {}\nsimple {}\nlimit {}\ndensity {}\njoined {}\n", self.radius, self.afar, self.volume, self.music, self.bright, self.numbers as u8, self.recipes.open as u8 + self.recipes.all as u8 * 2, self.moving as u8, self.bobbing as u8, self.at_once as u8, self.autosave, self.plants, self.sim.dust, self.simple as u8, self.limit, self.sim.density, self.render.joined as u8);
         if let Err(e) = std::fs::write(format!("{}/{SETTINGS}", platform::folder()), text) {
             platform::log(&format!("settings not saved: {e}"));
         }
@@ -636,30 +675,43 @@ impl App {
             return Stats::default();
         }
         let part = if self.bench.as_ref().is_some_and(|b| b.scene < 3 || b.scene == MAKING) { 1.0 } else { self.lag / TICK };
-        let eye = self.sim.player.eye(part);
+        let sight = self.look_from(part);
+        self.sight = sight;
+        let eye = sight.eye;
         // `AbstractClientPlayer.getFieldOfViewModifier`: running and flying widen the view.
         let p = &self.sim.player;
-        let wide = if self.bench.is_some() { 1.0 } else { (1.0 + p.flying as i32 as f32 * 0.1) * if p.sprinting { 1.15 } else { 1.0 } * (0.9 + 0.1 * p.traits.speed) * self.sim.zoom() };
-        self.wide += (wide - self.wide) * (step * 14.0).min(1.0);
+        let wide = if self.bench.is_some() { 1.0 } else { (1.0 + p.flying as i32 as f32 * 0.1) * (if p.sprinting { 1.3 } else { 1.0 } * p.traits.speed + 1.0) / 2.0 * if self.camera > 0 { self.sim.zoom().max(0.5) } else { self.sim.zoom() } };
+        self.wide += (wide.clamp(0.1, 1.5) - self.wide) * (step * 14.0).min(1.0);
         let [x, y, z] = eye.map(|v| v.floor() as i32);
         let under_water = self.stream.info(x, y, z).is_some_and(|i| i.fluid && !i.lava);
         let noon = self.bench.as_ref().is_some_and(|b| b.scene < ALL);
         let time = if noon { 6000.0 } else { self.sim.time as f32 };
         let weather = if noon && self.bench.as_ref().is_some_and(|b| b.scene != RAIN) { Weather::default() } else { self.sim.weather };
         let daylight = if weather.flash > 0 { 1.0 } else { (clock::daylight(time) - 0.2) / 0.8 * 0.87 * weather.light() + 0.13 };
-        // What the deep does to the eyes.
-        let seen = 1.0 - self.sim.blinded() * 0.85;
+        // `LightmapRenderStateExtractor.extract`: night vision is a light that is everywhere; darkness takes some off, and comes in waves.
         let night = self.sim.sees_at_night(part);
-        let daylight = (daylight + (1.0 - daylight) * night * 0.9) * seen;
+        let gloom = self.sim.gloom.at(part);
+        let wave = (((self.sim.ticks as f32 - part) * std::f32::consts::PI * 0.025).cos() * 0.45 * gloom).max(0.0);
+        let shine = Shine { day: daylight, bright: (self.bright as f32 / 10.0 - gloom).max(0.0), least: (0.6 * night).max(0.04) - wave };
+        let night = if gloom > 0.0 { 0.0 } else { night };
+        let haze = self.haze([x, y, z], gloom);
         let still = self.bench.is_some() || self.sim.player.flying || !self.bobbing;
         let sway = if still { math::moved([0.0; 3]) } else { self.sway.view(part) };
-        let p = &self.sim.player;
-        let scene = Scene { eye, yaw: self.sim.view_yaw(part), pitch: p.pitch, radius: self.radius, reach: self.far.reach(), daylight, bright: (self.bright as f32 / 10.0).max(night) * seen, plants: crate::render::PLANTS[self.plants as usize], time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
+        // `GameRenderer.renderLevel`: nausea pulls the view out of shape, and that goes round.
+        let sick = self.sim.sway.at(part);
+        let sway = if sick > 0.0 {
+            let skew = (5.0 / (sick * sick + 5.0) - sick * 0.04).powi(2);
+            let (axis, angle) = ([0.0, std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2], (self.sim.reel + part * 7.0).to_radians());
+            math::chain(&[math::about(axis, angle), math::sized([1.0 / skew, 1.0, 1.0]), math::about(axis, -angle), sway])
+        } else {
+            sway
+        };
+        let scene = Scene { eye, yaw: sight.yaw, pitch: sight.pitch, radius: self.radius, reach: self.far.reach(), daylight, bright: shine.bright, least: shine.least, night, haze, plants: crate::render::PLANTS[self.plants as usize], time, under_water, sway, wide: self.wide, rain: weather.rain, thunder: weather.thunder };
         self.render.look(&scene);
         let begin = std::time::Instant::now();
-        self.gather(eye, part, daylight, (self.bright as f32 / 10.0).max(night));
+        self.gather(eye, part, shine);
         if weather.rain > 0.0 {
-            self.shower(eye, part, daylight);
+            self.shower(eye, part, shine);
         }
         let things = begin.elapsed().as_secs_f32();
         let begin = std::time::Instant::now();
@@ -687,6 +739,43 @@ impl App {
         self.notice = self.notice.take().map(|n| (n.0, n.1 - step)).filter(|n| n.1 > 0.0);
         hud::draw(self, &stats);
         stats
+    }
+
+    /// `Camera.alignWithEntity`: from behind and from the front it is four blocks away, or as far as there is room.
+    fn look_from(&self, part: f32) -> Sight {
+        let (eye, yaw, pitch) = (self.sim.player.eye(part), self.sim.view_yaw(part), self.sim.player.pitch);
+        if self.camera == 0 || self.bench.is_some() {
+            return Sight { eye, yaw, pitch };
+        }
+        let (yaw, pitch) = if self.camera == 2 { (yaw + std::f32::consts::PI, -pitch) } else { (yaw, pitch) };
+        let back = math::forward(yaw, pitch).map(|v| -v as f64);
+        let mut far = 4.0;
+        for i in 0..8 {
+            let from = std::array::from_fn(|k| eye[k] + if i >> k & 1 == 0 { -0.1 } else { 0.1 });
+            far = horizon_vita_core::blocks::way_to(&self.stream, from, back, far);
+        }
+        Sight { eye: std::array::from_fn(|i| eye[i] + back[i] * far), yaw, pitch }
+    }
+    /// `FogRenderer.setupFog`: what one has the head in comes first, then what is wrong with the eyes.
+    fn haze(&self, [x, y, z]: [i32; 3], gloom: f32) -> Option<Haze> {
+        use horizon_vita_core::effects as fx;
+        let i = self.stream.info(x, y, z)?;
+        let sight = self.far.reach().unwrap_or((self.radius * 16) as f32);
+        let blind = self.sim.blinded();
+        if i.lava && i.fluid {
+            let (near, far) = if self.sim.ills.has(fx::FIREPROOF) { (0.0, 5.0) } else { (0.25, 1.0) };
+            Some(Haze { near, far, color: Some([0.6, 0.1, 0.0]), dark: 0.0 })
+        } else if i.block == "powder_snow" {
+            Some(Haze { near: 0.0, far: 2.0, color: Some([0.624, 0.733, 0.8]), dark: 0.0 })
+        } else if blind > 0.0 {
+            let far = sight + (5.0 - sight) * blind;
+            Some(Haze { near: far * 0.25, far, color: None, dark: blind })
+        } else if gloom > 0.0 {
+            let far = sight + (15.0 - sight) * gloom;
+            Some(Haze { near: far * 0.75, far, color: None, dark: gloom })
+        } else {
+            None
+        }
     }
 
     fn loading(&mut self) -> Stats {
@@ -727,8 +816,18 @@ impl App {
             }
             return;
         }
-        if hit(|p| p.select) {
-            self.numbers = !self.numbers;
+        // Pressed it changes the camera, held the numbers.
+        if pad.select {
+            let before = self.selecting;
+            self.selecting += dt;
+            if before < HELD && self.selecting >= HELD {
+                self.numbers = !self.numbers;
+            }
+        } else {
+            if self.selecting > 0.0 && self.selecting < HELD && self.screen == Screen::Play {
+                self.camera = (self.camera + 1) % 3;
+            }
+            self.selecting = 0.0;
         }
         match self.screen.clone() {
             Screen::Play => self.play_buttons(pad, &was, dt),
@@ -755,8 +854,29 @@ impl App {
                 self.named = 2.0;
                 self.screen = if open { Screen::Catalog(c) } else { Screen::Play };
             }
+            Screen::Creative(mut c) => {
+                let open = c.buttons(pad, &was, dt, &mut self.sim, &self.blocks, &mut self.bars);
+                self.named = 2.0;
+                if std::mem::take(&mut c.asks) {
+                    self.write(Asked::Find, "Search items", c.word(), 50, false);
+                }
+                if std::mem::take(&mut c.kept) && let Err(e) = std::fs::write(format!("{}/{BARS}", platform::folder()), creative::words(&self.blocks, &self.bars)) {
+                    platform::log(&format!("bars not saved: {e}"));
+                }
+                self.screen = if open { Screen::Creative(c) } else { Screen::Play };
+            }
             Screen::Window(mut hands) => {
                 let open = hands.buttons(pad, &was, dt, &mut self.sim, &self.blocks);
+                if (hands.book.open, hands.book.all) != (self.recipes.open, self.recipes.all) {
+                    self.recipes = hands.book.clone();
+                    self.save_settings();
+                }
+                if std::mem::take(&mut hands.asks) {
+                    self.write(Asked::Find, "Search recipes", hands.book.word(), 50, false);
+                }
+                if !open {
+                    self.recipes = hands.book.clone();
+                }
                 self.screen = if open { Screen::Window(hands) } else { Screen::Play };
             }
             Screen::Book(page) => {
@@ -822,11 +942,11 @@ impl App {
             return;
         }
         if hit(|p| p.triangle) {
-            if self.sim.survival { self.open_bag() } else { self.screen = Screen::Catalog(Catalog::new(&self.blocks)) }
+            if self.sim.survival { self.open_bag() } else { self.open_all(false) }
             return;
         }
         if hit(|p| p.down) && !self.sim.survival {
-            self.open_bag();
+            self.open_all(true);
             return;
         }
         let held = &mut self.sim.inventory.held;
@@ -896,9 +1016,19 @@ impl App {
         self.act.use_ = pad.l;
     }
 
+    /// All there is, for creative mode; `own` begins with what the player has.
+    fn open_all(&mut self, own: bool) {
+        self.screen = if pack::pack().is_some_and(|p| p.tabs.len() > 10) {
+            Screen::Creative(Box::new(Creative::new(&self.blocks, &self.bars, own)))
+        } else if own {
+            return self.open_bag();
+        } else {
+            Screen::Catalog(Catalog::new(&self.blocks))
+        };
+    }
     fn open_bag(&mut self) {
         self.sim.window = Some(Window::new(window::Kind::Bag));
-        self.screen = Screen::Window(Hands::new(&self.sim));
+        self.screen = Screen::Window(Hands::new(&self.sim, self.recipes.clone()));
     }
 
     fn choose(&mut self, e: Entry, step: i32, press: bool) {
@@ -935,6 +1065,7 @@ impl App {
             Entry::Volume => self.volume = if press && self.volume == 10 { 0 } else { (self.volume as i32 + step).clamp(0, 10) as u8 },
             Entry::Music => self.music = if press && self.music == 10 { 0 } else { (self.music as i32 + step).clamp(0, 10) as u8 },
             Entry::Numbers => self.numbers = !self.numbers,
+            Entry::Camera => self.camera = (self.camera as i32 + step).rem_euclid(3) as u8,
             Entry::Graphics if press => self.screen = Screen::Graphics(0),
             Entry::Back if press => self.screen = menu_at(Entry::Graphics),
             Entry::Moving => self.moving = !self.moving,
@@ -963,7 +1094,7 @@ impl App {
             _ => {}
         }
         self.click();
-        if matches!(e, Entry::Distance | Entry::Afar | Entry::Joined | Entry::Bright | Entry::Volume | Entry::Music | Entry::Numbers | Entry::Moving | Entry::Bobbing | Entry::Blasts | Entry::Autosave | Entry::Plants | Entry::Lying | Entry::Particles | Entry::Rate | Entry::Density) {
+        if matches!(e, Entry::Distance | Entry::Afar | Entry::Joined | Entry::Bright | Entry::Volume | Entry::Music | Entry::Numbers | Entry::Camera | Entry::Moving | Entry::Bobbing | Entry::Blasts | Entry::Autosave | Entry::Plants | Entry::Lying | Entry::Particles | Entry::Rate | Entry::Density) {
             self.save_settings();
         }
     }
@@ -1020,7 +1151,7 @@ impl App {
         // A block was used that has a window; or what was open is gone.
         match (&self.screen, self.sim.window.is_some()) {
             (Screen::Play, true) => {
-                self.screen = Screen::Window(Hands::new(&self.sim));
+                self.screen = Screen::Window(Hands::new(&self.sim, self.recipes.clone()));
                 self.act = Act::default();
             }
             (Screen::Window(_), false) => self.screen = Screen::Play,
@@ -1041,6 +1172,11 @@ impl App {
                             self.keep_worlds();
                         }
                         Asked::NewName => self.draft.name = text.trim().into(),
+                        Asked::Find => match &mut self.screen {
+                            Screen::Window(h) => h.book.search(&text),
+                            Screen::Creative(c) => c.search(&self.blocks, &self.bars, &text),
+                            _ => {}
+                        },
                         Asked::Seed => self.draft.seed = text.trim().into(),
                     }
                 }
@@ -1243,7 +1379,7 @@ impl App {
     }
 
     /// Rain and snow around the eye, a sheet for each column of blocks: `WeatherEffectRenderer`.
-    fn shower(&mut self, eye: [f64; 3], part: f32, daylight: f32) {
+    fn shower(&mut self, eye: [f64; 3], part: f32, shine: Shine) {
         const NEAR: i32 = 4;
         const HIGH: i32 = 7;
         if pack::pack().is_none() {
@@ -1273,7 +1409,7 @@ impl App {
                 let chance = (seed.wrapping_mul(seed).wrapping_mul(42317861).wrapping_add(seed.wrapping_mul(11)) >> 16 & 0xff) as f32 / 255.0;
                 let (off, picture) = if kind == Falls::Rain { (-(t + chance * 32.0) / 32.0 * (3.0 + chance), Picture::Rain) } else { (-(t + chance * 512.0) / 512.0 * 2.0, Picture::Snow) };
                 let off = off.rem_euclid(1.0);
-                let l = glow(w.light(px, (ey).max(ground), pz), daylight, self.bright as f32 / 10.0);
+                let l = glow(w.light(px, (ey).max(ground), pz), shine);
                 let alpha = ((1.0 - (far / NEAR as f32).min(1.0).powi(2)) * 0.5 + 0.5) * sim.weather.rain * 255.0;
                 let color = models::tinted(l, 1.0, alpha as u8);
                 let p = art::picture(picture);
@@ -1310,7 +1446,7 @@ impl App {
         ids.into_iter().filter_map(|id| Some((id, self.render.chart(id, sim.maps.get(&id)?)?))).collect()
     }
     /// All that is not terrain, as triangles.
-    fn gather(&mut self, eye: [f64; 3], part: f32, daylight: f32, bright: f32) {
+    fn gather(&mut self, eye: [f64; 3], part: f32, shine: Shine) {
         let charts = self.charts(eye);
         let (mv, open) = (&mut self.render.moving, &self.render.open);
         let (w, sim, look) = (&self.stream, &self.sim, &self.models);
@@ -1320,10 +1456,10 @@ impl App {
             let b = [at[0], at[1] + 0.2, at[2]].map(|v| v.floor() as i32);
             let there = w.light(b[0], b[1], b[2]);
             let l = if w.info(b[0], b[1], b[2]).is_some_and(|i| i.opaque || !i.boxes.is_empty()) { let up = w.light(b[0], b[1] + 1, b[2]); (there.0.max(up.0), there.1.max(up.1)) } else { there };
-            glow(l, daylight, bright)
+            glow(l, shine)
         };
-        let gaze = sim.view_yaw(part);
-        let ahead = math::forward(gaze, sim.player.pitch);
+        let (gaze, nod) = (self.sight.yaw, self.sight.pitch);
+        let ahead = math::forward(gaze, nod);
         // Behind one's back, or lost in the haze.
         let shows = |at: Vec3, size: f32| {
             let far = (self.radius * 16) as f32;
@@ -1400,7 +1536,7 @@ impl App {
             let t = (o.age as f32 + part) / 2.0;
             let glow = |off: f32, most: f32| (((t + off).sin() + 1.0) * most * 255.0) as u8;
             let color = [glow(0.0, 0.5), 255, glow(4.187_861, 0.1), 200];
-            let c = models::facing(at, gaze, sim.player.pitch, 0.3);
+            let c = models::facing(at, gaze, nod, 0.3);
             let sheet = art::picture(Picture::Orbs);
             let n = o.size() as u16;
             let quarter = sheet.2 / 4;
@@ -1461,7 +1597,7 @@ impl App {
             };
             if let Some(t) = icon {
                 let s = if a.what.empty() { Thing::named(t).map_or_else(Default::default, |t| items::Stack::new(t.id(), 1)) } else { a.what };
-                let c = models::facing(at, gaze, sim.player.pitch, 0.5);
+                let c = models::facing(at, gaze, nod, 0.5);
                 for (p, t) in art::layers(&s, "", art::State::default()).iter() {
                     models::card(&mut mv.art, c, p, models::tinted(models::mixed(light(a.at), t), 1.0, 255));
                 }
@@ -1484,7 +1620,16 @@ impl App {
                 models::card(&mut mv.art, c, p, models::tinted(light(a.at), 1.0, 255));
             }
         }
-        things::Stage { mv: &mut *mv, w, sim, blocks: &self.blocks, look, eye, part, far: (self.radius * 16) as f32, light: &light, tints: &tints, charts: &charts, faces: 0.0, ahead, yaw: gaze, simple: self.simple, open }.all();
+        let own = self.camera > 0 && self.bench.is_none();
+        let mut stage = things::Stage { mv: &mut *mv, w, sim, blocks: &self.blocks, look, eye, part, far: (self.radius * 16) as f32, light: &light, tints: &tints, charts: &charts, faces: 0.0, ahead, yaw: gaze, nod, outside: own, simple: self.simple, open };
+        stage.all();
+        // The player himself, where one does not look out of his eyes.
+        let h = sim.human(part);
+        if own && h.dead < 21.0 {
+            let p = &sim.player;
+            let spot = p.eye(part);
+            stage.player(&h, from_eye(p.last, p.pos), spot, light(spot));
+        }
         for p in &sim.particles {
             let at = from_eye(p.last, p.at);
             if !shows(at, 0.5) {
@@ -1493,7 +1638,7 @@ impl App {
             let c = p.shade(part);
             let turn = p.roll[0] + (p.roll[1] - p.roll[0]) * part;
             let half = p.half(part);
-            let corners = if p.ring() { models::laid(at, half) } else { models::facing_turned(at, gaze, sim.player.pitch, half * 2.0, turn) };
+            let corners = if p.ring() { models::laid(at, half) } else { models::facing_turned(at, gaze, nod, half * 2.0, turn) };
             let l = p.lit(light(p.at), part);
             let color = |t: Vec3| std::array::from_fn(|i| if i < 3 { (c[i] * l[i] * t[i] * 255.0).clamp(0.0, 255.0) as u8 } else { (c[3] * 255.0).clamp(0.0, 255.0) as u8 });
             match p.kind {
@@ -1536,6 +1681,9 @@ impl App {
                 }
             }
         }
+        if own {
+            return;
+        }
         // The hands, and what they hold.
         let l = light(eye);
         let swing = sim.swing.at(part).clamp(0.0, 1.0);
@@ -1544,6 +1692,7 @@ impl App {
         let view = if self.bobbing { self.sway.view(part) } else { math::moved([0.0; 3]) };
         let hand = math::mul(&view, &self.sway.hand(part, pitch, yaw));
         let scoped = sim.zoom() < 0.5;
+        let unseen = sim.ills.has(horizon_vita_core::effects::INVISIBLE);
         // What was in the hand goes down before the new thing comes up.
         let now = sim.inventory.hand();
         let main = match self.sway.item {
@@ -1562,13 +1711,15 @@ impl App {
             let turned = |m: math::Mat4| math::mul(&hand, &if left { hand::mirrored(&m) } else { m });
             if s.empty() {
                 // A map that is held with both hands has none of them free.
-                models::arm(&mut mv.hand_art, &math::mul(&hand, &hand::arm(swing, lowered)), l);
+                if !unseen {
+                    models::arm(&mut mv.hand_art, &math::mul(&hand, &hand::arm(swing, lowered)), l);
+                }
                 continue;
             }
             let name = items::name(&self.blocks, s.item);
             if let Some(id) = sim.map_of(&s) {
                 let both = !left && off.empty();
-                if both {
+                if both && !unseen {
                     let m = hand::under_chart(pitch, lowered, swing);
                     models::arm(&mut mv.hand_art, &math::mul(&hand, &m), l);
                     let from = mv.hand_art.len();

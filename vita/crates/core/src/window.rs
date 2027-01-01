@@ -4,7 +4,7 @@ use crate::blocks::Blocks;
 use crate::deals::Offer;
 use crate::items::{self, ARMOR, BAR, Inventory, SLOTS, Stack, Thing, most};
 use crate::random::Random;
-use crate::recipes::{Recipes, left_over};
+use crate::recipes::{Recipe, Recipes, left_over};
 use std::collections::BTreeMap;
 
 pub type At = [i32; 3];
@@ -558,6 +558,62 @@ impl Window {
         }
         self.refresh(book, blocks);
     }
+    /// `ServerPlaceRecipe`: lays a recipe out on the grid from what one has: one more of it each time, or as many as go.
+    /// Whether there was enough; if not the grid is empty after it.
+    pub fn lay(&mut self, r: &Recipe, all: bool, bag: &mut Inventory, book: &Recipes, blocks: &Blocks) -> bool {
+        let side = self.side();
+        let spots = Recipes::spots(r, side);
+        if !Recipes::on(r, side as u8) || spots.is_empty() {
+            return false;
+        }
+        let set = |c: u16| &book.sets[c as usize];
+        let grid = self.grid;
+        let same = (0..side * side).all(|i| match spots.iter().find(|s| s.0 == i) {
+            Some(s) => !grid[i].empty() && set(s.1).contains(&grid[i].item),
+            None => grid[i].empty(),
+        });
+        let there = if same { spots.iter().map(|s| grid[s.0].count).min().unwrap_or(0) } else { 0 };
+        let before = bag.clone();
+        for s in &mut self.grid[..side * side] {
+            if !s.empty() && !bag.give(std::mem::take(s)).empty() {
+                // No room for what lies there.
+                (self.grid, *bag) = (grid, before);
+                return false;
+            }
+        }
+        // `Inventory.isUsableForCrafting`: nothing worn, enchanted or named.
+        let plain = |s: &Stack| !s.empty() && s.worn == 0 && s.more.none();
+        let mut have: Vec<(u16, u16)> = Vec::new();
+        for s in bag.slots.iter().filter(|s| plain(s)) {
+            match have.iter_mut().find(|h| h.0 == s.item) {
+                Some(h) => h.1 += s.count as u16,
+                None => have.push((s.item, s.count as u16)),
+            }
+        }
+        // For so many of it each cell takes what there is most of.
+        let share = |n: u8| -> Option<Vec<(usize, u16)>> {
+            let mut left = have.clone();
+            spots.iter().map(|&(at, c)| {
+                let l = left.iter_mut().filter(|l| l.1 >= n as u16 && most(l.0) >= n && set(c).contains(&l.0)).max_by_key(|l| l.1)?;
+                l.1 -= n as u16;
+                Some((at, l.0))
+            }).collect()
+        };
+        let want = if all { 64 } else { (there + 1).min(64) };
+        let Some((n, cells)) = (1..=want).rev().find_map(|n| Some((n, share(n)?))) else {
+            self.refresh(book, blocks);
+            return false;
+        };
+        for (at, item) in cells {
+            let mut need = n;
+            for s in bag.slots.iter_mut().filter(|s| plain(s) && s.item == item) {
+                need -= s.take(need).count;
+            }
+            self.grid[at] = Stack::new(item, n);
+        }
+        self.refresh(book, blocks);
+        true
+    }
     /// Where a quick move from `s` goes, likes first.
     fn other_side(&self, s: Slot, what: &Stack, book: &Recipes, blocks: &Blocks) -> Vec<Slot> {
         let bag: Vec<Slot> = (BAR..SLOTS).chain(0..BAR).map(Slot::Bag).collect();
@@ -651,13 +707,13 @@ pub fn burn(s: &mut Store, kind: u8, book: &Recipes, blocks: &Blocks) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recipes::Recipe;
+
 
     /// Planks make a table; cobblestone smelts to stone; stone is cut to slabs.
     fn book(b: &Blocks) -> Recipes {
         let id = |n: &str| b.item(n).unwrap();
         let mut r = Recipes { sets: vec![vec![id("oak_planks")]], ..Default::default() };
-        r.craft.push(Recipe { wide: 2, high: 2, cells: vec![0; 4], makes: Stack::new(id("crafting_table"), 1) });
+        r.craft.push(Recipe { wide: 2, high: 2, cells: vec![0; 4], makes: Stack::new(id("crafting_table"), 1), page: 2, group: 0 });
         r.cook[0].insert(id("cobblestone"), (Stack::new(id("stone"), 1), 200, 0.1));
         r.cut.push((id("stone"), Stack::new(id("oak_slab"), 2)));
         r
@@ -695,6 +751,27 @@ mod tests {
         assert_eq!((w.carried.item, w.made.empty(), w.grid[0].empty()), (b.item("crafting_table").unwrap(), true, true));
         assert!(w.close(&mut bag).is_empty());
         assert_eq!((bag.count(planks), bag.count(b.item("crafting_table").unwrap())), (5, 1));
+    }
+    #[test]
+    fn the_recipe_book_lays_out_one_more_each_time_and_all_at_once() {
+        let b = Blocks::new(&crate::blocks::tests::states());
+        let (book, planks) = (book(&b), b.item("oak_planks").unwrap());
+        let r = book.craft[0].clone();
+        let (mut bag, mut w) = (Inventory::default(), Window::new(Kind::Table));
+        bag.slots[5] = Stack::new(planks, 15);
+        assert!(w.lay(&r, false, &mut bag, &book, &b));
+        // Two by two of three by three.
+        assert_eq!(w.grid.map(|s| s.count), [1, 1, 0, 1, 1, 0, 0, 0, 0]);
+        assert_eq!((b.get(w.made.item).block, bag.count(planks)), ("crafting_table", 11));
+        assert!(w.lay(&r, false, &mut bag, &book, &b));
+        assert_eq!((w.grid[4].count, bag.count(planks)), (2, 7));
+        assert!(w.lay(&r, true, &mut bag, &book, &b));
+        assert_eq!((w.grid[0].count, bag.count(planks)), (3, 3));
+        // With too few it goes back to the bag.
+        w.close(&mut bag);
+        bag.slots.iter_mut().for_each(|s| *s = Stack::default());
+        bag.slots[0] = Stack::new(planks, 3);
+        assert!(!w.lay(&r, false, &mut bag, &book, &b) && w.made.empty() && bag.count(planks) == 3);
     }
     #[test]
     fn a_furnace_cooks_as_long_as_its_fuel_lasts() {

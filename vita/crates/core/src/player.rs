@@ -162,6 +162,8 @@ pub struct Player {
     /// Sails through the air on wings, and how hard the last wall was run into.
     pub gliding: bool,
     pub crash: f32,
+    /// Some of the body is in powder snow.
+    pub snowed: bool,
     /// The jump button was down a tick ago.
     held_jump: bool,
     pub pose: Pose,
@@ -199,6 +201,7 @@ impl Player {
             traits: Traits::default(),
             gliding: false,
             crash: 0.0,
+            snowed: false,
             held_jump: false,
             pose: Pose::Standing,
             looks: [Pose::Standing.eye(); 2],
@@ -237,24 +240,33 @@ impl Player {
         (self.last, self.pos) = (self.pos, at);
         (self.landed, self.jumped, self.fall) = (None, false, 0.0);
         (self.sprinting, self.swimming, self.gliding, self.climbing, self.on_ground) = (false, false, false, false, true);
+        self.snowed = false;
         (self.velocity, self.pose, self.crouching) = ([0.0; 3], Pose::Standing, false);
         self.looks = [self.looks[0] + (self.pose.eye() - self.looks[0]) * 0.5, self.looks[0]];
     }
 }
 
-/// The ground as those feel it who wear leather boots: powder snow carries them (`PowderSnowBlock.getCollisionShape`).
-struct Trodden<'a, G> {
+/// The ground with powder snow on it, which carries who wears leather boots and catches who falls far
+/// (`PowderSnowBlock.getCollisionShape`).
+pub(crate) struct Trodden<'a, G> {
     g: &'a G,
     feet: f64,
     boots: bool,
+    falls: bool,
+}
+impl<'a, G> Trodden<'a, G> {
+    /// As sand that falls finds it.
+    pub(crate) fn firm(g: &'a G) -> Self {
+        Self { g, feet: f64::INFINITY, boots: true, falls: false }
+    }
 }
 /// What powder snow does to who is in it.
 pub const POWDER: Vec3 = [0.9, 1.5, 0.9];
 impl<G: Ground> Ground for Trodden<'_, G> {
     fn boxes(&self, x: i32, y: i32, z: i32, each: &mut dyn FnMut([f32; 6])) {
         self.g.boxes(x, y, z, each);
-        if self.boots && self.feet >= (y + 1) as f64 - 1e-4 && self.g.feel(x, y, z).hold == POWDER {
-            each([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        if (self.falls || self.boots && self.feet >= (y + 1) as f64 - 1e-4) && self.g.feel(x, y, z).hold == POWDER {
+            each([0.0, 0.0, 0.0, 1.0, if self.falls { 0.9 } else { 1.0 }, 1.0]);
         }
     }
 }
@@ -463,7 +475,7 @@ impl<G: Ground> Body<'_, G> {
         by = back_off_from_edge(self, edge).unwrap_or(by);
         let want = [by.x as f32, by.y as f32, by.z as f32];
         let me = [WIDTH, self.p.height()];
-        let g = &Trodden { g: self.g, feet: self.p.pos[1], boots: self.p.traits.snow && !self.p.crouching };
+        let g = &Trodden { g: self.g, feet: self.p.pos[1], boots: self.p.traits.snow && !self.p.crouching, falls: self.p.fall > 2.5 };
         let got = sweep(self.p.pos, want, me, g);
         let blocked = |g: &Vec3| g[0] != want[0] || g[2] != want[2];
         let mut best = got;
@@ -540,16 +552,20 @@ impl<G: Ground> Body<'_, G> {
             self.p.pose = if self.fits(wanted) { wanted } else if self.fits(Pose::Crouching) { Pose::Crouching } else { Pose::Swimming };
         }
         self.p.climbing = self.climbs();
-        if self.p.flying {
-            return;
+        self.p.snowed = false;
+        if self.p.traits.slow_fall || self.p.traits.lift > 0 {
+            self.p.fall = 0.0;
         }
+        let feet = self.p.pos.map(|v| v.floor() as i32);
         let b = self.bounds(self.p.pose);
         let (lo, hi) = (b.min_position(), b.max_position());
         let lo = [lo.x + 1e-5, lo.y + 1e-5, lo.z + 1e-5].map(|v| v.floor() as i32);
         let hi = [hi.x - 1e-5, hi.y - 1e-5, hi.z - 1e-5].map(|v| v.floor() as i32);
         for (x, y, z) in cells(lo, hi) {
             let hold = self.g.feel(x, y, z).hold;
-            if hold != [0.0; 3] {
+            self.p.snowed |= hold == POWDER;
+            // Powder snow holds only those whose feet are in it.
+            if hold != [0.0; 3] && !self.p.flying && (hold != POWDER || [x, y, z] == feet) {
                 (self.p.hold, self.p.fall) = (hold, 0.0);
             }
         }
@@ -694,7 +710,7 @@ impl<G: Ground> LivingAirWorld for Body<'_, G> {
         self.jumping
     }
     fn was_in_powder_snow(&self) -> bool {
-        false
+        self.p.snowed
     }
     fn can_walk_powder_snow(&mut self) -> Never<bool> {
         Ok(self.p.traits.snow)

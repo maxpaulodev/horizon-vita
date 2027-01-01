@@ -282,6 +282,10 @@ pub fn dress(m: &Mob, out: &mut Vec<Dress>) {
     if m.species == S::Creeper && m.is(flag::CHARGED) {
         put!("creeper#armor", "creeper/creeper_armor", white, true, 110);
     }
+    // `LivingEntityRenderer.isBodyVisible`: of who is invisible one sees the eyes that glow, and what is on him.
+    if m.ills.has(crate::effects::INVISIBLE) {
+        out.iter_mut().filter(|d| !d.bright).for_each(|d| d.alpha = 0);
+    }
     clothe(m, out);
 }
 /// A saddle, armour, a carpet: what it wears over its skin (`EquipmentLayerRenderer`).
@@ -415,6 +419,7 @@ pub fn wardrobe() -> Vec<(String, Vec<String>)> {
 /// The rest of them.
 #[rustfmt::skip]
 pub const WARDROBE: &[(&str, &[&str])] = &[
+    ("player#main", &["player/wide/steve"]),
     ("pig#main", &["pig/pig_temperate", "pig/pig_warm"]),
     ("cold_pig#main", &["pig/pig_cold"]),
     ("pig_baby#main", &["pig/pig_temperate_baby", "pig/pig_warm_baby", "pig/pig_cold_baby"]),

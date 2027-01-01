@@ -31,6 +31,7 @@ pub mod recordings;
 pub mod rules;
 pub mod sim;
 pub mod sound;
+pub mod person;
 pub mod spear;
 pub mod special;
 pub mod specks;

@@ -43,12 +43,15 @@ pub struct Arrow {
 }
 /// What an arrow leaves on whoever it hits: `Arrow.doPostHurtEffects`, an eighth of what the bottle holds.
 pub(super) fn tip(arrow: &Stack) -> Option<Effect> {
+    tips(arrow).first().copied()
+}
+fn tips(arrow: &Stack) -> Vec<Effect> {
     if arrow.name() == "spectral_arrow" {
-        return Some(Effect::new(effects::GLOWING, 200, 0));
+        return vec![Effect::new(effects::GLOWING, 200, 0)];
     }
     let e = arrow.more.get();
     let all = effects::of_potion(e.potion, &e.effects);
-    all.first().map(|t| Effect { ticks: if wares::effects()[t.kind as usize].instant { 1 } else { (t.ticks / 8).max(1) }, ..*t })
+    all.iter().map(|t| Effect { ticks: if wares::effects()[t.kind as usize].instant { 1 } else { (t.ticks / 8).max(1) }, ..*t }).collect()
 }
 /// What a lingering potion leaves hanging (`AreaEffectCloud`).
 #[derive(Clone, Debug)]
@@ -350,6 +353,8 @@ impl Sim {
         if struck {
             if let Some(e) = a.ill {
                 m.affect(e, 1.0, &mut events);
+                // The turtle master's have two.
+                tips(&a.what).into_iter().skip(1).for_each(|e| m.affect(e, 1.0, &mut events));
             }
             if a.burns {
                 m.fire = m.fire.max(100);

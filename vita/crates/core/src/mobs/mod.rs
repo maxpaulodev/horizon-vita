@@ -837,6 +837,13 @@ impl Mob {
             return false;
         }
         let Some(amount) = ways::struck(self, amount, by, events) else { return false };
+        let amount = amount * (1.0 - 0.2 * self.ills.level(effects::RESISTANCE) as f32).max(0.0);
+        // `InfestedMobEffect.onMobHurt`.
+        if self.ills.has(effects::INFESTED) && self.random.float() <= 0.1 {
+            for _ in 0..1 + self.random.int(2) {
+                events.push(Event::Birth { species: Species::Silverfish, at: [self.at[0], self.at[1] + self.height() as f64 / 2.0, self.at[2]], size: 0, look: 0, baby: false, by: 0 });
+            }
+        }
         let whole = std::mem::replace(&mut self.last_hurt, amount);
         let amount = if again { (amount - whole).max(0.0) } else { amount };
         // `CombatRules.getDamageAfterAbsorb`, and then what the armour is enchanted with.
@@ -883,7 +890,17 @@ impl Mob {
         use effects as fx;
         let undead = self.kind().undead;
         let spider = matches!(self.species, Species::Spider | Species::CaveSpider);
-        if undead && matches!(e.kind, fx::POISON | fx::REGENERATION) || spider && e.kind == fx::POISON || !self.alive() {
+        // The tags `immune_to_*`.
+        let immune = match e.kind {
+            fx::POISON => undead || spider || matches!(self.species, Species::Nautilus),
+            fx::REGENERATION => undead,
+            fx::FREEZING => undead || self.species == Species::PolarBear,
+            fx::WEAKNESS => self.species == Species::Parched,
+            fx::OOZING => self.species == Species::Slime,
+            fx::INFESTED => self.species == Species::Silverfish,
+            _ => false,
+        };
+        if immune || !self.alive() {
             return;
         }
         match e.kind {
@@ -900,9 +917,6 @@ impl Mob {
     pub fn arm_with(&mut self, name: &str) {
         self.held = Thing::named(name);
         self.might = self.kind().damage + self.held.map_or(0.0, |t| t.item().damage - 1.0).max(0.0);
-    }
-    pub fn slowed(&self) -> bool {
-        self.ills.has(effects::FREEZING)
     }
     fn cry(&self, cry: Cry) -> Event {
         let high = match self.species {
@@ -1376,7 +1390,7 @@ impl Mob {
         let e = self.eye().map(|v| v.floor() as i32);
         let open = cx.w.light(e[0], e[1], e[2]).0 == 15;
         let rained = cx.rain && open && crate::sim::falls(cx.w.grass(e[0], e[2])) == crate::sim::Falls::Rain;
-        let proof = matches!(self.species, S::Warden | S::Vex);
+        let proof = matches!(self.species, S::Warden | S::Vex) || self.ills.has(effects::FIREPROOF);
         if rained || self.wades || proof {
             self.fire = 0;
         }
@@ -1401,7 +1415,7 @@ impl Mob {
         let k = self.kind();
         let fish = matches!(k.goes, Goes::Fish | Goes::Squid) || self.species == S::Nautilus;
         let either = k.undead || matches!(self.species, S::Frog | S::Turtle | S::Guardian | S::ElderGuardian | S::IronGolem | S::SulfurCube);
-        let choking = if fish { !self.wet } else { !either && self.under };
+        let choking = if fish { !self.wet } else { !either && self.under && !self.ills.has(effects::BREATHING) };
         // Axolotls live a while on land, but not in the rain; dolphins have all their breath back at once.
         let choking = if self.species == S::Axolotl { !self.wet && !rained } else { choking };
         self.air = match self.species {
@@ -1436,9 +1450,11 @@ impl Mob {
         }
         // `LivingEntity.aiStep`: loose snow freezes most of them, and slows them before it does.
         let chilly = !(k.undead || self.species == S::PolarBear || self.fire > 0);
-        self.frozen = if chilly && cx.block(self.at.map(|v| (v + 0.1).floor() as i32)) == "powder_snow" { (self.frozen + 1).min(140) } else { (self.frozen - 2).max(0) };
+        let icy = self.ills.has(effects::FREEZING);
+        let cold = icy as i32 + (cx.block(self.at.map(|v| (v + 0.1).floor() as i32)) == "powder_snow") as i32;
+        self.frozen = if chilly && cold > 0 { (self.frozen + cold).min(140) } else { (self.frozen - 2).max(0) };
         if self.frozen == 140 && self.age % 40 == 0 {
-            self.damage(1.0, None, None, cx.events);
+            self.damage(if icy { 1.5 } else { 1.0 }, None, None, cx.events);
         }
         if self.fire > 0 {
             self.fire -= 1;
@@ -1449,7 +1465,7 @@ impl Mob {
         if !self.ills.is_empty() {
             let f = self.ills.tick();
             self.health = (self.health + f.heals).min(self.most);
-            let bitten = f.poison && self.health > 1.0 || f.wither || self.ills.has(effects::FREEZING) && self.age % 40 == 0;
+            let bitten = f.poison && self.health > 1.0 || f.wither;
             if bitten && self.damage(1.0, None, None, cx.events) {
                 self.scare(false);
             }
@@ -1473,7 +1489,7 @@ impl Mob {
             flames |= i.kind == Kind::Fire && y >= feet;
             floor |= i.block == "magma_block" && y < self.at[1].ceil() as i32 && self.on_ground && !matches!(self.species, S::Frostbite);
         }
-        let proof = matches!(self.species, S::Warden | S::Vex);
+        let proof = matches!(self.species, S::Warden | S::Vex) || self.ills.has(effects::FIREPROOF);
         let (flames, floor) = (flames && !proof, floor && !proof);
         if flames && !self.wades {
             self.fire = self.fire.max(160);

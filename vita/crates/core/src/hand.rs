@@ -151,6 +151,27 @@ pub fn shield(left: bool, blocks: bool) -> Mat4 {
 pub fn trident(left: bool) -> Mat4 {
     if left { special([0.0, -90.0, 25.0], [-13.0, 17.0, 1.0], 1.0) } else { special([0.0, -90.0, 25.0], [-3.0, 17.0, 1.0], 1.0) }
 }
+/// The two in the hands of somebody else (`thirdperson_righthand` and the left hand's, which is seen in a mirror).
+pub fn shield_afar(left: bool, blocks: bool) -> Mat4 {
+    match (left, blocks) {
+        (false, false) => special([0.0, 90.0, 0.0], [10.0, 6.0, -4.0], 1.0),
+        (true, false) => special([0.0, -90.0, 0.0], [-10.0, 6.0, 12.0], 1.0),
+        (false, true) => special([45.0, 155.0, 0.0], [-3.49, 11.0, -2.0], 1.0),
+        (true, true) => special([45.0, -155.0, 0.0], [-11.51, 7.0, 2.5], 1.0),
+    }
+}
+pub fn trident_afar(left: bool, thrown: bool) -> Mat4 {
+    match (left, thrown) {
+        (false, false) => special([0.0, 60.0, 0.0], [11.0, 17.0, -2.0], 1.0),
+        (true, false) => special([0.0, -60.0, 0.0], [-3.0, 17.0, 12.0], 1.0),
+        (false, true) => special([0.0, 90.0, 180.0], [8.0, -17.0, 9.0], 1.0),
+        (true, true) => special([0.0, -90.0, -180.0], [-8.0, -17.0, -7.0], 1.0),
+    }
+}
+/// `models/item/spear_in_hand.json`, which is the same in both hands.
+pub fn spear_afar() -> Mat4 {
+    chain(&[moved([0.0, 2.0 / 16.0, 2.0 / 16.0]), turned(0, 5.0), turned(1, 270.0), turned(2, -40.0), sized([1.7, 1.7, 0.85])])
+}
 fn special(turn: [f32; 3], at: [f32; 3], size: f32) -> Mat4 {
     chain(&[moved(at.map(|v| v / 16.0)), turned(0, turn[0]), turned(1, turn[1]), turned(2, turn[2]), sized([size; 3]), moved([-0.5; 3]), sized([1.0 / 16.0, -1.0 / 16.0, -1.0 / 16.0])])
 }

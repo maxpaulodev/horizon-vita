@@ -151,6 +151,10 @@ impl Sim {
             }
         }
         self.player.sit(at);
+        // `AbstractNautilus.applyEffects`.
+        if self.mobs.iter().any(|m| m.id == id && matches!(m.species, Species::Nautilus | Species::ZombieNautilus)) && (self.ticks % 40 == 0 || !self.ills.has(effects::NAUTILUS)) {
+            self.feel(effects::Effect::new(effects::NAUTILUS, 60, 0), 1.0);
+        }
         // `Entity.removeVehicle` of who is under water on what cannot swim there.
         let drowned = self.mobs.iter().find(|m| m.id == id).is_some_and(|m| m.under && !matches!(m.species, Species::SkeletonHorse | Species::ZombieHorse | Species::Nautilus | Species::ZombieNautilus));
         if thrown || drowned {

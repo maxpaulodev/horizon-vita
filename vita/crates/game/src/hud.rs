@@ -1,4 +1,5 @@
 //! What lies over the world: the bar, hearts, the bag, the menu and the numbers.
+use crate::bag::Room;
 use crate::app::{App, Draft, Entry, GRAPHICS, HINT, MENU, SCENES, Screen};
 use crate::worlds::{Page, Worlds};
 use crate::render::{HEIGHT, Renderer, Sheet, Stats, WIDTH};
@@ -155,9 +156,9 @@ pub fn lore(s: &Stack, blocks: &Blocks) -> Vec<(String, [u8; 4])> {
     out
 }
 /// What lies over the eyes: frost, a pumpkin, a spyglass, and a totem that has just saved one.
-fn veils(r: &mut Renderer, sim: &Sim) {
+fn veils(r: &mut Renderer, sim: &Sim, first: bool) {
     let (w, h) = (WIDTH as f32, HEIGHT as f32);
-    if sim.zoom() < 0.5 {
+    if first && sim.zoom() < 0.5 {
         if let Some(p) = art::named("misc/spyglass_scope") {
             let side = h * 1.05;
             let (x, y) = ((w - side) / 2.0, (h - side) / 2.0);
@@ -166,7 +167,7 @@ fn veils(r: &mut Renderer, sim: &Sim) {
                 r.rect(a, 0.0, b - a, h, [0, 0, 0, 255]);
             }
         }
-    } else if sim.inventory.armor[0].name() == "" && !sim.inventory.armor[0].empty() && let Some(p) = art::named("misc/pumpkinblur") {
+    } else if first && sim.inventory.armor[0].name() == "" && !sim.inventory.armor[0].empty() && let Some(p) = art::named("misc/pumpkinblur") {
         r.picture(0.0, 0.0, w, h, p);
     }
     if sim.frozen > 0 && let Some(p) = art::named("misc/powder_snow_outline") {
@@ -177,10 +178,6 @@ fn veils(r: &mut Renderer, sim: &Sim) {
         let t2 = (40 - sim.revived) as f32 / 40.0;
         let size = 60.0 + 260.0 * (t2 * std::f32::consts::PI).sin();
         r.picture((w - size) / 2.0, (h - size) / 2.0, size, size, art::icon(t));
-    }
-    if sim.spin > 0 || sim.ills.has(fx::NAUSEA) {
-        let t = (sim.ticks as f32 * 0.2).sin() * 20.0 + 40.0;
-        r.rect(0.0, 0.0, w, h, [60, 120, 60, if sim.spin > 0 { 0 } else { t as u8 }]);
     }
 }
 /// A book's page: 114 pixels to a line and fourteen lines (`BookViewScreen`).
@@ -317,9 +314,10 @@ fn cloth(r: &mut Renderer, [x, y, size]: [f32; 3], name: &str, layers: &[(u8, u8
         r.bent_late(corners, art::Patch(p.0 + 1, p.1 + 1, 20, 40), [c[0], c[1], c[2], 255]);
     }
 }
+/// The green of grass and leaves and the blue of water where there is no land around.
+pub const TINTS: [[f32; 3]; 4] = [[1.0; 3], [0.49, 0.74, 0.4], [0.36, 0.66, 0.26], [0.25, 0.46, 0.89]];
 /// A block as the game shows it in a slot: its shape turned, seen from the front, lit from the upper left.
 fn block(r: &mut Renderer, x: f32, y: f32, size: f32, id: u16, name: &str, models: &Models) {
-    const TINTS: [[f32; 3]; 4] = [[1.0; 3], [0.49, 0.74, 0.4], [0.36, 0.66, 0.26], [0.25, 0.46, 0.89]];
     let state = &models.states[id as usize];
     let uv = |tile: u16, uv: [u8; 2]| models.uv(tile, uv).map(|v| v as f32 / 65535.0);
     let color = |t: usize, k: f32| {
@@ -490,20 +488,30 @@ pub fn draw(app: &mut App, s: &Stats) {
     if sim.slept > 0 {
         r.rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, [0, 0, 0, (sim.slept * 255 / 20).min(255) as u8]);
     }
+    let room = Room { sim, blocks, models, world: &app.stream };
     if let Screen::Window(hands) = &app.screen {
-        hands.draw(r, sim, blocks, models);
+        hands.draw(r, room);
         r.overlay();
         return;
     }
-    veils(r, sim);
+    let first = app.camera == 0;
+    if let Screen::Creative(c) = &app.screen {
+        c.draw(r, room, &app.bars);
+        r.overlay();
+        return;
+    }
+    veils(r, sim, first);
     let (cx, cy) = (WIDTH as f32 / 2.0, HEIGHT as f32 / 2.0);
     // How far the next full blow is, for those that need long.
     let ready = sim.ready();
-    if app.screen == Screen::Play && !sim.dead() && ready < 1.0 {
+    if !first {
+        // `Hud.extractCrosshair`: only one's own eyes aim.
+    } else if app.screen == Screen::Play && !sim.dead() && ready < 1.0 {
         r.rect(cx - 16.0, cy + 22.0, 32.0, 4.0, [0, 0, 0, 120]);
         r.rect(cx - 16.0, cy + 22.0, 32.0 * ready, 4.0, [230, 230, 230, 230]);
     }
-    if app.screen == Screen::Play && !sim.dead() && pack().is_some() {
+    if !first {
+    } else if app.screen == Screen::Play && !sim.dead() && pack().is_some() {
         r.picture(cx - 15.0, cy - 15.0, 30.0, 30.0, art::picture(Picture::Crosshair));
     } else if app.screen == Screen::Play && !sim.dead() {
         for (w, h, c) in [(20.0, 4.0, [0, 0, 0, 90]), (4.0, 20.0, [0, 0, 0, 90]), (18.0, 2.0, [255, 255, 255, 220]), (2.0, 18.0, [255, 255, 255, 220])] {
@@ -655,7 +663,7 @@ pub fn draw(app: &mut App, s: &Stats) {
             }
         }
         Screen::Catalog(c) => c.draw(r, sim, blocks, models),
-        Screen::Window(_) => {}
+        Screen::Window(_) | Screen::Creative(_) => {}
         Screen::Book(page) => book(r, sim, *page),
         Screen::Menu(at) | Screen::Graphics(at) => {
             let first = matches!(app.screen, Screen::Menu(_));
@@ -678,6 +686,7 @@ pub fn draw(app: &mut App, s: &Stats) {
                     Entry::Volume => ("Sound", if app.volume == 0 { "Off".into() } else { format!("{}", app.volume) }),
                     Entry::Music => ("Music", if app.music == 0 { "Off".into() } else { format!("{}", app.music) }),
                     Entry::Numbers => ("Show FPS", on(app.numbers)),
+                    Entry::Camera => ("Camera", ["First person", "Third person, back", "Third person, front"][app.camera as usize].into()),
                     Entry::Help => ("Controls", String::new()),
                     Entry::Graphics => ("Graphics", String::new()),
                     Entry::Moving => ("Moving fire, water, lava", on(app.moving)),
@@ -718,11 +727,11 @@ pub fn draw(app: &mut App, s: &Stats) {
                 ("Triangle", "Inventory and crafting, or all items (creative)"),
                 ("Square", "Take the block looked at (creative)"),
                 ("Left / right", "Choose from the bar, or touch it"),
-                ("Down", "Throw away, held for all (survival); bag (creative)"),
+                ("Down", "Throw away, held for all (survival); inventory (creative)"),
                 ("Square", "Swap the two hands (survival)"),
                 ("Up", "Run on or off"),
                 ("Start", "Menu"),
-                ("Select", "FPS and other numbers"),
+                ("Select", "Camera; held: FPS and other numbers"),
                 ("In a window", "X take or put, Square half or one, Triangle send"),
                 ("On a mount", "Hold X to leap, Circle to get off, L with Circle: its bag"),
             ];

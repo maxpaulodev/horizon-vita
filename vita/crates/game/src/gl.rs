@@ -30,6 +30,7 @@ pub const WRAP_S: u32 = 0x2802;
 pub const WRAP_T: u32 = 0x2803;
 pub const CLAMP_TO_EDGE: i32 = 0x812f;
 pub const COLOR_AND_DEPTH: u32 = 0x4100;
+pub const DEPTH_ONLY: u32 = 0x100;
 pub const ARRAY_BUFFER: u32 = 0x8892;
 pub const ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
 pub const STREAM_DRAW: u32 = 0x88e0;
@@ -70,7 +71,6 @@ unsafe extern "C" {
     pub fn glUseProgram(p: u32);
     fn glGetUniformLocation(p: u32, name: *const c_char) -> i32;
     pub fn glUniform1f(at: i32, x: f32);
-    pub fn glUniform2f(at: i32, x: f32, y: f32);
     pub fn glUniform3f(at: i32, x: f32, y: f32, z: f32);
     pub fn glUniformMatrix4fv(at: i32, n: i32, transpose: u8, m: *const f32);
     pub fn glGenBuffers(n: i32, out: *mut u32);

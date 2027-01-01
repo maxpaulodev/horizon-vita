@@ -101,6 +101,62 @@ pub fn jabbed(lowered: f32, swing: f32) -> Mat4 {
         moved([0.0, 0.0, -0.25 * (end - middle)]),
     ])
 }
+/// `SpearAnimations.thirdPersonAttackHand`: how far a jab turns the arm, degrees.
+pub fn thrust(swing: f32) -> f32 {
+    90.0 * sine(part(swing, 0.0, 0.05)) - 120.0 * part(swing, 0.05, 0.2).powi(2) + 30.0 * steep(part(swing, 0.4, 1.0))
+}
+/// `SpearAnimations.thirdPersonHandUse`: what the arm does under a spear that has been raised for `held` ticks, degrees
+/// up, inward and round.
+pub fn brace(s: &Spear, held: f32) -> [f32; 3] {
+    let u = Use::of(s, held);
+    let (first, middle, last) = (part(u.up, 0.0, 0.5), part(u.up, 0.5, 0.8), part(u.up, 0.8, 1.0));
+    [-40.0 * first + 30.0 * middle - 20.0 * last + 20.0 * u.lower + 10.0 * u.back + 0.6 * u.slow * u.much, u.fast * u.much, u.slow * u.much * 0.5]
+}
+/// `UseParams`, as far as it is seen from outside.
+struct Use {
+    up: f32,
+    sway: f32,
+    lower: f32,
+    back: f32,
+    much: f32,
+    slow: f32,
+    fast: f32,
+}
+impl Use {
+    fn of(s: &Spear, held: f32) -> Self {
+        let ends = |n: i32| (n + s.delay) as f32;
+        let sway = part(held, ends(s.unseats.0) - 20.0, ends(s.unseats.0));
+        let back = part(held, ends(s.hurts.0) - 5.0, ends(s.hurts.0));
+        Self {
+            up: part(held, 0.0, s.delay as f32),
+            sway,
+            lower: 1.0 - (1.0 - springy(part(held - 20.0, ends(s.throws.0) - 40.0, ends(s.throws.0)))).powi(3),
+            back,
+            much: 2.0 * (1.0 - (sway - 1.0).powi(2)).sqrt() - 2.0 * (1.0 - (1.0 - back * back).sqrt()),
+            slow: (held * 19.0).to_radians().sin(),
+            fast: (held * 30.0).to_radians().sin(),
+        }
+    }
+}
+/// How far a spear goes ahead in the hand (`KineticWeapon.forwardMovement`).
+const AHEAD: f32 = 0.38;
+/// `SpearAnimations.thirdPersonAttackItem`.
+pub fn stabbed(swing: f32) -> Mat4 {
+    let by = part(swing, 0.05, 0.2).powi(2) - steep(part(swing, 0.4, 1.0));
+    chain(&[about(turned(0, -70.0 * by), [0.0, -0.125, 0.125]), moved([0.0, AHEAD * by, 0.0])])
+}
+/// `SpearAnimations.thirdPersonUseItem`: levelled at whoever comes.
+pub fn levelled(s: &Spear, held: f32, struck: f32, left: bool) -> Mat4 {
+    let u = Use::of(s, held);
+    let quart = |x: f32| 1.0 - (1.0 - x).powi(4);
+    let feels = 0.4 * (quart(part(struck, 1.0, 3.0)) - sine(part(struck, 3.0, 10.0)));
+    let up = 1.0 - past(1.0 - u.up);
+    chain(&[
+        moved([0.0, -feels * 0.4, -AHEAD * (up - u.back) + feels]),
+        about(turned(0, -70.0 * (u.up - u.back)), [0.0, -0.03125, 0.125]),
+        about(turned(1, if left { -90.0 } else { 90.0 } * (u.up - u.sway)), [0.0, 0.0, 0.125]),
+    ])
+}
 /// `ItemInHandRenderer.applyBrushTransform`, `left` ticks before the brush is put down.
 pub fn brushed(lowered: f32, left: f32) -> Mat4 {
     let turn = -15.0 + 75.0 * ((1.0 - left / 10.0) * PI * 2.0).cos();

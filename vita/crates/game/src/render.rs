@@ -108,6 +108,7 @@ struct Terrain {
     fog: i32,
     sky: i32,
     bright: i32,
+    least: i32,
     fog_color: i32,
 }
 
@@ -156,6 +157,11 @@ pub struct Scene {
     pub daylight: f32,
     /// How much the dark is lifted, 0 to 1.
     pub bright: f32,
+    /// The light there is anywhere, and how well one sees by night.
+    pub least: f32,
+    pub night: f32,
+    /// What lies thickly before the eyes.
+    pub haze: Option<Haze>,
     /// How far grass and flowers are drawn.
     pub plants: f32,
     /// In ticks, for the sun, the moon and the stars.
@@ -169,6 +175,18 @@ pub struct Scene {
     pub rain: f32,
     pub thunder: f32,
 }
+
+/// Lava or powder snow around the head, or blindness: from where to where it takes all, its own colour if it has one, and how
+/// far it takes the light (`FogEnvironment`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Haze {
+    pub near: f32,
+    pub far: f32,
+    pub color: Option<Vec3>,
+    pub dark: f32,
+}
+/// Beyond this the open sky still shows.
+const THICK: f32 = 64.0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -201,7 +219,10 @@ pub struct Renderer {
     pub moving: Moving,
     sky: Vec<Corner>,
     quads: u32,
-    hud_buffer: u32,
+    /// Two of them take turns: a screen may be drawn in two parts.
+    hud_buffers: [u32; 2],
+    /// For a figure on the overlay.
+    figure_buffers: [u32; 2],
     text: Vec<HudVertex>,
     /// Which sheet the overlay's corners from here on use.
     runs: Vec<(Sheet, usize)>,
@@ -224,7 +245,7 @@ pub struct Renderer {
     /// Where the culler has been, and how it looked.
     pub open: Open,
     projection: math::Mat4,
-    fog: (f32, f32),
+    fog: [f32; 3],
     /// Whether faces that look alike are drawn as one from afar.
     pub joined: bool,
     /// Where it last looked from, and whether anything has changed since.
@@ -325,7 +346,7 @@ impl Renderer {
     pub fn new(h: &Header) -> Result<Self, String> {
         let terrain = |name: &str, define: &str| -> Result<Terrain, String> {
             let program = Program::new(name, shader!("terrain.vert"), &format!("{define}{}", shader!("terrain.frag")), &[c"aPosition", c"aLight", c"aTexcoord", c"aColor"])?;
-            Ok(Terrain { viewproj: program.uniform(c"viewproj"), origin: program.uniform(c"origin"), fog: program.uniform(c"fog"), sky: program.uniform(c"sky"), bright: program.uniform(c"bright"), fog_color: program.uniform(c"fogColor"), program })
+            Ok(Terrain { viewproj: program.uniform(c"viewproj"), origin: program.uniform(c"origin"), fog: program.uniform(c"fog"), sky: program.uniform(c"sky"), bright: program.uniform(c"bright"), least: program.uniform(c"least"), fog_color: program.uniform(c"fogColor"), program })
         };
         let passes = [terrain("terrain", "")?, terrain("plants", "#define CUTOUT\n")?, terrain("water", "#define WATER\n")?];
         let plain = terrain("far land", "#define FAR\n").map_err(|e| crate::platform::log(&format!("no far land: {e}"))).ok();
@@ -338,12 +359,13 @@ impl Renderer {
         let font = texture(&[font::sheet()], [font::side(); 2], NEAREST);
         let art = texture(&[art::sheet()], art::size(), NEAREST);
         crate::platform::log("start: textures");
-        let (mut hud_buffer, mut moving_buffers) = (0, [0; 7]);
+        let (mut hud_buffers, mut figure_buffers, mut moving_buffers) = ([0; 2], [0; 2], [0; 7]);
         unsafe {
-            glGenBuffers(1, &mut hud_buffer);
+            glGenBuffers(2, hud_buffers.as_mut_ptr());
+            glGenBuffers(2, figure_buffers.as_mut_ptr());
             glGenBuffers(7, moving_buffers.as_mut_ptr());
         }
-        Ok(Self { passes, plain, far: HashMap::default(), sights: Vec::new(), frustum: Frustum::everywhere(), #[cfg(not(target_os = "vita"))] bare: false, arrived: false, hud, models, models_at, atlas, atlas_size: h.atlas_size as usize, moves: h.moves.clone(), shown: vec![(0, 0); h.moves.len()], stirring: 0, font, art, charts: Vec::new(), moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffer, text: Vec::new(), runs: Vec::new(), late: Default::default(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), scout: Culler::default(), open: Open::default(), projection: math::moved([0.0; 3]), fog: (0.0, 1.0), joined: true, scouted: ([i32::MAX; 3], true), frame: 0, wanted: Vec::new(), min_section: h.min_section, sections: h.sections as i32 })
+        Ok(Self { passes, plain, far: HashMap::default(), sights: Vec::new(), frustum: Frustum::everywhere(), #[cfg(not(target_os = "vita"))] bare: false, arrived: false, hud, models, models_at, atlas, atlas_size: h.atlas_size as usize, moves: h.moves.clone(), shown: vec![(0, 0); h.moves.len()], stirring: 0, font, art, charts: Vec::new(), moving_buffers, moving: Moving::default(), sky: Vec::new(), quads, hud_buffers, figure_buffers, text: Vec::new(), runs: Vec::new(), late: Default::default(), columns: Map::default(), uploads: VecDeque::new(), culler: Culler::default(), scout: Culler::default(), open: Open::default(), projection: math::moved([0.0; 3]), fog: [0.0, 1.0, 0.0], joined: true, scouted: ([i32::MAX; 3], true), frame: 0, wanted: Vec::new(), min_section: h.min_section, sections: h.sections as i32 })
     }
 
     /// The place of a map on the art sheet, whose lowest rows are kept for them; sixteen at most are there at once.
@@ -527,7 +549,7 @@ impl Renderer {
     /// is only into the dark of a cave that goes on, the walls they end in there are enough.
     fn far_look(&mut self, s: &Scene, eye: Vec3) {
         self.sights.clear();
-        let Some(mut reach) = s.reach.filter(|_| !s.under_water) else { return };
+        let Some(mut reach) = s.reach.filter(|_| !s.under_water && s.haze.is_none_or(|h| h.far > THICK)) else { return };
         let here = [eye[0], eye[2]].map(|v| (v / 16.0).floor() as i32);
         if eye[1] < 60.0 {
             let mut edge = self.culler.seen.iter().filter(|v| (v.x - here[0]).pow(2) + (v.z - here[1]).pow(2) >= (s.radius - 1).pow(2)).peekable();
@@ -614,12 +636,15 @@ impl Renderer {
 
     /// Draws one of the lists of moving things.
     fn batch(&self, list: usize, count: usize, sheet: Sheet) {
+        self.batch_of(self.moving_buffers[list], count, sheet);
+    }
+    fn batch_of(&self, buffer: u32, count: usize, sheet: Sheet) {
         if count == 0 {
             return;
         }
         unsafe {
             glBindTexture(TEXTURE_2D, self.sheet(sheet));
-            glBindBuffer(ARRAY_BUFFER, self.moving_buffers[list]);
+            glBindBuffer(ARRAY_BUFFER, buffer);
             for (i, (n, kind, norm, at)) in [(3, FLOAT, 0, 0), (2, FLOAT, 0, 12), (4, UNSIGNED_BYTE, 1, 20)].into_iter().enumerate() {
                 glVertexAttribPointer(i as u32, n, kind, norm, 24, at as *const c_void);
             }
@@ -633,11 +658,11 @@ impl Renderer {
             Sheet::Art => self.art,
         }
     }
-    fn use_models(&self, m: &math::Mat4, fog: (f32, f32), color: [f32; 3]) {
+    fn use_models(&self, m: &math::Mat4, fog: Vec3, color: Vec3) {
         unsafe {
             glUseProgram(self.models.0);
             glUniformMatrix4fv(self.models_at[0], 1, 0, m.as_ptr());
-            glUniform2f(self.models_at[1], fog.0, fog.1);
+            glUniform3f(self.models_at[1], fog[0], fog[1], fog[2]);
             glUniform3f(self.models_at[2], color[0], color[1], color[2]);
             glBindBuffer(ELEMENT_ARRAY_BUFFER, self.quads);
             (0..3).for_each(|i| glEnableVertexAttribArray(i));
@@ -648,7 +673,11 @@ impl Renderer {
     pub fn look(&mut self, s: &Scene) {
         self.upload();
         let far = s.reach.unwrap_or((s.radius * 16) as f32);
-        let fog = if s.under_water { (2.0, 1.0 / 22.0) } else { (far * 0.72, 1.0 / (far * 0.26)) };
+        let fog = match s.haze {
+            Some(h) if h.far < far => [h.near, 1.0 / (h.far - h.near), 1.0],
+            _ if s.under_water => [2.0, 1.0 / 22.0, 0.0],
+            _ => [far * 0.72, 1.0 / (far * 0.26), 0.0],
+        };
         let whole = s.eye.map(|v| v as f32);
         let m = math::mul(&math::perspective((70.0 * s.wide).to_radians(), WIDTH as f32 / HEIGHT as f32, 0.05, far * 1.8 + 64.0), &math::mul(&s.sway, &math::view(s.yaw, s.pitch)));
         let (lo, n) = (self.min_section, self.sections);
@@ -656,7 +685,7 @@ impl Renderer {
         self.frustum = Frustum::new(&m);
         // What one has just left stays until far land has taken its place.
         self.culler.run(whole, &self.frustum, s.radius + s.reach.is_some() as i32, (lo, lo + n), |x, y, z| columns.get(&(x, z)).map(|c| c.links[(y - lo) as usize]));
-        self.culler.within(whole, fog.0 + 1.0 / fog.1);
+        self.culler.within(whole, fog[0] + 1.0 / fog[1]);
         self.far_look(s, whole);
         self.open.fill(&self.culler.seen);
         (self.projection, self.fog) = (m, fog);
@@ -683,7 +712,12 @@ impl Renderer {
         // `FogRenderer.computeFogColor`: it gets dark over the last 32 blocks above the bottom of the world.
         let floor = (self.min_section * 16) as f64;
         let deep = ((32.0 + floor - s.eye[1]) / 32.0).clamp(0.0, 1.0) as f32;
-        color = color.map(|c| c * (1.0 - deep).powi(2));
+        color = color.map(|c| c * (1.0 - s.haze.map_or(deep, |h| deep.max(h.dark))).powi(2));
+        let most = color.iter().fold(0.0, |a: f32, c| a.max(*c));
+        if !s.under_water && most > 0.0 {
+            color = color.map(|c| c + (c / most - c) * s.night);
+        }
+        color = s.haze.and_then(|h| h.color).unwrap_or(color);
         let (m, fog) = (self.projection, self.fog);
         // Single precision holds from the section grid's point of view: the eye is kept to its own 512-block cell.
         let base = s.eye.map(|v| origin(v.floor() as i32));
@@ -716,7 +750,7 @@ impl Renderer {
         let bare = false;
         #[cfg(not(target_os = "vita"))]
         let bare = self.bare;
-        if !s.under_water && !bare {
+        if !s.under_water && !bare && s.haze.is_none_or(|h| h.far > THICK) {
             sky(&mut self.sky, s.time, color, dusk, day, s.rain);
         }
         let mv = &self.moving;
@@ -730,7 +764,7 @@ impl Renderer {
                 }
             }
         }
-        self.use_models(&m, (0.0, 0.0), color);
+        self.use_models(&m, [0.0; 3], color);
         unsafe {
             self.batch(0, counts[0], Sheet::Art);
             glDepthMask(1);
@@ -743,9 +777,10 @@ impl Renderer {
             let start = |t: &Terrain| {
                 glUseProgram(t.program.0);
                 glUniformMatrix4fv(t.viewproj, 1, 0, m.as_ptr());
-                glUniform2f(t.fog, fog.0, fog.1);
+                glUniform3f(t.fog, fog[0], fog[1], fog[2]);
                 glUniform1f(t.sky, s.daylight);
                 glUniform1f(t.bright, s.bright);
+                glUniform1f(t.least, s.least);
                 glUniform3f(t.fog_color, color[0], color[1], color[2]);
             };
             if let Some(p) = self.plain.as_ref().filter(|_| !self.sights.is_empty()) {
@@ -909,7 +944,7 @@ impl Renderer {
             if counts[4] + counts[5] > 0 {
                 // The hand is all outer faces of one shape: it needs no depth, only its back faces left out.
                 let hand = math::perspective(70f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 0.05, 10.0);
-                self.use_models(&hand, (0.0, 0.0), color);
+                self.use_models(&hand, [0.0; 3], color);
                 glDisable(DEPTH_TEST);
                 glEnable(CULL_FACE);
                 self.batch(5, counts[5], Sheet::Atlas);
@@ -999,6 +1034,37 @@ impl Renderer {
             glClear(COLOR_AND_DEPTH);
         }
     }
+    /// A figure on the overlay: what [`Self::moving`] holds, by a matrix of its own, over all that was gathered before.
+    pub fn stand(&mut self, m: &math::Mat4) {
+        self.settle();
+        self.overlay();
+        let lists = [&self.moving.art, &self.moving.atlas];
+        for (list, buffer) in lists.into_iter().zip(self.figure_buffers) {
+            if !list.is_empty() {
+                unsafe {
+                    glBindBuffer(ARRAY_BUFFER, buffer);
+                    glBufferData(ARRAY_BUFFER, size_of_val(&list[..]) as Size, list.as_ptr().cast(), STREAM_DRAW);
+                }
+            }
+        }
+        unsafe {
+            glDepthMask(1);
+            glClear(DEPTH_ONLY);
+            glEnable(DEPTH_TEST);
+            glEnable(CULL_FACE);
+            glDisable(BLEND);
+        }
+        self.use_models(m, [0.0; 3], [0.0; 3]);
+        self.batch_of(self.figure_buffers[0], self.moving.art.len(), Sheet::Art);
+        self.batch_of(self.figure_buffers[1], self.moving.atlas.len(), Sheet::Atlas);
+        unsafe {
+            glDisable(DEPTH_TEST);
+            glDisable(CULL_FACE);
+            glEnable(BLEND);
+        }
+        let mv = &mut self.moving;
+        [&mut mv.art, &mut mv.atlas, &mut mv.lids, &mut mv.glass, &mut mv.hand_art, &mut mv.hand_atlas].into_iter().for_each(Vec::clear);
+    }
     /// Draws what [`Self::text`] and [`Self::rect`] gathered.
     pub fn overlay(&mut self) {
         if self.text.is_empty() {
@@ -1011,7 +1077,8 @@ impl Renderer {
             glEnable(BLEND);
             glBlendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA);
             glUseProgram(self.hud.0);
-            glBindBuffer(ARRAY_BUFFER, self.hud_buffer);
+            self.hud_buffers.swap(0, 1);
+            glBindBuffer(ARRAY_BUFFER, self.hud_buffers[0]);
             glBufferData(ARRAY_BUFFER, size_of_val(&self.text[..]) as Size, self.text.as_ptr().cast(), STREAM_DRAW);
             glBindBuffer(ELEMENT_ARRAY_BUFFER, self.quads);
             for (i, (n, kind, norm, at)) in [(2, FLOAT, 0, 0), (2, FLOAT, 0, 8), (4, UNSIGNED_BYTE, 1, 16)].into_iter().enumerate() {

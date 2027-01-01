@@ -56,13 +56,15 @@ The jar is your own game's, `.minecraft/versions/<version>/<version>.jar`. Copy 
 - **The game's own rules for blocks**, as Horizon has them (`horizon-world`'s `level`): water in stairs, slabs and fences, redstone with dust, repeaters, comparators, pistons, observers, plates and lamps, dispensers, droppers and hoppers, what falls when its support goes, what grows, spreads, burns and melts, and the light each block gives. This needs `land` and `game.hvp`; without them simpler rules of this project's own hold.
 - **Two modes:** creative (every block and item in the game's own tabs, with all potions, books and pictures there are, flying) and survival.
 - **Moving** as the game does, by Horizon's port of its code: running, sneaking along edges, swimming, currents, ladders, ice, honey, cobwebs and slime.
-- **Survival** with the game's own data: mining times and the tool each block wants, drops, every crafting recipe, furnace, blast furnace, smoker, stonecutter, hunger, armour, wear, blows that need time to gather, bow, bucket, fields and crops, bone meal, saplings that become trees, fire, TNT, sleep, experience. Beside the crafting grid is a list of all that can be made of what one has.
+- **Survival** with the game's own data: mining times and the tool each block wants, drops, every crafting recipe, furnace, blast furnace, smoker, stonecutter, hunger, armour, wear, blows that need time to gather, bow, bucket, fields and crops, bone meal, saplings that become trees, fire, TNT, sleep, experience. The recipe book lays out what can be made of what one has.
 - **Seventy mobs:** all that Minecraft's Overworld has by itself, with your own game's shapes, coats, motions, voices and loot, from pigs and foxes to guardians, the warden and the villagers. Each has the goals of its original, with their order, ranges and odds: they find their way on land, in water and in the air, breed, hunt in packs, shoot, cast spells, carry blocks off, make honey, and some can be tamed. Villagers have a bed, a workplace and hours for work, for the bell and for sleep; farmers sow and reap; a sulfur cube with a block inside is a ball. Without `game.hvp` there are eight, drawn by this project, one of them a creature of its own in the creeper's place.
 - **Each in its place:** who appears goes by the biome, the light, the ground and the building, as in the game: witches in their huts, guardians in monuments, villagers, golems and cats in villages, creakings at night in pale gardens. Spawners, trial spawners, bee nests and shriekers do their work; phantoms, traders and patrols come by themselves.
 - **Trade:** villagers and the wandering trader offer what the game's tables say, by trade, level and region. Prices follow demand and what they think of one; they learn, sell out, and restock at their work. Books, maps, tipped arrows, dyed leather and enchanted gear among them.
 - **Riding:** horses, donkeys, mules, camels, llamas, pigs and nautiluses, tamed, saddled, armoured and laden as in the game; boats and rafts, the five minecarts, and cushions to sit on.
 - **Leads, maps, compasses, clocks and bundles:** what is led follows, is tied to fences and tears loose; maps are drawn from the land as one walks, hang in frames, grow, are copied, locked and marked, and lead to treasure; compasses follow home, a lodestone or the place one died.
 - **Working blocks:** enchanting table, anvil, grindstone, smithing table, loom, cartography table, brewing stand, beacon, lectern, shelves, jukebox, campfire, decorated pots, shulker boxes and ender chests, signs one writes on with the console's keyboard, books, banners, frames, paintings and armour stands.
+- **The player himself** is seen from behind and from the front, and in the inventory, where he looks at the pointer: his body follows his head and his way, he sneaks, swims, flies, draws, blocks and throws as in the original, in armour with its dyes and trims, with wings and with what he holds in both hands.
+- **The game's own screens for the bag:** the inventory with what works on you beside it, the recipe book with its tabs, search, groups and ghosts, and the thirteen tabs of creative mode with the search, the saved bars and the place that destroys.
 - **What else is thrown, worn and blown:** potions of every sort and their effects, tridents, spears, maces, crossbows, shields, the other hand, wings and rockets, pearls and eyes, fishing, goat horns, brushes, spyglasses, totems, lightning.
 - **Particles:** 85 of the game's kinds with their pictures and motions, from the smoke of a torch to falling leaves, drips and fireflies. Fire, water, lava and all other textures that move do.
 - **Day and night** in twenty minutes, with sun, moon, stars and dusk. Rain, snow and thunder come and go.
@@ -79,14 +81,15 @@ The jar is your own game's, `.minecraft/versions/<version>/<version>.jar`. Copy 
 | R / L | Break, hit / place, use, open, feed; hold to eat or draw a bow |
 | ✕ | Jump; twice quickly to fly (creative) |
 | ◯ | Sneak, fly down |
-| △ | Inventory and crafting; in creative the lists of everything |
-| D-pad down | Throw one away, held all of it; in creative inventory and crafting |
+| △ | Inventory and crafting; in creative all there is, by its tabs |
+| D-pad down | Throw one away, held all of it; in creative the inventory |
 | □ | Swap hands; in creative take the block looked at |
 | D-pad left / right, or touch the bar | Choose what to hold |
 | D-pad up | Run on or off |
-| START / SELECT | Menu / fps |
+| START | Menu |
+| SELECT | Camera: one's own eyes, from behind, from the front; held: fps |
 
-In a window: ✕ takes or puts all, □ half or one, △ sends it to the other side, R throws it away, L puts it in the other hand, ◯ closes; touch works too. Left of the slots are the recipes.
+In a window: ✕ takes or puts all, □ half or one, △ sends it to the other side, R throws it away, L puts it in the other hand, ◯ closes; touch works too. The green book opens the recipes: ✕ lays one out on the grid, △ as many as go, □ shows the others of its group, R takes what is made, the right stick leafs through pages and tabs. In creative ✕ takes one, △ sends a whole stack to the bar, L and R go through the tabs, and in the search the line on top, or SELECT, asks for a word.
 
 The menu has saving, the mode, a new survival with empty hands, time, whether mobs come and how many (100% is as many as in the game, 50% to begin with), sound, music, a page for graphics (real land of 2 to 8 chunks, far land to 32 or none, an fps limit of 20 to 60 or none, brightness, moving textures, particles, how far grass is drawn, whether faces far off are joined, view bobbing, whether things on the ground are flat, whether an explosion opens its hole at once, fps) and the benchmark: twelve scenes in about five minutes, vsync off, every frame saved to `ux0:data/HorizonVita/bench-r<chunks>.csv`. `log.txt` beside it holds the results and any error. The first six scenes are the same in every version. The others play by the real rules: blocks put and taken, explosions, water and redstone, rain and particles, all of the game at once, and a walk into new land; they also tell how long a change took to be seen, how many chunks were lacking on the way, how much memory is in use and what the card takes. What they do to the land is taken back.
 
@@ -157,6 +160,7 @@ cargo run --release -p horizon-vita -- world.hvw out.png --mobs --press r:0.5,ri
 - A map redraws six columns a tick instead of sixteen, and on wide scales looks at four places for each of its points.
 - Boats and carts stand still beyond 112 blocks. Boats are not solid ground to stand on.
 - Frames and paintings are drawn within 64 blocks, what is written on signs within 24, what lies on shelves, fires and lecterns within 32.
+- The recipe book knows every recipe from the start, and furnaces have none. A spyglass stays in the hand for whoever looks from outside. Who glows has no outline.
 - The shine of what is enchanted is a tint that pulses, not the game's moving pattern. Fireworks have fewer sparks. The clouds of lingering potions are particles alone.
 - Where a structure is, for eyes of ender and maps to treasure, is worked out beside the game and known some ticks later.
 

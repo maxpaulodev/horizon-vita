@@ -370,7 +370,9 @@ impl Blocks {
                 None => Info::block(kin.get_key_value(block).map_or("", |k| k.0), s, &facts),
             };
             kin.get_mut(block).expect("just put there").states.push(i as u16);
-            info.push(new.state(s, whole, boxes(&s.boxes), boxes(&s.outline)));
+            // Powder snow has a shape only for who falls on it or wears the boots for it: `player::Trodden`.
+            let own = if block == "powder_snow" { NONE.with(Arc::clone) } else { boxes(&s.boxes) };
+            info.push(new.state(s, whole, own, boxes(if s.outline.is_empty() { &s.boxes } else { &s.outline })));
         }
         info[0] = Info { gives_way: true, hardness: -1.0, ..Default::default() };
         // One state of each block is the item: the most ordinary one there is.
@@ -787,6 +789,16 @@ pub fn exposure(w: &dyn World, from: [f64; 3], feet: [f64; 3], [wide, high]: [f3
         }
     }
     seen as f32 / all.max(1) as f32
+}
+/// How far one gets from a point that way before something solid, `most` at the most.
+pub fn way_to(w: &dyn World, a: [f64; 3], dir: [f64; 3], most: f64) -> f64 {
+    let mut near = most;
+    walk(a, dir, most, |at| {
+        let i = w.info(at[0], at[1], at[2])?;
+        let far = i.boxes.iter().filter_map(|o| enter(a, dir, std::array::from_fn(|i| o[i] as f64 + at[i % 3] as f64))).map(|e| e.0.max(0.0)).fold(f64::MAX, f64::min);
+        (far < most).then(|| near = near.min(far))
+    });
+    near
 }
 /// Whether nothing solid stands between two points.
 pub fn clear(w: &dyn World, a: [f64; 3], b: [f64; 3]) -> bool {

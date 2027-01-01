@@ -395,6 +395,29 @@ pub fn thing(out: &mut Vec<Vertex>, model: &str, skin: &str, ground: &Frame, lig
         wear(out, model, poses, frames, [skin.0, skin.1], art::size().map(|v| v as f32), light, 255);
     });
 }
+/// The player, and where his head and his two arms are.
+pub fn person(out: &mut Vec<Vertex>, skin: &str, h: &crate::person::Human, ground: &Frame, light: Vec3) -> Option<[Frame; 3]> {
+    let p = crate::pack::pack()?;
+    let (model, skin) = (p.model(key("player#main"))?, p.skin(key(skin))?);
+    DESK.with_borrow_mut(|Desk { poses, frames, .. }| {
+        poses.reset(&model.parts);
+        crate::person::pose(poses, h);
+        frame(model, poses, ground, frames);
+        wear(out, model, poses, frames, [skin.0, skin.1], art::size().map(|v| v as f32), light, 255);
+        let of = |name: &str| poses.keys.iter().position(|&k| k == key(name)).map(|i| frames[i]);
+        Some([of("head")?, of("right_arm")?, of("left_arm")?])
+    })
+}
+/// A model with a picture of the sheet on it that is no skin of its own.
+pub fn overlaid(out: &mut Vec<Vertex>, model: &str, skin: Patch, ground: &Frame, light: Vec3, pose: impl FnOnce(&mut Poses)) {
+    let Some(model) = crate::pack::pack().and_then(|p| p.model(key(model))) else { return };
+    DESK.with_borrow_mut(|Desk { poses, frames, .. }| {
+        poses.reset(&model.parts);
+        pose(poses);
+        frame(model, poses, ground, frames);
+        wear(out, model, poses, frames, [skin.0, skin.1], art::size().map(|v| v as f32), light, 255);
+    });
+}
 /// The space of the game's models where a thing is, sixteenths of a block with y down.
 pub fn space(at: Vec3, yaw: f32) -> Frame {
     Frame([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], at).turned(1, -yaw).sized([-1.0 / 16.0, -1.0 / 16.0, 1.0 / 16.0])

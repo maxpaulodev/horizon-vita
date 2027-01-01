@@ -701,9 +701,6 @@ impl Sim {
 
     /// `LivingEntity.addEffect`; `part` of it for what only comes from afar.
     pub fn feel(&mut self, e: Effect, part: f32) {
-        if !self.survival && !matches!(e.kind, fx::NIGHT_VISION | fx::SPEED | fx::JUMP | fx::LEVITATION | fx::SLOW_FALLING | fx::INVISIBLE | fx::HASTE | fx::DOLPHIN) {
-            return;
-        }
         match e.kind {
             fx::HEALTH => self.health = (self.health + ((4 << e.amp) as f32 * part + 0.5).floor()).min(self.strength()),
             fx::DAMAGE => self.harm(((6 << e.amp) as f32 * part + 0.5).floor(), Cause::Own),
@@ -726,7 +723,24 @@ impl Sim {
             c.1 > 0
         });
         self.spin = (self.spin - 1).max(0);
-        let freezing = self.ills.has(fx::FREEZING);
+        // `LivingEntity.aiStep`: seven seconds in powder snow, or with ice in the blood, and one freezes, unless leather keeps one warm.
+        let icy = self.ills.has(fx::FREEZING);
+        let warm = self.fire > 0 || self.inventory.armor.iter().any(|a| a.name().starts_with("leather_"));
+        let cold = self.player.snowed as i32 + icy as i32;
+        self.frozen = if warm || cold == 0 { (self.frozen - 2).max(0) } else { (self.frozen + cold).min(140) };
+        if self.frozen >= 140 && !warm && self.ticks.is_multiple_of(40) {
+            self.harm(if icy { 1.5 } else { 1.0 }, Cause::Own);
+        }
+        let v = self.player.velocity;
+        if self.player.snowed && v[0].hypot(v[2]) > 0.003 && self.random.int(2) == 0 {
+            let p = self.player.pos;
+            let mut r = || (self.random.float() * 2.0 - 1.0) / 12.0;
+            let way = [r(), 0.05, r()];
+            self.puff(Bit::Snowflake, [p[0], p[1].floor() + 1.0, p[2]], way);
+        }
+        self.gloom.tick(self.ills.left(fx::DARKNESS), [22, 22, 22]);
+        self.sway.tick(self.ills.left(fx::NAUSEA), [150, 20, 60]);
+        self.reel = if self.sway.0 > 0.0 { self.reel + 7.0 } else { 0.0 };
         let f = self.ills.tick();
         if !self.ills.has(fx::ABSORPTION) {
             self.spare = 0.0;
@@ -736,7 +750,7 @@ impl Sim {
         }
         self.health = self.health.min(self.strength());
         self.tire(f.tires);
-        if f.poison && self.health > 1.0 || f.wither || freezing && self.ticks % 40 == 0 {
+        if f.poison && self.health > 1.0 || f.wither {
             self.harm(1.0, Cause::Own);
         }
         // `LivingEntity.tickEffects`: bubbles of its colors.
@@ -752,7 +766,7 @@ impl Sim {
         let soul = l(3, "soul_speed");
         let wings = a[1].name() == "elytra" && a[1].worn + 1 < a[1].info().map_or(432, |i| i.lasts);
         self.player.traits = crate::player::Traits {
-            speed: self.ills.pace() * if self.ills.has(fx::FREEZING) { 0.6 } else { 1.0 } * if soul > 0.0 && self.on_soul { 1.0 + 0.3 + 0.105 * soul } else { 1.0 },
+            speed: self.ills.pace() * (1.0 - 0.5 * self.frozen as f32 / 140.0) * if soul > 0.0 && self.on_soul { 1.0 + 0.3 + 0.105 * soul } else { 1.0 },
             sneak: (0.3 + 0.15 * l(2, "swift_sneak")).min(1.0),
             jump: self.ills.level(fx::JUMP),
             slow_fall: self.ills.has(fx::SLOW_FALLING),
@@ -763,10 +777,47 @@ impl Sim {
             rocket: false,
         };
     }
-    /// How dark it is before the player's eyes, 0 to 1.
+    /// `InfestedMobEffect.onMobHurt`: now and then something crawls out of whoever is hurt.
+    pub(super) fn infest(&mut self) {
+        if self.ills.has(fx::INFESTED) && self.random.float() <= 0.1 {
+            let p = self.player.pos;
+            for _ in 0..1 + self.random.int(2) {
+                self.birth(Species::Silverfish, [p[0], p[1] + self.player.height() as f64 / 2.0, p[2]], false);
+            }
+        }
+    }
+    /// `MobEffect.onMobRemoved`: what some potions do when whoever drank them dies.
+    pub(super) fn part(&mut self, land: &mut dyn Land) {
+        for (at, tall, ills) in std::mem::take(&mut self.parting) {
+            if ills.has(fx::WIND) {
+                let power = 3.0 + self.random.float() * 2.0;
+                self.gust(land, [at[0], at[1] + tall as f64 / 2.0, at[2]], power, 1.0, Some(Species::Breeze));
+            }
+            if ills.has(fx::WEAVING) && let Some(web) = land.blocks().state("cobweb") {
+                let (mut left, c) = (2 + self.random.int(2), at.map(|v| v.floor() as i32));
+                for _ in 0..15 {
+                    let p = c.map(|v| v + self.random.int(3) - 1);
+                    let under = land.info(p[0], p[1] - 1, p[2]).is_some_and(|i| i.solid());
+                    if left > 0 && under && land.info(p[0], p[1], p[2]).is_some_and(|i| i.gives_way) {
+                        self.change(land, p, web);
+                        left -= 1;
+                    }
+                }
+            }
+            if ills.has(fx::OOZING) {
+                let near = self.mobs.iter().filter(|m| m.species == Species::Slime && distance2(m.at, at) < 9.0).count();
+                for _ in 0..2.min(24usize.saturating_sub(near)) {
+                    let id = self.birth(Species::Slime, [at[0], at[1] + 0.5, at[2]], false);
+                    if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+                        mobs::grow(m, 2);
+                    }
+                }
+            }
+        }
+    }
+    /// How blind the player is, 0 to 1 (`BlindnessFogEnvironment`).
     pub fn blinded(&self) -> f32 {
-        let of = |k| (self.ills.left(k) as f32 / 40.0).min(1.0);
-        of(fx::DARKNESS).max(of(fx::BLINDNESS))
+        (self.ills.left(fx::BLINDNESS) as f32 / 20.0).min(1.0)
     }
     /// `GameRenderer.getNightVisionScale`: it flickers when it ends.
     pub fn sees_at_night(&self, part: f32) -> f32 {
@@ -775,6 +826,65 @@ impl Sim {
             0 => 0.0,
             201.. => 1.0,
             _ => 0.7 + ((left as f32 - part) * std::f32::consts::PI * 0.2).sin() * 0.3,
+        }
+    }
+
+    /// The body after a tick.
+    pub(super) fn embody(&mut self) {
+        let seat = match (self.mount, self.craft) {
+            (Some(id), _) => Some(self.mobs.iter().find(|m| m.id == id).map(|m| m.body_yaw)),
+            (_, Some(id)) => Some(self.crafts.iter().find(|c| c.id == id && c.make() == super::craft::Make::Boat).map(|c| c.yaw.to_degrees())),
+            _ => None,
+        };
+        let strikes = self.swing.at(1.0) > 0.0;
+        self.figure.tick(&self.player, seat, strikes, self.dead());
+    }
+    /// How the player looks to others, `part` of the way to the next tick (`AvatarRenderer.extractRenderState`).
+    pub fn human(&self, part: f32) -> crate::person::Human {
+        use crate::person::Arm;
+        let h = self.figure.shown(&self.player, part);
+        let swing = self.swing.at(part).clamp(0.0, 1.0);
+        let busy = self.eating > 0 || self.drawing > 0;
+        let uses = busy.then_some(self.with_other as usize);
+        let hands = [self.inventory.slots[self.inventory.held], self.inventory.off];
+        let arms = [0, 1].map(|i| {
+            let s = &hands[i];
+            let name = s.name();
+            if s.empty() {
+                Arm::Empty
+            } else if name == "crossbow" && swing == 0.0 && !s.more.get().inside.is_empty() {
+                Arm::Loaded
+            } else if name.ends_with("_spear") {
+                Arm::Spear
+            } else if uses == Some(i) && self.drawing > 0 {
+                match name {
+                    "shield" => Arm::Block,
+                    "bow" => Arm::Bow,
+                    "trident" => Arm::Throw,
+                    "crossbow" => Arm::Wind,
+                    "spyglass" => Arm::Spyglass,
+                    "goat_horn" => Arm::Horn,
+                    "brush" => Arm::Brush,
+                    _ => Arm::Item,
+                }
+            } else {
+                Arm::Item
+            }
+        });
+        let used = &hands[self.with_other as usize];
+        crate::person::Human {
+            swing,
+            jabs: self.swing.jab,
+            arms,
+            uses,
+            ticks: if self.drawing > 0 { self.drawing as f32 + part } else { 0.0 },
+            winds: winding(used),
+            spear: crate::spear::Spear::of(used.name()),
+            met: self.ticks.wrapping_sub(self.met) as f32 + part,
+            rides: self.mount.is_some() || self.craft.is_some(),
+            spins: self.spin > 0,
+            shakes: self.frozen >= 140,
+            ..h
         }
     }
 

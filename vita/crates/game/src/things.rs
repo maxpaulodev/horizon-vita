@@ -2,6 +2,12 @@
 //! leads, hooks and lightning, and what is written on signs, laid on banners, lecterns, shelves and fires. After the
 //! game's own renderers (`net.minecraft.client.renderer.entity`, `.blockentity`).
 use crate::render::Moving;
+use horizon_vita_core::effects as fx;
+use horizon_vita_core::hand;
+use horizon_vita_core::items;
+use horizon_vita_core::person::{self, Human};
+use horizon_vita_core::player::Pose;
+use horizon_vita_core::spear;
 use horizon_vita_core::art::{self, Patch, Picture};
 use horizon_vita_core::blocks::{Blocks, World};
 use horizon_vita_core::cull::Open;
@@ -35,12 +41,17 @@ pub struct Stage<'a> {
     /// Where the player looks, and whether what lies about is only pictures.
     pub ahead: Vec3,
     pub yaw: f32,
+    pub nod: f32,
+    /// One looks at the player from elsewhere.
+    pub outside: bool,
     pub simple: bool,
     /// Where there is anything to be seen.
     pub open: &'a Open,
 }
 /// How many faces a frame has for the depth of what lies about: some twenty things.
 const SOLID: usize = 900;
+/// What the player looks like.
+const SKIN: &str = "player/wide/steve";
 /// The blocks a fitting is drawn on are only looked at so near.
 const CLOSE: f32 = 32.0;
 
@@ -123,8 +134,12 @@ impl Stage<'_> {
     }
     /// A thing around the middle of a frame, upright there and facing its +z. Flat ones have depth where they are near.
     pub fn thing(&mut self, s: &Stack, f: &Frame, at: [f64; 3], light: Vec3, near: bool, place: Where) {
+        self.thing_as(s, f, at, light, near, place, Default::default());
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn thing_as(&mut self, s: &Stack, f: &Frame, at: [f64; 3], light: Vec3, near: bool, place: Where, state: art::State) {
         let block = self.blocks.get(if Thing::of(s.item).is_some() { 0 } else { s.item }).block;
-        let state = art::State { dial: self.sim.dial(s, Some((at, self.faces))), ..Default::default() };
+        let state = art::State { dial: self.sim.dial(s, Some((at, self.faces))), ..state };
         let l = art::layers(s, block, state);
         let light = if l.foil { times(light, [1.05, 0.9, 1.25]) } else { light };
         if l.first().is_none() {
@@ -166,7 +181,8 @@ impl Stage<'_> {
         // `ItemPickupParticle`: it flies to the player in three ticks.
         for (d, since) in &sim.picked_up {
             let k = ((*since as f32 + self.part) / 3.0).min(1.0).powi(2) as f64;
-            let feet = [self.eye[0], self.eye[1] - 0.81, self.eye[2]];
+            let e = sim.player.eye(self.part);
+            let feet = [e[0], e[1] - 0.81, e[2]];
             let at: Vec3 = std::array::from_fn(|i| (d.at[i] + (feet[i] - d.at[i]) * k - self.eye[i]) as f32);
             all.push((0.0, at, d, 1));
         }
@@ -259,6 +275,85 @@ impl Stage<'_> {
         self.leads();
         self.hook();
         self.bolts();
+    }
+
+    /// The player himself, his feet at `feet`, with what he wears and holds.
+    pub fn player(&mut self, h: &Human, feet: Vec3, spot: [f64; 3], light: Vec3) {
+        let sim = self.sim;
+        let ground = person::stance(h, feet);
+        let light = if sim.hurt > 0 || h.dead > 0.0 { [light[0].max(0.3), light[1] * 0.45, light[2] * 0.45] } else { light };
+        let gear = &sim.inventory.armor;
+        // `LivingEntityRenderer.getRenderType`: of somebody invisible one sees only what he wears and holds.
+        let limbs = if sim.ills.has(fx::INVISIBLE) {
+            models::person(&mut Vec::new(), SKIN, h, &ground, light)
+        } else {
+            models::person(&mut self.mv.art, SKIN, h, &ground, light)
+        };
+        let Some([head, right, left]) = limbs else { return };
+        let out = &mut self.mv.art;
+        for (i, s) in gear.iter().enumerate().filter(|s| !s.1.empty()) {
+            let mut wears = [0; 4];
+            wears[i] = looks::made_of(s);
+            let more = s.more.get();
+            let mut piece = String::new();
+            looks::mail("player", wears, false, &mut |model, skin, color| {
+                let color = if skin.ends_with("/leather") && more.color != 0 { rgb(more.color) } else { color };
+                models::thing(out, model, skin, &ground, times(light, color), |p| person::pose(p, h));
+                piece = model.into();
+            });
+            // `trims/entity`: a pattern in the colour of its metal.
+            if let Some((metal, pattern)) = more.trim.filter(|_| !piece.is_empty()) {
+                let l = horizon_vita_core::wares::lists();
+                let (metal, pattern) = (l.materials.get(metal as usize).map_or("", String::as_str), l.trims.get(pattern as usize).map_or("", String::as_str));
+                if let Some(p) = art::named(&format!("trims/entity/{}/{pattern}", if i == 2 { "humanoid_leggings" } else { "humanoid" })) {
+                    models::overlaid(out, &piece, p, &ground, times(light, rgb(art::metal_color(metal))), |p| person::pose(p, h));
+                }
+            }
+        }
+        if gear[1].name() == "elytra" {
+            models::thing(out, "elytra#main", "equipment/wings/elytra", &ground.shift([0.0, 0.0, 2.0]), light, |p| person::wings(p, h));
+        }
+        // `CustomHeadLayer`: heads and pumpkins sit on it as blocks.
+        if !gear[0].empty() && Thing::of(gear[0].item).is_none() {
+            let f = head.shift([0.0, -4.0, 0.0]).turned(1, 180.0).sized([10.0, -10.0, -10.0]);
+            self.solid_thing(&gear[0], &f, spot, light);
+        }
+        let hands = [sim.inventory.slots[sim.inventory.held], sim.inventory.off];
+        for (i, (s, arm)) in hands.into_iter().zip([right, left]).enumerate().filter(|h| !h.1.0.empty()) {
+            self.in_hand(&s, &arm, i == 1, h, spot, light);
+        }
+    }
+    /// A block in its own size, as no place has it turned.
+    fn solid_thing(&mut self, s: &Stack, f: &Frame, at: [f64; 3], light: Vec3) {
+        let (look, tints, id) = (self.look, (self.tints)(at), self.blocks.shown(s.item));
+        models::block(&mut self.mv.atlas, &look.states[id as usize].quads, |t, uv| look.uv(t, uv).map(|v| v as f32 / 65535.0), tints, f, light);
+    }
+    /// `ItemInHandLayer`: from the arm's sixteenths to the place of what is in the hand.
+    fn in_hand(&mut self, s: &Stack, arm: &Frame, left: bool, h: &Human, at: [f64; 3], light: Vec3) {
+        let mut f = arm.turned(0, -90.0).turned(1, 180.0).shift([if left { -1.0 } else { 1.0 }, 2.0, -10.0]).sized([16.0; 3]);
+        if h.swing > 0.0 && h.jabs && !left {
+            f = f.then(&spear::stabbed(h.swing));
+        }
+        let uses = h.uses == Some(left as usize) && h.ticks > 0.0;
+        if let Some(k) = h.spear.filter(|_| uses) {
+            f = f.then(&spear::levelled(k, h.ticks, h.met, left));
+        }
+        let name = s.name();
+        match name {
+            "shield" => return models::thing(&mut self.mv.art, "shield#main", "shield/shield_base_nopattern", &f.then(&hand::shield_afar(left, uses)), light, |_| {}),
+            "trident" => return models::thing(&mut self.mv.art, "trident#main", "trident/trident", &f.then(&hand::trident_afar(left, uses)), light, |_| {}),
+            _ => {}
+        }
+        if let Some(p) = name.ends_with("_spear").then(|| art::named(&format!("item/{name}_in_hand"))).flatten() {
+            _ = models::solid(&mut self.mv.art, p, &f.then(&hand::spear_afar()), light);
+            return;
+        }
+        let place = if left { Where::ThirdLeft } else { Where::Third };
+        let state = art::State { drawn: if uses { h.ticks as i32 } else { 0 }, cast: name == "fishing_rod" && self.sim.hook.is_some(), ..Default::default() };
+        // What has a shape of its own is laid by `thing` itself.
+        let flat = Thing::of(s.item).is_some() || art::flat(self.blocks.get(s.item).block).is_some();
+        let f = if flat { f.then(&View::of(&items::name(self.blocks, s.item), place, false).all()) } else { f };
+        self.thing_as(s, &f, at, light, true, place, state);
     }
 
     fn craft(&mut self, c: &Craft, at: Vec3) {
@@ -584,6 +679,11 @@ impl Stage<'_> {
     /// `getRopeHoldPosition`.
     fn held(&self, t: Tie) -> Option<[f64; 3]> {
         match t {
+            Tie::Player if self.outside => {
+                let p = &self.sim.player;
+                let e = p.eye(self.part);
+                Some([e[0], e[1] - 0.3 * p.pose.eye() as f64, e[2]])
+            }
             Tie::Player => Some(self.hand([-0.39, -0.6, 0.3])),
             Tie::Post(p) => Some([p[0] as f64 + 0.5, p[1] as f64 + 0.575, p[2] as f64 + 0.5]),
             Tie::Mob(id) => self.sim.mobs.iter().find(|m| m.id == id).map(|m| {
@@ -594,6 +694,15 @@ impl Stage<'_> {
     }
     /// A place beside the eye: to the left, up and ahead.
     fn hand(&self, [left, up, ahead]: Vec3) -> [f64; 3] {
+        if self.outside {
+            // `FishingHookRenderer.getPlayerHandPos`, for whoever sees the hand.
+            let p = &self.sim.player;
+            let (sin, cos) = self.sim.figure.yaw(self.part).to_radians().sin_cos();
+            let (side, ahead) = (left.signum() * 0.35, 0.8);
+            let d = [cos * side - sin * ahead, -0.45 - if p.pose == Pose::Crouching { 0.1875 } else { 0.0 }, sin * side + cos * ahead];
+            let e = p.eye(self.part);
+            return std::array::from_fn(|i| e[i] + d[i] as f64);
+        }
         let (yaw, pitch) = (self.yaw, self.sim.player.pitch);
         let (sin, cos) = yaw.sin_cos();
         let (nod, level) = pitch.sin_cos();
@@ -606,7 +715,7 @@ impl Stage<'_> {
         let at = self.from_eye(h.last, h.at);
         let light = (self.light)(h.at);
         if let Some(p) = art::named("entity/fishing/fishing_hook") {
-            let c = models::facing([at[0], at[1] + 0.25, at[2]], self.yaw, self.sim.player.pitch, 0.5);
+            let c = models::facing([at[0], at[1] + 0.25, at[2]], self.yaw, self.nod, 0.5);
             models::card(&mut self.mv.art, c, p, models::tinted(light, 1.0, 255));
         }
         // The line goes to the rod's tip, wherever that hand is.

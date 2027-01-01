@@ -73,13 +73,14 @@ impl Sim {
                 }
             }
         }
-        // `Entity.isInPowderSnow`: seven seconds in it, and one freezes, unless leather keeps one warm.
-        let feet = at.map(|v| (v + 0.05).floor() as i32);
-        let snow = (0..2).any(|k| land.info(feet[0], feet[1] + k, feet[2]).is_some_and(|i| i.block == "powder_snow"));
-        let warm = self.inventory.armor.iter().any(|a| a.name().starts_with("leather_"));
-        self.frozen = if snow && !warm { (self.frozen + 1).min(140) } else { (self.frozen - 2).max(0) };
-        if self.frozen >= 140 && self.ticks.is_multiple_of(40) {
-            self.harm(1.0, Cause::Own);
+        // `PowderSnowBlock.entityInside`: it puts out who burns, and is gone with that.
+        if self.player.snowed && self.fire > 0 {
+            self.fire = 0;
+            for p in [at, [at[0], at[1] + 1.0, at[2]]].map(|p| p.map(|v| v.floor() as i32)) {
+                if land.info(p[0], p[1], p[2]).is_some_and(|i| i.block == "powder_snow") {
+                    self.change(land, p, 0);
+                }
+            }
         }
     }
     /// Wings on the back: they wear a little every second (`LivingEntity.updateFallFlying`).
@@ -174,6 +175,7 @@ impl Sim {
         }
         if let Some(fall) = self.player.landed
             && fall > 3.0
+            && land.info(at[0].floor() as i32, (at[1] - 0.2).floor() as i32, at[2].floor() as i32).is_none_or(|i| i.block != "powder_snow")
         {
             self.say(if fall > 7.0 { "entity.player.big_fall" } else { "entity.player.small_fall" }, at, 1.0, 1.0);
             if let Some(id) = trodden(land.world(), at) {
@@ -198,9 +200,12 @@ impl Sim {
         if land.info(eye[0], eye[1], eye[2]).is_some_and(|i| i.fluid && !i.lava) {
             // `LivingEntity.decreaseAirSupply`: a helmet that breathes, a potion, a conduit.
             let breathes = self.ills.has(fx::BREATHING) || self.ills.has(fx::CONDUIT);
+            // On a nautilus one holds one's breath.
+            let rides = self.ills.has(fx::NAUTILUS);
             let helm = enchant::of(&self.inventory.armor[0], "respiration") as i32;
             if breathes {
                 self.air = (self.air + 4).min(AIR);
+            } else if rides {
             } else if helm == 0 || self.random.int(helm + 1) == 0 {
                 self.air -= 1;
             }
@@ -296,6 +301,7 @@ impl Sim {
             }
         }
         damage *= (1.0 - 0.2 * self.ills.level(fx::RESISTANCE) as f32).max(0.0);
+        self.infest();
         let harm = match cause {
             Cause::Blow(_) if self.shot_at => Harm::Shot,
             Cause::Blast => Harm::Blast,
@@ -357,6 +363,7 @@ impl Sim {
         if self.dead() {
             (self.mining, self.eating, self.drawing) = (None, 0, 0);
             (self.grave, self.hook) = (Some(self.player.pos), None);
+            self.parting.push((self.player.pos, self.player.height(), self.ills.clone()));
             self.step_down();
             self.shut();
             self.forfeit();

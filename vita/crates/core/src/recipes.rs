@@ -13,6 +13,9 @@ pub struct Recipe {
     /// For each cell the set of items that will do, as a place in [`Recipes::sets`]; `NONE` for an empty one.
     pub cells: Vec<u16>,
     pub makes: Stack,
+    /// Where the recipe book has it, and the group it belongs to there; 0 for none.
+    pub page: u8,
+    pub group: u16,
 }
 pub const NONE: u16 = u16::MAX;
 
@@ -35,6 +38,7 @@ impl Recipes {
         let find = |n: &str| by_name(blocks, n);
         out.market = crate::deals::Market::new(blocks);
         out.sets = p.sets.iter().map(|s| s.iter().filter_map(|n| find(n)).collect()).collect();
+        let mut groups: Vec<&str> = vec![""];
         for r in &p.recipes {
             // What is written on it comes after a bar.
             let (name, more) = r.makes.split_once('|').unwrap_or((&r.makes, ""));
@@ -43,7 +47,11 @@ impl Recipes {
             if r.cells.iter().any(|&c| c != NONE && out.sets.get(c as usize).is_none_or(Vec::is_empty)) {
                 continue;
             }
-            out.craft.push(Recipe { wide: r.wide, high: r.high, cells: r.cells.clone(), makes: Stack { more, ..Stack::new(item, r.count) } });
+            let group = groups.iter().position(|g| *g == r.group).unwrap_or_else(|| {
+                groups.push(&r.group);
+                groups.len() - 1
+            }) as u16;
+            out.craft.push(Recipe { wide: r.wide, high: r.high, cells: r.cells.clone(), makes: Stack { more, ..Stack::new(item, r.count) }, page: r.page, group });
         }
         for c in &p.cooking {
             let (Some(item), Some(from)) = (find(&c.makes), out.sets.get(c.from as usize)) else { continue };
@@ -116,6 +124,12 @@ impl Recipes {
         }
         Some(r.makes)
     }
+    /// Where its cells go on a grid of `side`, in the middle as far as that goes (`PlaceRecipeHelper.placeRecipe`).
+    pub fn spots(r: &Recipe, side: usize) -> Vec<(usize, u16)> {
+        let (wide, high) = if r.high == 0 { (side, side) } else { (r.wide as usize, r.high as usize) };
+        let off = [side.saturating_sub(wide) / 2, side.saturating_sub(high) / 2];
+        r.cells.iter().enumerate().filter(|c| *c.1 != NONE).map(|(i, &c)| ((off[1] + i / wide) * side + off[0] + i % wide, c)).collect()
+    }
     /// Whether it can be laid on a grid of `side`.
     pub fn on(r: &Recipe, side: u8) -> bool {
         if r.high == 0 { r.cells.len() <= (side * side) as usize } else { r.wide <= side && r.high <= side }
@@ -137,7 +151,7 @@ mod tests {
     use super::*;
     /// 1 planks, 2 other planks, 3 stick, 4 coal; made: 10 table, 11 sticks, 12 torch, 13 axe, 14 dye.
     fn book() -> Recipes {
-        let r = |wide, high, cells: &[u16], item, n| Recipe { wide, high, cells: cells.to_vec(), makes: Stack::new(item, n) };
+        let r = |wide, high, cells: &[u16], item, n| Recipe { wide, high, cells: cells.to_vec(), makes: Stack::new(item, n), page: 0, group: 0 };
         Recipes {
             sets: vec![vec![1, 2], vec![3], vec![4], vec![1]],
             craft: vec![r(2, 2, &[0; 4], 10, 1), r(1, 2, &[0, 0], 11, 4), r(1, 2, &[2, 1], 12, 4), r(2, 3, &[0, 0, 0, 1, NONE, 1], 13, 1), r(0, 0, &[0, 3], 14, 2)],

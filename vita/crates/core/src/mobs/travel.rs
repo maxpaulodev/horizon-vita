@@ -89,7 +89,7 @@ impl Mob {
     }
     /// `MoveControl.tick`, each after its own fashion.
     pub(super) fn steer(&mut self, cx: &mut Cx) {
-        let own = (self.pace * self.ills.pace() * if self.slowed() { 0.4 } else { 1.0 } * if self.baby() && self.hostile() { 1.5 } else { 1.0 } - 0.05 * self.frozen as f32 / 140.0).max(0.0);
+        let own = (self.pace * self.ills.pace() * if self.baby() && self.hostile() { 1.5 } else { 1.0 } - 0.05 * self.frozen as f32 / 140.0).max(0.0);
         match self.kind().goes {
             Goes::Walk => self.walk(cx.w, own),
             Goes::Hop => {

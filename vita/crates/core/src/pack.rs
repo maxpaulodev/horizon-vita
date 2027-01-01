@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Mutex, OnceLock};
 
-pub const MAGIC: [u8; 4] = *b"HVG7";
+pub const MAGIC: [u8; 4] = *b"HVG8";
 
 /// A rectangle on the sheet: left, top, width and height in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -103,6 +103,10 @@ pub struct Written {
     pub cells: Vec<u16>,
     pub makes: String,
     pub count: u8,
+    /// Its tab in the recipe book: tools, building, all kinds of things, redstone.
+    pub page: u8,
+    /// Those of one group share a button there.
+    pub group: String,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cook {
@@ -192,7 +196,7 @@ pub const PICTURES: usize = 50;
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Pack {
     /// How items are seen, for those that differ from [`View::usual`].
-    pub views: Vec<(String, [View; 3])>,
+    pub views: Vec<(String, [View; PLACES])>,
     /// The sheet's width and height, and its RGBA pixels.
     pub size: [u32; 2],
     pub sheet: Vec<u8>,
@@ -256,7 +260,11 @@ pub enum Where {
     Screen,
     Hand,
     Ground,
+    /// In the right and in the left hand of somebody else.
+    Third,
+    ThirdLeft,
 }
+pub const PLACES: usize = 5;
 impl View {
     pub const fn usual(place: Where, block: bool) -> Self {
         let (turn, at, size) = match (place, block) {
@@ -266,12 +274,15 @@ impl View {
             (Where::Hand, false) => ([0.0, -90.0, 25.0], [1.13, 3.2, 1.13], 0.68),
             (Where::Ground, true) => ([0.0; 3], [0.0, 3.0, 0.0], 0.25),
             (Where::Ground, false) => ([0.0; 3], [0.0, 2.0, 0.0], 0.5),
+            (Where::Third, true) => ([75.0, 45.0, 0.0], [0.0, 2.5, 0.0], 0.375),
+            (Where::ThirdLeft, true) => ([75.0, -45.0, 0.0], [0.0, 2.5, 0.0], 0.375),
+            (Where::Third | Where::ThirdLeft, false) => ([0.0; 3], [0.0, 3.0, 1.0], 0.55),
         };
         Self { turn, at, size }
     }
     /// How the item called `name` is seen there; `block` when it has a model of its own shape.
     pub fn of(name: &str, place: Where, block: bool) -> Self {
-        static VIEWS: OnceLock<HashMap<&str, [View; 3]>> = OnceLock::new();
+        static VIEWS: OnceLock<HashMap<&str, [View; PLACES]>> = OnceLock::new();
         let all = VIEWS.get_or_init(|| pack().map_or_else(HashMap::new, |p| p.views.iter().map(|v| (v.0.as_str(), v.1)).collect()));
         all.get(name).map_or(Self::usual(place, block), |v| v[place as usize])
     }
@@ -404,9 +415,10 @@ impl Pack {
         }
         o.u16(self.recipes.len() as u16);
         for r in &self.recipes {
-            [r.wide, r.high, r.cells.len() as u8, r.count].iter().for_each(|&v| o.u8(v));
+            [r.wide, r.high, r.cells.len() as u8, r.count, r.page].iter().for_each(|&v| o.u8(v));
             r.cells.iter().for_each(|&c| o.u16(c));
             o.text(&r.makes);
+            o.text(&r.group);
         }
         o.u16(self.cooking.len() as u16);
         for c in &self.cooking {
@@ -547,7 +559,7 @@ impl Pack {
         }
         for _ in 0..i.u16()? {
             let name = i.text()?;
-            let mut v = [View::default(); 3];
+            let mut v = [View::default(); PLACES];
             for v in &mut v {
                 v.turn = [i.f32()?, i.f32()?, i.f32()?];
                 v.at = [i.f32()?, i.f32()?, i.f32()?];
@@ -562,12 +574,12 @@ impl Pack {
             p.sets.push((0..i.u16()?).map(|_| i.text()).collect::<io::Result<_>>()?);
         }
         for _ in 0..i.u16()? {
-            let [wide, high, n, count] = [i.u8()?, i.u8()?, i.u8()?, i.u8()?];
+            let [wide, high, n, count, page] = [i.u8()?, i.u8()?, i.u8()?, i.u8()?, i.u8()?];
             let cells = (0..n).map(|_| i.u16()).collect::<io::Result<Vec<_>>>()?;
             if high != 0 && wide as usize * high as usize != cells.len() || cells.is_empty() {
                 return Err(bad("bad recipe"));
             }
-            p.recipes.push(Written { wide, high, cells, makes: i.text()?, count });
+            p.recipes.push(Written { wide, high, cells, makes: i.text()?, count, page, group: i.text()? });
         }
         for _ in 0..i.u16()? {
             let kind = *[Cook::Furnace, Cook::Blast, Cook::Smoker, Cook::Stonecutter].get(i.u8()? as usize).ok_or_else(|| bad("bad recipe"))?;
@@ -627,10 +639,10 @@ mod tests {
             pictures: vec![Patch(1, 2, 3, 4); PICTURES],
             cracks: vec![Patch(0, 0, 16, 16); 10],
             items: vec![("stick".into(), Patch(0, 0, 16, 16))],
-            views: vec![("stick".into(), [View::usual(Where::Screen, true), View::default(), View::usual(Where::Ground, false)])],
+            views: vec![("stick".into(), [View::usual(Where::Screen, true), View::default(), View::usual(Where::Ground, false), View::usual(Where::Third, false), View::default()])],
             facts: vec![Fact { name: "stone".into(), hardness: 1.5, resists: 6.0, needs_tool: true, tool: 1, tier: 0, loot: vec![] }],
             sets: vec![vec!["stick".into(), "bone".into()]],
-            recipes: vec![Written { wide: 1, high: 2, cells: vec![0, 0xffff], makes: "stone".into(), count: 3 }],
+            recipes: vec![Written { wide: 1, high: 2, cells: vec![0, 0xffff], makes: "stone".into(), count: 3, page: 2, group: "stones".into() }],
             cooking: vec![Cooking { kind: Cook::Smoker, from: 0, makes: "stone".into(), count: 1, ticks: 100, worth: 0.5 }],
             spoils: vec![vec![]; crate::mobs::Species::ALL.len()],
             chests: vec![("chests/igloo".into(), vec![])],

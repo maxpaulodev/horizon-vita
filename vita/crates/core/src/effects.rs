@@ -35,6 +35,11 @@ pub const DOLPHIN: u8 = 29;
 pub const OMEN: u8 = 30;
 pub const HERO: u8 = 31;
 pub const DARKNESS: u8 = 32;
+pub const WIND: u8 = 35;
+pub const WEAVING: u8 = 36;
+pub const OOZING: u8 = 37;
+pub const INFESTED: u8 = 38;
+pub const NAUTILUS: u8 = 39;
 pub const FREEZING: u8 = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -182,12 +187,27 @@ pub fn potion_color(potion: u8, more: &[(u8, i32, u8)]) -> u32 {
     mixed(of_potion(potion, more).into_iter()).unwrap_or(horizon_world::potions::BASE_POTION_COLOR)
 }
 
+/// How far something that comes and goes slowly has come: `MobEffectInstance.BlendState`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Blend(pub f32, f32);
+impl Blend {
+    /// `early` ticks before its end it begins to go, and takes `out` for that.
+    pub fn tick(&mut self, left: i32, [into, out, early]: [i32; 3]) {
+        let on = left > early;
+        self.1 = self.0;
+        self.0 = if on { (self.0 + 1.0 / into as f32).min(1.0) } else { (self.0 - 1.0 / out as f32).max(0.0) };
+    }
+    pub fn at(&self, part: f32) -> f32 {
+        self.1 + (self.0 - self.1) * part
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn the_numbers_are_those_of_the_games_list() {
-        for (kind, name) in [(HASTE, "haste"), (NAUSEA, "nausea"), (WITHER, "wither"), (SATURATION, "saturation"), (SLOW_FALLING, "slow_falling"), (DOLPHIN, "dolphins_grace"), (OMEN, "bad_omen"), (HERO, "hero_of_the_village"), (DARKNESS, "darkness")] {
+        for (kind, name) in [(HASTE, "haste"), (NAUSEA, "nausea"), (WITHER, "wither"), (SATURATION, "saturation"), (SLOW_FALLING, "slow_falling"), (DOLPHIN, "dolphins_grace"), (OMEN, "bad_omen"), (HERO, "hero_of_the_village"), (DARKNESS, "darkness"), (WIND, "wind_charged"), (WEAVING, "weaving"), (OOZING, "oozing"), (INFESTED, "infested"), (NAUTILUS, "breath_of_the_nautilus"), (FREEZING, "freezing")] {
             assert_eq!(wares::effect(name), Some(kind), "{name}");
         }
     }

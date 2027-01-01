@@ -2,7 +2,7 @@
 #[macro_use]
 mod scene;
 use horizon_vita_core::art;
-use horizon_vita_core::blocks::World;
+use horizon_vita_core::blocks::{Land, World};
 use horizon_vita_core::items::{Stack, Thing};
 use horizon_vita_core::mobs::{Species, flag};
 use horizon_vita_core::player::Input;
@@ -738,4 +738,123 @@ fn old_and_lived_in_places_send_armed_monsters() {
     let n = dressed(&mut s);
     // 0.15 of that many wear something.
     assert!((0.74..0.9).contains(&old) && (18..55).contains(&n), "{old} {n}");
+}
+
+/// Three blocks deep, on the floor of the scene.
+fn heap(s: &mut Scene) {
+    let snow = s.land.blocks().state("powder_snow").unwrap();
+    for (x, z) in (-2..=2).flat_map(|x| (-2..=2).map(move |z| (x, z))) {
+        (64..67).for_each(|y| _ = s.land.set(x, y, z, snow));
+    }
+}
+#[test]
+fn powder_snow_swallows_freezes_and_breaks_a_fall() {
+    let mut s = scene!();
+    heap(&mut s);
+    s.sim.survival = true;
+    s.sim.player.pos = [0.5, 90.0, 0.5];
+    s.wait(80);
+    // From 23 blocks up nothing is broken, and one sinks to the ground.
+    assert!((s.sim.player.pos[1] - 64.0).abs() < 1e-3 && s.sim.health == 20.0, "{:?} {}", s.sim.player.pos, s.sim.health);
+    // Seven seconds until one is frozen, and half a heart every two seconds after that.
+    let before = s.sim.frozen;
+    assert!(before > 0 && before < 140);
+    s.wait((140 - before) as usize);
+    assert_eq!((s.sim.frozen, s.sim.health), (140, 20.0));
+    s.sim.needs.food = 10;
+    s.wait(80);
+    assert_eq!(s.sim.health, 18.0);
+    // Frozen one walks at half the speed.
+    assert!((s.sim.player.traits.speed - 0.5).abs() < 1e-3);
+    // Leather on any part keeps one warm.
+    s.sim.inventory.armor[2] = s.thing("leather_leggings", 1);
+    s.wait(80);
+    assert_eq!((s.sim.frozen, s.sim.health), (0, 18.0));
+}
+#[test]
+fn leather_boots_walk_on_powder_snow() {
+    let mut s = scene!();
+    heap(&mut s);
+    s.sim.inventory.armor[3] = s.thing("leather_boots", 1);
+    s.sim.player.pos = [0.5, 67.5, 0.5];
+    s.wait(30);
+    assert!((s.sim.player.pos[1] - 67.0).abs() < 1e-3, "{:?}", s.sim.player.pos);
+    // Sneaking one goes down, and jumping up again.
+    s.go(Input { sneak: true, ..Default::default() }, 40);
+    let low = s.sim.player.pos[1];
+    assert!(low < 66.0, "{low}");
+    s.go(Input { jump: true, ..Default::default() }, 60);
+    assert!(s.sim.player.pos[1] > 66.9, "{:?}", s.sim.player.pos);
+    // Iron ones do not carry.
+    s.sim.inventory.armor[3] = s.thing("iron_boots", 1);
+    s.wait(60);
+    assert!((s.sim.player.pos[1] - 64.0).abs() < 1e-3, "{:?}", s.sim.player.pos);
+}
+#[test]
+fn every_potion_can_be_drunk_in_creative_too() {
+    for survival in [true, false] {
+        let mut s = scene!();
+        s.sim.survival = survival;
+        for p in horizon_vita_core::wares::potions().iter().filter(|p| !p.effects.is_empty()) {
+            s.sim.ills.clear();
+            (s.sim.health, s.sim.spare) = (20.0, 0.0);
+            s.hand(s.with("potion", &format!("p={}", p.id)));
+            for _ in 0..33 {
+                s.act(Act { use_: true, use_now: s.sim.eating == 0, ..Act::default() });
+            }
+            for e in p.effects {
+                let kind = horizon_vita_core::wares::effect(e.0).unwrap();
+                if horizon_vita_core::wares::effects()[kind as usize].instant {
+                    continue;
+                }
+                let left = s.sim.ills.left(kind);
+                assert!(s.sim.ills.level(kind) as i32 == e.2 as i32 + 1 && (e.1 - 40..=e.1).contains(&left), "{} {}: {left} of {}", p.id, e.0, e.1);
+            }
+            if p.id == "harming" {
+                assert_eq!(s.sim.health, if survival { 14.0 } else { 20.0 });
+            }
+        }
+    }
+}
+#[test]
+fn some_potions_do_their_work_when_one_dies() {
+    use horizon_vita_core::effects::{self as fx, Effect};
+    let mut s = scene!();
+    let dies = |s: &mut Scene, kind: u8| {
+        s.sim.mobs.clear();
+        let i = s.mob(Species::Zombie, [3.5, 64.0, 3.5]);
+        let m = &mut s.sim.mobs[i];
+        m.affect(Effect::new(kind, 2000, 0), 1.0, &mut Vec::new());
+        assert!(m.ills.has(kind));
+        m.health = 0.0;
+        s.wait(25);
+    };
+    dies(&mut s, fx::OOZING);
+    let slimes: Vec<i32> = s.sim.mobs.iter().filter(|m| m.species == Species::Slime).map(|m| m.size).collect();
+    assert_eq!(slimes, [2, 2]);
+    dies(&mut s, fx::WEAVING);
+    let web = s.land.blocks().state("cobweb").unwrap();
+    let webs = (2..5).flat_map(|x| (2..5).flat_map(move |z| (63..66).map(move |y| (x, y, z)))).filter(|p| s.land.block(p.0, p.1, p.2) == Some(web)).count();
+    assert!((1..=3).contains(&webs), "{webs}");
+    // The wind throws whoever stands by.
+    s.sim.player.pos = [4.5, 64.0, 3.5];
+    dies(&mut s, fx::WIND);
+    assert!(s.sim.player.pos[0] > 5.0, "{:?}", s.sim.player.pos);
+}
+#[test]
+fn potions_help_mobs_as_they_help_the_player() {
+    use horizon_vita_core::effects::{self as fx, Effect};
+    let mut s = scene!();
+    let i = s.mob(Species::Cow, [3.5, 64.0, 3.5]);
+    let m = &mut s.sim.mobs[i];
+    let mut none = Vec::new();
+    m.affect(Effect::new(fx::RESISTANCE, 2000, 1), 1.0, &mut none);
+    let before = m.health;
+    m.damage(5.0, None, None, &mut none);
+    assert_eq!(before - m.health, 3.0);
+    m.affect(Effect::new(fx::FIREPROOF, 2000, 0), 1.0, &mut none);
+    m.fire = 200;
+    let before = m.health;
+    s.wait(60);
+    assert_eq!((s.sim.mobs[i].health, s.sim.mobs[i].fire), (before, 0));
 }

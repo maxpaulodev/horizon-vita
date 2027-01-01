@@ -447,6 +447,8 @@ pub fn cookbook(data: &Data, known: &[String]) -> Cookbook {
         let count = result["count"].as_u64().unwrap_or(1) as u8;
         // A stew says what it does.
         let makes = if result["components"].is_object() { worded(result) } else { makes };
+        let page = ["equipment", "building", "misc", "redstone"].iter().position(|c| v["category"] == **c).unwrap_or(2) as u8;
+        let group = v["group"].as_str().unwrap_or("").to_string();
         let cooks = |kind, ticks| (kind, v["cookingtime"].as_u64().unwrap_or(ticks) as u16);
         let kind = match bare(v["type"].as_str().unwrap_or("")) {
             "crafting_shaped" => {
@@ -454,14 +456,14 @@ pub fn cookbook(data: &Data, known: &[String]) -> Cookbook {
                 let wide = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0);
                 let cells: Option<Vec<u16>> = rows.iter().flat_map(|r| r.chars().chain(std::iter::repeat(' ')).take(wide)).map(|c| if c == ' ' { Some(NONE) } else { set(&v["key"][c.to_string()]) }).collect();
                 if let Some(cells) = cells.filter(|c| !c.is_empty()) {
-                    out.recipes.push(Written { wide: wide as u8, high: rows.len() as u8, cells, makes, count });
+                    out.recipes.push(Written { wide: wide as u8, high: rows.len() as u8, cells, makes, count, page, group });
                 }
                 continue;
             }
             "crafting_shapeless" => {
                 let cells: Option<Vec<u16>> = v["ingredients"].as_array().into_iter().flatten().map(&mut set).collect();
                 if let Some(cells) = cells.filter(|c| !c.is_empty()) {
-                    out.recipes.push(Written { wide: 0, high: 0, cells, makes, count });
+                    out.recipes.push(Written { wide: 0, high: 0, cells, makes, count, page, group });
                 }
                 continue;
             }

@@ -7,7 +7,7 @@ use horizon_vita_core::blocks::{Kind, kind};
 use horizon_vita_core::anim::key;
 use horizon_vita_core::mobs::Species;
 use horizon_vita_core::specks::Bit;
-use horizon_vita_core::pack::{Biome, Channel, Cube, Face, Model, Motion, PICTURES, Pack, Part, Patch, Still, View, Where};
+use horizon_vita_core::pack::{Biome, Channel, Cube, Face, Model, Motion, PICTURES, PLACES, Pack, Part, Patch, Still, View, Where};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -206,7 +206,7 @@ pub fn build(jar: &Path, prepared: &Path) -> Result<Pack, String> {
     let all: std::collections::BTreeSet<&str> = zip.names().filter_map(|n| n.strip_prefix("assets/minecraft/items/")?.strip_suffix(".json")).collect();
     for name in all {
         let flat = look.flat(name).is_some();
-        let usual = [Where::Screen, Where::Hand, Where::Ground].map(|p| View::usual(p, !flat));
+        let usual = [Where::Screen, Where::Hand, Where::Ground, Where::Third, Where::ThirdLeft].map(|p| View::usual(p, !flat));
         let seen = look.views(name, usual);
         if seen != usual {
             pack.views.push((name.into(), seen));
@@ -235,7 +235,9 @@ pub fn build(jar: &Path, prepared: &Path) -> Result<Pack, String> {
         // The screens lie in the corner of larger pictures.
         let i = match name.strip_prefix("gui/container/") {
             Some("beacon") => i.cut(0, 0, 230, 219),
+            Some(n) if n.starts_with("creative_inventory/") => i.cut(0, 0, 195, 136),
             Some(_) => i.cut(0, 0, 176, 166),
+            None if name == "gui/recipe_book" => i.cut(1, 1, 147, 166),
             None if name.starts_with("entity/banner/") => i.cut(0, 0, 42, 41),
             None if name.starts_with("mob_effect/") || name.starts_with("item/") && i.h > i.w => i.cut(0, 0, i.w, i.w),
             None => i,
@@ -304,8 +306,8 @@ pub fn build(jar: &Path, prepared: &Path) -> Result<Pack, String> {
 
 /// Pictures that are asked for by the game's own names for them.
 fn named(zip: &Zip) -> Vec<String> {
-    let folders = ["mob_effect/", "map/", "painting/", "trims/items/", "entity/banner/", "entity/decorated_pot/", "entity/fishing/", "gui/sprites/hud/heart/", "gui/sprites/container/slot/", "gui/sprites/container/anvil/", "gui/sprites/container/beacon/", "gui/sprites/container/brewing_stand/", "gui/sprites/container/bundle/", "gui/sprites/container/cartography_table/", "gui/sprites/container/enchanting_table/", "gui/sprites/container/grindstone/", "gui/sprites/container/smithing/", "gui/sprites/container/loom/", "gui/sprites/container/horse/", "gui/sprites/container/inventory/"];
-    let single = ["gui/container/anvil", "gui/container/beacon", "gui/container/brewing_stand", "gui/container/enchanting_table", "gui/container/grindstone", "gui/container/smithing", "gui/container/loom", "gui/container/cartography_table", "gui/container/horse", "gui/sprites/hud/jump_bar_background", "gui/sprites/container/slot", "gui/sprites/hud/jump_bar_progress", "gui/sprites/hud/jump_bar_cooldown", "gui/sprites/hud/food_full_hunger", "gui/sprites/hud/food_half_hunger", "gui/sprites/hud/food_empty_hunger", "gui/sprites/hud/effect_background", "gui/sprites/hud/hotbar_offhand_left", "gui/sprites/container/villager/discount_strikethrough", "gui/book", "misc/powder_snow_outline", "misc/spyglass_scope", "misc/pumpkinblur", "entity/beacon/beacon_beam", "entity/projectiles/arrow_spectral", "entity/projectiles/arrow_tipped", "font/ascii", "font/ascii_sga", "block/birch_planks", "block/item_frame", "block/glow_item_frame"];
+    let folders = ["mob_effect/", "map/", "painting/", "trims/items/", "entity/banner/", "entity/decorated_pot/", "entity/fishing/", "gui/sprites/hud/heart/", "gui/sprites/container/slot/", "gui/sprites/container/anvil/", "gui/sprites/container/beacon/", "gui/sprites/container/brewing_stand/", "gui/sprites/container/bundle/", "gui/sprites/container/cartography_table/", "gui/sprites/container/enchanting_table/", "gui/sprites/container/grindstone/", "gui/sprites/container/smithing/", "gui/sprites/container/loom/", "gui/sprites/container/horse/", "gui/sprites/container/inventory/", "gui/sprites/container/creative_inventory/", "gui/container/creative_inventory/", "gui/sprites/recipe_book/", "trims/entity/humanoid/", "trims/entity/humanoid_leggings/"];
+    let single = ["gui/container/anvil", "gui/container/beacon", "gui/container/brewing_stand", "gui/container/enchanting_table", "gui/container/grindstone", "gui/container/smithing", "gui/container/loom", "gui/container/cartography_table", "gui/container/horse", "gui/sprites/hud/jump_bar_background", "gui/sprites/container/slot", "gui/sprites/hud/jump_bar_progress", "gui/sprites/hud/jump_bar_cooldown", "gui/sprites/hud/food_full_hunger", "gui/sprites/hud/food_half_hunger", "gui/sprites/hud/food_empty_hunger", "gui/sprites/hud/effect_background", "gui/sprites/hud/hotbar_offhand_left", "gui/sprites/container/villager/discount_strikethrough", "gui/book", "gui/recipe_book", "gui/sprites/container/slot_highlight_back", "gui/sprites/container/slot_highlight_front", "gui/sprites/icon/search", "gui/sprites/widget/text_field", "gui/sprites/widget/text_field_highlighted", "misc/powder_snow_outline", "misc/spyglass_scope", "misc/pumpkinblur", "entity/beacon/beacon_beam", "entity/projectiles/arrow_spectral", "entity/projectiles/arrow_tipped", "font/ascii", "font/ascii_sga", "block/birch_planks", "block/item_frame", "block/glow_item_frame"];
     // An item's picture is here only where the item has more than one.
     let item = |n: &str| {
         let layered = ["_overlay", "_markings", "_head", "_base", "_spear_in_hand"].iter().any(|e| n.ends_with(e)) || n.starts_with("leather_") || matches!(n, "potion" | "splash_potion" | "lingering_potion" | "filled_map" | "firework_star" | "wolf_armor" | "fishing_rod_cast");
@@ -359,21 +361,30 @@ impl Look<'_> {
         out.px.iter().any(|p| p[3] > 0).then_some(out)
     }
     /// How the item is laid on the screen, in the hand and on the ground, where its model says.
-    fn views(&self, name: &str, usual: [View; 3]) -> [View; 3] {
+    fn views(&self, name: &str, usual: [View; PLACES]) -> [View; PLACES] {
         let item = self.data.json(&format!("assets/minecraft/items/{name}.json"));
         let Some(first) = shape(&item["model"]) else { return usual };
         let mut out = usual;
-        for (i, (view, place)) in out.iter_mut().zip(["gui", "firstperson_righthand", "ground"]).enumerate() {
+        for (i, (view, place)) in out.iter_mut().zip(["gui", "firstperson_righthand", "ground", "thirdperson_righthand", "thirdperson_lefthand"]).enumerate() {
             let mut at = bare(first).to_string();
             loop {
                 let model = self.data.json(&format!("assets/minecraft/models/{at}.json"));
-                let d = &model["display"][place];
+                let mut d = &model["display"][place];
+                // The left hand has what the right one has, unless it says otherwise.
+                if i == Where::ThirdLeft as usize && !d.is_object() {
+                    d = &model["display"]["thirdperson_righthand"];
+                }
                 if d.is_object() {
                     let three = |k: &str, or: f64| -> [f32; 3] { std::array::from_fn(|i| d[k][i].as_f64().unwrap_or(or) as f32) };
                     *view = View { turn: three("rotation", 0.0), at: three("translation", 0.0), size: three("scale", 1.0)[0] };
                     // Chests are drawn here as blocks that look north, by the game as models that look south.
-                    if name.ends_with("chest") && i < 2 {
+                    if name.ends_with("chest") && i != Where::Ground as usize {
                         view.turn[1] += 180.0;
+                    }
+                    // `ItemTransform.apply`: the left hand sees it in a mirror.
+                    if i == Where::ThirdLeft as usize {
+                        view.turn = [view.turn[0], -view.turn[1], -view.turn[2]];
+                        view.at[0] = -view.at[0];
                     }
                     break;
                 }

@@ -56,6 +56,12 @@ pub fn turned(axis: usize, degrees: f32) -> Mat4 {
     (m[a * 4 + a], m[a * 4 + b], m[b * 4 + a], m[b * 4 + b]) = (c, s, -s, c);
     m
 }
+/// About an axis one long.
+pub fn about([x, y, z]: Vec3, radians: f32) -> Mat4 {
+    let (s, c) = radians.sin_cos();
+    let d = 1.0 - c;
+    [x * x * d + c, y * x * d + z * s, z * x * d - y * s, 0.0, x * y * d - z * s, y * y * d + c, z * y * d + x * s, 0.0, x * z * d + y * s, y * z * d - x * s, z * z * d + c, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
 /// The product of a chain, applied from the last to the first.
 pub fn chain(all: &[Mat4]) -> Mat4 {
     all.iter().fold(moved([0.0; 3]), |a, b| mul(&a, b))

@@ -1,6 +1,6 @@
 // Mobs, items, particles, the sky and the hand: corners relative to the eye, coloured with their light already.
 uniform float4x4 viewproj;
-uniform float2 fog; // where it starts, and 1 / its depth, in blocks
+uniform float3 fog; // where it starts, 1 / its depth, in blocks, and whether height counts too
 
 void main(
 	float3 aPosition,
@@ -14,5 +14,5 @@ void main(
 	gl_Position = mul(float4(aPosition, 1.0f), viewproj);
 	vTexcoord = aTexcoord;
 	vColor = aColor;
-	vFog = saturate((length(aPosition.xz) - fog.x) * fog.y);
+	vFog = saturate((length(float3(aPosition.x, aPosition.y * fog.z, aPosition.z)) - fog.x) * fog.y);
 }
